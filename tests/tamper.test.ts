@@ -128,6 +128,15 @@ describe("tamperTargets", () => {
     expect(isTamperProtected(destination, targets)).toBe(true);
   });
 
+  test("protects Homebrew's CA bundle directory without any configured root", () => {
+    // A secret exception makes the bundle readable and would make it writable
+    // too; this protection must not depend on a policy key a user can replace.
+    const targets = tamperTargets({ repoRoot: repo, pathEnvironment: "", home: fixture, policyPath, writeProtectedRoots: [] });
+    expect(isTamperProtected("/opt/homebrew/etc/ca-certificates/cert.pem", targets)).toBe(true);
+    expect(isTamperProtected("/opt/homebrew/etc/ca-certificates/planted.crt", targets)).toBe(true);
+    expect(targets.literals).toContain("/opt/homebrew/etc");
+  });
+
   test("protects the file the command interpreter sources before every command", () => {
     const targets = tamperTargets({ repoRoot: repo, pathEnvironment: "", home: fixture, policyPath, writeProtectedRoots: [] });
     expect(isTamperProtected(path.join(fixture, ".zshenv"), targets)).toBe(true);

@@ -428,6 +428,19 @@ describe("exceptions", () => {
   ])("allows %s, since store paths are public regardless of the profile", (target) => {
     expect(classifyPath(target, config)).toBe("allow");
   });
+
+  // Homebrew's OpenSSL, and the Node built on it, load their root certificates
+  // from this file, so denying it breaks every HTTPS request they make.
+  const homebrewCaBundle = "/opt/homebrew/etc/ca-certificates/cert.pem";
+
+  test.skipIf(!fs.existsSync(homebrewCaBundle))("allows reading Homebrew's CA bundle", () => {
+    expect(classifyPath(homebrewCaBundle, config)).toBe("allow");
+  });
+
+  test("denies writes to Homebrew's CA bundle and to new files beside it", () => {
+    expect(classifyPath(homebrewCaBundle, config, "write")).toBe("deny");
+    expect(classifyPath("/opt/homebrew/etc/ca-certificates/planted.crt", config, "write")).toBe("deny");
+  });
 });
 
 describe("gitignore layer", () => {

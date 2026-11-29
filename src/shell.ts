@@ -294,8 +294,9 @@ export function failureHint(options: {
   if (tampered) {
     return conditional(
       `secret-guard: if this failed with "operation not permitted", it is because \`${tampered}\` is part of ` +
-        "what OpenCode loads at its next start, or a directory on PATH. No command may write those, " +
-        "so one command cannot disable the guard for the next. Make the change from your own terminal.",
+        "what OpenCode loads at its next start, a directory on PATH, a configured protected root, or a trust " +
+        "store such as Homebrew's CA bundle. No command may write those, so one command cannot disable the " +
+        "guard or plant a root certificate for the next. Make the change from your own terminal.",
     );
   }
 

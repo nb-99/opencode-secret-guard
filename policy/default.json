@@ -63,6 +63,7 @@
     "/\\.env\\.(example|sample|template|dist)$",
     "/\\.terraform/terraform\\.tfstate$",
     "^/private/etc/ssl/cert\\.pem$",
+    "^/opt/homebrew/etc/ca-certificates/cert\\.pem$",
     "^/nix/store/"
   ],
   "artifactAllowlist": [
