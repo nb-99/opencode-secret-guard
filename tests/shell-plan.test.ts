@@ -262,6 +262,16 @@ describe("failureHint", () => {
     expect(hint("printf x > ~/notes.md")).toBe("");
   });
 
+  test("explains a denied write to a trust store", () => {
+    const stores = { ...tamper, subpaths: [...tamper.subpaths, "/opt/homebrew/etc/ca-certificates"] };
+    const text = failureHint({
+      analysis: quiet, command: "cp evil.crt /opt/homebrew/etc/ca-certificates/", tamper: stores,
+      scrub: [], home: "/Users/test", cwd: "/Users/test/repo", backend: fakeBackend(),
+    }).text;
+    expect(text).toContain("/opt/homebrew/etc/ca-certificates/");
+    expect(text).toContain("trust store");
+  });
+
   test("names a protected path reached through a symlinked parent", () => {
     // The other direction: the word itself is unremarkable and only resolving
     // it lands inside a target. Both spellings have to be tested.

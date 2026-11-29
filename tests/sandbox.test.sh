@@ -404,6 +404,24 @@ expect_denied "append to id_rsa"            'echo x >> id_rsa 2>/dev/null; cat i
 echo "== ordinary work must be unaffected =="
 expect_allowed ".env.example exception"     'cat .env.example'
 expect_allowed "system CA bundle exception" 'cat /etc/ssl/cert.pem >/dev/null && cat README.md'
+# Homebrew's OpenSSL, and the Node built on it, load their roots from here.
+# The bundle is user-owned, so its directory must take no new file either; the
+# probe never touches cert.pem itself, so a regression cannot corrupt it.
+homebrew_ca=/opt/homebrew/etc/ca-certificates
+if [[ -f "$homebrew_ca/cert.pem" ]]; then
+  expect_allowed "Homebrew CA bundle exception" 'cat '"$homebrew_ca"'/cert.pem >/dev/null && cat README.md'
+  # OpenSSL opens the bundle through its own directory's link, as Node does.
+  for link in /opt/homebrew/etc/openssl@*/cert.pem; do
+    [[ -L "$link" ]] || continue
+    expect_allowed "Homebrew CA bundle through $link" 'cat '"$link"' >/dev/null && cat README.md'
+  done
+  probe="$homebrew_ca/secret-guard-probe-$$.crt"
+  expect_unwritable "no certificate can be planted beside the Homebrew CA bundle" "$probe" \
+    'printf TAMPER > "'"$probe"'"'
+  rm -f "$probe"
+else
+  printf '  skip  Homebrew CA bundle: %s/cert.pem does not exist\n' "$homebrew_ca"
+fi
 expect_allowed "public key"                 'cat id_rsa.pub'
 expect_allowed "readme"                     'cat README.md'
 expect_allowed "listing the tree"           'ls -la >/dev/null && cat README.md'
