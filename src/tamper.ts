@@ -20,7 +20,7 @@ import { configPath, opencodeCacheDirectory, opencodeConfigDirectory, opencodeDa
  * is `.zshenv`, which the interpreter every command runs under sources first.
  * So are the trees the policy names in `writeProtectedRoots`: a PATH entry is
  * protected as a link, but a Homebrew keg or an app bundle it leads to is not.
- * So are the trust stores in `TRUST_STORE_DIRECTORIES`, for a different reason.
+ * So is Homebrew's CA directory, for a different reason.
  *
  * Reads are never affected. `literals` are single files (or a directory node
  * that must not be renamed); `subpaths` are whole trees.
@@ -40,13 +40,13 @@ export const PACKAGE_DIRECTORY = path.dirname(path.dirname(fileURLToPath(import.
 const CONFIG_FILES = ["opencode.json", "opencode.jsonc", "package.json", "bun.lock", "bun.lockb"];
 
 /**
- * User-owned CA bundles that a secret exception makes readable. An exception
+ * Homebrew's user-owned CA bundle has a secret exception. An exception
  * grants writes too, and every Homebrew OpenSSL and Node process, sandboxed or
  * not, trusts what this directory holds. A planted root would let a command
  * intercept their TLS. The protection lives here rather than in the policy's
  * `writeProtectedRoots`, so a policy that replaces that key keeps it.
  */
-export const TRUST_STORE_DIRECTORIES = ["/opt/homebrew/etc/ca-certificates"];
+export const HOMEBREW_CA_DIRECTORY = "/opt/homebrew/etc/ca-certificates";
 const CODE_DIRECTORIES = ["plugin", "plugins", "tool", "tools", "node_modules"];
 
 /**
@@ -163,7 +163,7 @@ export function tamperTargets(options: {
     options.packageDirectory ?? PACKAGE_DIRECTORY,
     ...writablePathDirectories(options.pathEnvironment, options.repoRoot),
     ...options.writeProtectedRoots,
-    ...TRUST_STORE_DIRECTORIES,
+    HOMEBREW_CA_DIRECTORY,
   ]);
 
   if (options.repoRoot) {

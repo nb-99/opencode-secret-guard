@@ -437,6 +437,30 @@ describe("exceptions", () => {
     expect(classifyPath(homebrewCaBundle, config)).toBe("allow");
   });
 
+  test.each([homebrewCaBundle, "/private/etc/ssl/cert.pem"])("reads only the existing %s bundle on insensitive lookup", (bundle) => {
+    setMode("insensitive");
+    try {
+      const directory = path.dirname(bundle);
+      const link = path.join(repo, `${path.basename(directory)}-bundle.pem`);
+      fs.symlinkSync(bundle, link);
+      const expected = fs.lstatSync(bundle, { throwIfNoEntry: false })?.isFile() ? "allow" : "deny";
+      expect(classifyPath(bundle, config)).toBe(expected);
+      expect(classifyPath(link, config)).toBe(expected);
+      expect(classifyPaths([bundle, link], config)).toEqual(new Map([[bundle, expected], [link, expected]]));
+
+      expect(classifyPath(link, config, "write")).toBe("deny");
+      const withoutBundle = config.secretExceptions.filter((pattern) => pattern !== `^${directory}/cert\\.pem$`);
+      expect(classifyPath(link, { ...config, secretExceptions: withoutBundle })).toBe("deny");
+      expect(classifyPath(link, { ...config, denyRoots: [directory] })).toBe("deny");
+      expect(classifyPath(put(`${path.basename(directory)}/cert.pem`), config)).toBe("deny");
+
+      setMode("unknown");
+      expect(classifyPath(bundle, config)).toBe("deny");
+    } finally {
+      setMode("sensitive");
+    }
+  });
+
   test("denies writes to Homebrew's CA bundle and to new files beside it", () => {
     expect(classifyPath(homebrewCaBundle, config, "write")).toBe("deny");
     expect(classifyPath("/opt/homebrew/etc/ca-certificates/planted.crt", config, "write")).toBe("deny");

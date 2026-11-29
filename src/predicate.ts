@@ -1,14 +1,18 @@
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { findRepoRoot, HELM_SECRET_FILENAME_PATTERN, isGitIgnored, isPossiblyGitIgnored, possibleIgnoreVerdicts, primeIgnoreCache, trackedHelmSecretTemplate } from "./gitignore.ts";
-import { hasAliasLookup, inspectPath, inspectPaths, isExistingDirectory, isInside, realpath, type PathEvidence } from "./paths.ts";
+import { hasAliasLookup, hasUnknownLookup, inspectPath, inspectPaths, isExistingDirectory, isInside, realpath, type PathEvidence } from "./paths.ts";
 import { matchPathPattern, mayBeInside } from "./path-pattern.ts";
 import type { GuardConfig } from "./policy.ts";
 import { cacheDirectory } from "./policy.ts";
-import { mayBeTamperProtected, tamperTargets } from "./tamper.ts";
+import { HOMEBREW_CA_DIRECTORY, mayBeTamperProtected, tamperTargets } from "./tamper.ts";
 import { validExemptRoots } from "./exemptions.ts";
 
 export type FileOperation = "read" | "write";
+
+const caBundleExceptions = new Map<string, string>([HOMEBREW_CA_DIRECTORY, "/private/etc/ssl"].map((dir) =>
+  [`${dir}/cert.pem`, `^${dir}/cert\\.pem$`]));
 
 /**
  * Resolves a path argument the way the tools do: `~` expands to the home
@@ -75,6 +79,11 @@ function classifyEvidence(
     !possible(config.secretPatterns.filter((pattern) => pattern !== HELM_SECRET_FILENAME_PATTERN)) &&
     trackedHelmSecretTemplate(config.tools.git, canonical)) return "allow";
   if (certain(config.secretExceptions)) return "allow";
+  // For these two public files, the resolved directory entry identifies the
+  // bundle even when its policy regex cannot match every lookup spelling.
+  const bundleException = caBundleExceptions.get(canonical);
+  if (operation === "read" && bundleException && config.secretExceptions.includes(bundleException) &&
+    !hasUnknownLookup(inspected) && fs.lstatSync(canonical, { throwIfNoEntry: false })?.isFile()) return "allow";
   if (possible(config.secretPatterns)) return "deny";
   // An ignored *directory* stays listable, matching the profile: enumeration
   // reveals names, and names are not the secret. Its files stay denied.

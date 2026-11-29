@@ -366,9 +366,14 @@ Node built on it, load their roots from `/opt/homebrew/etc/ca-certificates/cert.
 so a secret exception makes that file readable. An exception grants writes as
 well, and unlike `/private/etc/ssl/cert.pem` this bundle is user-owned: a
 command could add a root that every Homebrew OpenSSL and Node process then
-trusts. `TRUST_STORE_DIRECTORIES` in `src/tamper.ts` protects the directory in
+trusts. `HOMEBREW_CA_DIRECTORY` in `src/tamper.ts` protects the directory in
 code, not through `writeProtectedRoots`, so a policy that replaces that key
 cannot make the bundle writable.
+
+On case-insensitive volumes, file tools allow a read when the path resolves to
+the existing Homebrew or system CA bundle and the policy includes that bundle's
+exact exception. A symlink to the bundle qualifies. A different `cert.pem` does
+not. Deny roots still take precedence.
 
 The cost is that `brew install`, `npm i -g` and anything else that writes into
 a `PATH` directory fails from the agent shell. The denial reaches the command
