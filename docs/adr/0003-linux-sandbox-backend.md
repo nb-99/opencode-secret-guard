@@ -150,6 +150,17 @@ inventory, `edit` permission for every entry, and the recheck after approval.
   entries, deepest first. It walks each path from the cleanup root with
   `O_NOFOLLOW`. An entry created after approval keeps its directory non-empty.
   That entry survives, and the worker reports a partial cleanup.
+- The inventory records each entry's device, inode and file type from the
+  existing `lstat` call, read with `bigint: true` so that 64-bit inodes keep
+  their precision. Before deleting an entry, the worker compares its `fstatat`
+  result with the recorded identity. On a mismatch it keeps the entry and
+  reports a partial cleanup. An entry replaced after approval, by a file, a
+  directory or a symlink, therefore survives. A process can still swap an
+  entry between the check and the deletion, because no kernel offers an unlink
+  that is conditional on the inode.
+- The worker reads the inventory from standard input or a file descriptor,
+  not from command-line arguments, because 4,096 long paths can exceed the
+  argument size limit.
 - On Linux, the worker runs under bubblewrap. The host is read-only, the
   cleanup root is bound writable onto itself, secret files are masked, and a
   delete-only seccomp filter blocks creation, data writes, truncation,
@@ -207,6 +218,8 @@ These differences from macOS remain and must be documented in
   - Writes to allowlisted build output persist on the host, including atomic
     replacement.
   - Renaming or hard-linking a masked file fails.
+  - An approved entry replaced after approval by a file, a directory or a
+    symlink survives cleanup, and the worker reports a partial cleanup.
   - With Windows interop working outside the guard and `WSL_INTEROP` unset,
     a harmless Windows executable cannot start inside it.
   - `systemd-run --user`, the Docker daemon and the system bus are
@@ -279,6 +292,11 @@ These differences from macOS remain and must be documented in
   the prototype, it deleted a file created after approval. We rejected
   approving whole directories instead of entries, because the user would not
   see the files that get deleted.
+- **Cleanup entry identity.** We rejected checking paths only, because the
+  worker would delete a replacement that reuses an approved name. We rejected
+  also comparing size and change time of files, because the approval prompt
+  shows paths, not contents, and the check would skip files that a tool only
+  touched.
 - **Helper language.** Rust offers compiler-checked memory safety, but adds a
   toolchain and crates to the Nix build for helpers under 100 lines. Go's
   multi-threaded runtime conflicts with entering a user namespace, which
@@ -299,9 +317,6 @@ These differences from macOS remain and must be documented in
 - [#66](https://github.com/nb-99/opencode-secret-guard/issues/66) hardens the
   macOS backend toward the same process and host boundary.
 - Open points:
-  - Whether the deletion worker records each entry's device and inode at
-    approval, so that an entry replaced by a symlink fails instead of losing
-    only the symlink.
   - A general rule for finding host Unix socket services, instead of a fixed
     list of paths.
   - The outcome of the case-insensitive tests on `/mnt/c`.
