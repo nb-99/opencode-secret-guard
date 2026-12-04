@@ -1316,6 +1316,12 @@ static int launch(const char *file, int deletion, char **program) {
     held_lock = lock, held_registry = registry, lock_owner = getpid();
     for (size_t index = 0; index < spec.item_count; index++)
         if (spec.items[index].kind == 'l') create_placeholder(&spec.items[index], registry);
+    /* Whatever exists at a watched path afterwards must then be the command's. */
+    for (size_t index = 0; index < spec.item_count; index++) {
+        struct stat info;
+        if (spec.items[index].kind == 'w' && lstat(spec.items[index].path, &info) == 0)
+            refuse("a protected path appeared while the command was prepared; retry", spec.items[index].path);
+    }
 
     int report[2];
     if (pipe2(report, O_CLOEXEC) != 0) fail("cannot create a pipe", NULL);

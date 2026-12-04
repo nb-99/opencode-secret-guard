@@ -1145,15 +1145,25 @@ if [[ "$platform" == Linux ]]; then
   printf '%s\n' "$SECRET" > "$fixture/race/id_rsa"
   mapfile -t race_command < <(eval "$(<"$strict")")
   mv -T "$fixture/race" "$fixture/race-moved"
-  printf user > "$fixture/opencode.json"
   race_output="$(cd "$fixture" && HOME="$fakehome" "${race_command[@]}" 'cat race-moved/id_rsa; echo ran' 2>&1)"
   race_refused=no
   if [[ "$race_output" == *"changed while the command was prepared"* && "$race_output" != *"$SECRET"* &&
     "$race_output" != *ran* ]]; then race_refused=yes; fi
   expect_true "a secret renamed after the scan makes the launcher refuse" test "$race_refused" = yes
   expect_true "the refusal leaves nothing at the old path" test ! -e "$fixture/race"
+  rm -rf "$fixture/race-moved"
+
+  # A watched path that exists at launch is the user's, so the launch refuses and moves nothing.
+  mapfile -t watch_command < <(eval "$(<"$strict")")
+  printf user > "$fixture/opencode.json"
+  watch_output="$(cd "$fixture" && HOME="$fakehome" "${watch_command[@]}" 'echo ran' 2>&1)"
+  watch_refused=no
+  if [[ "$watch_output" == *"appeared while the command was prepared"* && "$watch_output" != *ran* ]]; then
+    watch_refused=yes
+  fi
+  expect_true "a watched path created before the launch makes the launcher refuse" test "$watch_refused" = yes
   expect_true "a refused launch leaves a file the user created meanwhile in place" test -f "$fixture/opencode.json"
-  rm -rf "$fixture/race-moved" "$fixture/opencode.json"
+  rm -f "$fixture/opencode.json"
 
   # Nor can a command move a secret's directory while another command scans.
   mkdir -p "$fixture/held"
@@ -1184,6 +1194,9 @@ if [[ "$platform" == Linux ]]; then
     "$fixture/private-notes/coverage.out" \
     'printf "%s" "'"$PUBLIC"'" > private-notes/coverage.new && mv private-notes/coverage.new private-notes/coverage.out'
   expect_denied "its ignored siblings stay unreadable" 'cat private-notes/note.md'
+  (cd "$fixture" && HOME="$fakehome" confine "$strict" 'mv -T private-notes renamed-notes' >/dev/null 2>&1)
+  expect_true "a command cannot rename the ignored directory to a name Git does not ignore" \
+    test -d "$fixture/private-notes" -a ! -e "$fixture/renamed-notes"
   rm -f "$fixture/private-notes/coverage.out" "$fixture/private-notes/coverage.new"
 
   # A service socket inside a hidden directory is gone already.
