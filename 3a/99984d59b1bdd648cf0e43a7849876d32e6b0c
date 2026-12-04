@@ -1,0 +1,19 @@
+docs/adr/0003-linux-sandbox-backend.md
+  s_1eb89a165a1a56::t_318d0379c20d92 1-309
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3a99984d59b1bdd648cf0e43a7849876d32e6b0c",
+  "prompts": {},
+  "sessions": {
+    "s_1eb89a165a1a56": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dca23e863ffePuKyUkOVW8ZhLo",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
