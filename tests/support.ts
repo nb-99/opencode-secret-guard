@@ -94,3 +94,11 @@ export function stubHostSandbox(initial: () => HostSandbox = () => ({ backend: f
     },
   };
 }
+
+/** A policy without the keys configVersion 9 added, so a test can declare an older version. */
+export function withoutVersion9Keys(policy: Record<string, unknown>): Record<string, unknown> {
+  const { scanExcludedRoots: _, ...rest } = policy;
+  const groups = Object.entries((policy.relaxationGroups ?? {}) as Record<string, Record<string, unknown>>)
+    .map(([name, { allowSockets: __, ...group }]) => [name, group]);
+  return { ...rest, relaxationGroups: Object.fromEntries(groups) };
+}
