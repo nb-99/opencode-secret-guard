@@ -309,23 +309,31 @@ effect on Linux.
 3. The launcher reads and deletes the specification. It refuses a file that
    another user owns or that others can read.
 4. It creates the placeholders for missing protected paths (see below).
-5. It forks. The child enters a new user and mount namespace and pins the
-   protected entries with `open_tree` and `move_mount`, without following
-   symlinks. It then builds the seccomp filter, sets `no_new_privs`, unsets
-   `WSL_INTEROP` and executes bubblewrap.
+5. It forks. The child enters a new user and mount namespace and applies the
+   file layout with `open_tree`, `fsmount` and `move_mount`, parents first and
+   without following symlinks: it pins the protected entries, covers the
+   masked files and hides the hidden directories. It then builds the seccomp
+   filter, sets `no_new_privs`, unsets `WSL_INTEROP` and executes bubblewrap.
 6. bubblewrap creates new user, PID, IPC, UTS and mount namespaces, mounts a
-   fresh `/proc` and `/dev`, binds the host root writable onto `/`, applies
-   the layout, installs the filter and runs zsh. It
+   fresh `/proc` and `/dev`, binds the host root writable onto `/`, hides the
+   host services, installs the filter and runs zsh. It
    shares the network namespace and refuses further user namespaces.
 7. The parent stays in the host namespace and forwards signals. When the
    command ends, it quarantines watched paths, removes placeholders that no
    other launcher still needs, and exits with the command's status.
 
-A pin made in the launcher's namespace becomes a locked mount in
+A mount made in the launcher's namespace becomes a locked mount in
 bubblewrap's nested namespace, so the command cannot unmount it to reach the
-entry underneath. If an entry appears or changes between the scan and the
-launch, the launcher refuses with "a protected path appeared while the command
-was prepared; retry".
+entry underneath. The scan records the device and inode of each file it masks
+and each directory it hides. The launcher opens every such path without
+following symlinks and mounts onto the open descriptor only if the identity
+still matches. Another program could otherwise rename a secret's directory
+between the scan and the launch and leave the mask on an empty path. A
+mismatch, or a missing path that has appeared, makes the launcher refuse with
+"a protected path changed while the command was prepared; retry" or "a
+protected path appeared while the command was prepared; retry". The check
+covers the entries the scan identified. A secret created after the scan is
+covered by the next command, as the differences below describe.
 
 ### Mount layout
 
@@ -341,14 +349,16 @@ A hidden directory holds only `.secret-guard-hidden`, a file that says why the
 directory looks empty: Git ignores it, it matches a secret pattern, it is a
 `denyRoots` entry, the scan could not list it, its file system may match
 names regardless of case, it is a Windows drive, or it holds host service
-sockets. Entries that the plan allows inside a hidden directory are bound
-back: allowlisted build output in an ignored tree, an `exemptRoots` entry, and
+sockets, or it is a second mount of a protected tree (see below). Entries
+that the plan allows inside a hidden directory are bound back: allowlisted build output in an ignored tree, an `exemptRoots` entry, and
 the relaxation group's `allowPaths`. The walk that finds allowlisted names in
 ignored trees shares the budget of 4,096 directories with the macOS profile.
 Whatever lies beyond the budget stays hidden.
 
 A mount point cannot be renamed or removed, so a pinned entry fails with
-`EBUSY` where macOS reports `EPERM`.
+`EBUSY` where macOS reports `EPERM`. No mount can cover a symlink, so a
+Git-ignored or `denyRoots` symlink is pinned read-only instead of masked. It
+keeps pointing where it did, and the rules for its target apply.
 
 **Placeholders.** A missing protected path, such as `~/.aws/credentials` or
 `~/.config/opencode/opencode.json`, must stay missing, so the mount layout
@@ -366,9 +376,12 @@ after the command, so the placeholder exists only for the command's duration.
 **Watches.** Inside the repository, a placeholder would show up in
 `git status`. A missing protected path there, such as `<repo>/.opencode`, is
 watched instead. After the command, the launcher renames anything the command
-created there to `<path>.secret-guard-quarantine-<time>`, prints a warning,
-and turns exit status 0 into 1. OpenCode therefore never loads a plugin a
-command created, but the command could create it while it ran.
+created there to `<path>.secret-guard-quarantine-<time>-<random>`, prints a
+warning, and turns exit status 0 into 1. The 16 random hexadecimal digits keep
+the command from claiming the name in advance. OpenCode therefore never loads
+a plugin a command created, but the command could create it while it ran. If
+the launcher itself is killed with `SIGKILL`, nothing is quarantined: the
+created path stays, and the next command still treats it as protected.
 
 ### Scan
 
@@ -396,6 +409,16 @@ hidden. If it contains the repository or the working directory, the command
 is refused with the remedy: move the checkout to a Linux file system or use
 `files-only`. A directory the scan cannot list is hidden for the same reason,
 and refused when it contains the working directory.
+
+**Second mounts.** Masks cover paths, so a second mount of the same file
+system shows the files without them. WSLg, for example, mounts the root file
+system again at `/mnt/wslg/distro` and the runtime directory at
+`/mnt/wslg/run/user/$UID`, whose session bus would start any program outside
+the sandbox through `systemd-run --user`. The resolver reads
+`/proc/self/mountinfo` and finds, for each scan root, `denyRoots` entry and
+hidden service directory, every other mount of the same device that shows
+it. It hides each such alias as a whole, unless the alias holds a scan root
+or the working directory.
 
 **Windows drives.** WSL mounts Windows drives such as `/mnt/c` outside every
 scan root, so a secret on them, such as `/mnt/c/Users/<you>/.ssh/id_rsa`,
@@ -436,7 +459,8 @@ namespaces, the permission to mount in one, `open_tree`/`move_mount` (Linux
 5.2) or `mount_setattr` (Linux 5.12). Ubuntu 23.10 and later create user
 namespaces but let only programs with an AppArmor profile mount in them, so
 the probe fails there until `kernel.apparmor_restrict_unprivileged_userns` is
-0 or an AppArmor profile covers the store's bubblewrap.
+0 or AppArmor profiles cover both the store's bubblewrap and
+`secret-guard-launch`, which mounts the file layout in its own namespace.
 
 ### Differences from macOS
 
@@ -458,15 +482,17 @@ the probe fails there until `kernel.apparmor_restrict_unprivileged_userns` is
   as `.env.example` inside an ignored directory stays hidden.
 - A hidden directory lists as empty apart from its marker. macOS lets
   `ls` list an ignored directory.
-- A `secretExceptions` match inside a directory that a secret pattern covers
-  as a whole, such as an exception under `~/.ssh/`, stays hidden. macOS
-  allows it, because its exception rules follow the pattern denies.
 - Pinned directory nodes fail renames with `EBUSY` instead of `EPERM`.
+- A file cannot be renamed into or out of a pinned directory, or a directory
+  restored inside a hidden one, because the two sides lie on different mounts.
+  `rename` fails with `EXDEV`, and `mv` falls back to copying and deleting.
 - Placeholders for missing protected paths appear on the host while a command
   runs. A protected path a command creates inside the repository is renamed
   afterwards, and the command fails.
 - Windows drives, the user runtime directory, container and system bus
-  sockets and the SSH agent are hidden. macOS allows Unix sockets.
+  sockets and the SSH agent are hidden. macOS allows Unix sockets. Second
+  mounts of protected trees, such as WSLg's `/mnt/wslg/distro`, are hidden
+  too.
 - A checkout on a case-insensitive, unknown or unlistable file system is
   refused.
 - A setuid binary runs without gaining privilege. macOS refuses to run it.
@@ -478,8 +504,9 @@ Measured on WSL2 (kernel 6.18, 24 threads) with the installed package, for
 
 | Case                                                                 | Latency    | Mounts inside (host) |
 | -------------------------------------------------------------------- | ---------- | -------------------- |
-| This repository; a home of 2.0 million entries, 0.63 million scanned | 315–364 ms | 542 (57)             |
+| This repository; a home of 2.0 million entries, 0.63 million scanned | 360–410 ms | 535 (57)             |
 | A repository whose allowlisted `node_modules` has 72,537 entries     | 297–315 ms | 536 (57)             |
+| A repository with 3,000 `.env` files and 200 ignored directories     | 490–580 ms | 3,730 (57)           |
 | A checkout on `/mnt/c`                                               | 395 ms     | refused              |
 
 The first command after a cold file cache took 1.5 s. The resolver accounts
@@ -488,7 +515,9 @@ Git's ignored-path list dominate. The allowlisted dependency tree adds no
 mounts and no measurable latency, because it stays visible and writable. In
 the second repository, the layout held 24 hidden directories, about 170 masks,
 219 pins, 9 placeholders and 3 watches. A Windows drive costs a tmpfs, a
-marker and a remount, whatever it holds.
+marker and a remount, whatever it holds. Each mask and hidden directory adds
+about 0.04 ms. The launcher closes each entry's descriptors once the entry is
+mounted, so the descriptor count does not grow with the layout.
 
 ## Renames and hard links
 
