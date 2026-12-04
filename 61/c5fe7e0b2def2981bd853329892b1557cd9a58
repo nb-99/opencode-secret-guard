@@ -1,0 +1,21 @@
+.github/workflows/check.yml
+  s_135539e2813889::t_14df6d92ec3516 15,20
+  s_135539e2813889::t_ee685dfd122ef6 36-40
+  s_135539e2813889::t_859592a512a193 41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "61c5fe7e0b2def2981bd853329892b1557cd9a58",
+  "prompts": {},
+  "sessions": {
+    "s_135539e2813889": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dbf340976ffegIlGQ4gj8mlR2d",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
