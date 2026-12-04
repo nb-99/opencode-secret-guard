@@ -1,0 +1,33 @@
+prototype/linux-backend-feasibility-65/test3-wsl-interop.sh
+  s_1eb89a165a1a56::t_cff21e411491f1 1-75
+prototype/linux-backend-feasibility-65/README.md
+  s_1eb89a165a1a56::t_4230863e7a81f2 1-36
+prototype/linux-backend-feasibility-65/seccomp-gen.c
+  s_1eb89a165a1a56::t_cff21e411491f1 1-63
+prototype/linux-backend-feasibility-65/test2-tamper.sh
+  s_1eb89a165a1a56::t_cff21e411491f1 1-73
+prototype/linux-backend-feasibility-65/test1-cleanup.sh
+  s_1eb89a165a1a56::t_cff21e411491f1 1-119
+prototype/linux-backend-feasibility-65/pinmount.c
+  s_1eb89a165a1a56::t_cff21e411491f1 1-64
+prototype/linux-backend-feasibility-65/cleanup-worker.c
+  s_1eb89a165a1a56::t_cff21e411491f1 1-80
+prototype/linux-backend-feasibility-65/test3b-host-sockets.sh
+  s_1eb89a165a1a56::t_cff21e411491f1 1-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d6acb3094b064e4a8c70498e69e05569da78f269",
+  "prompts": {},
+  "sessions": {
+    "s_1eb89a165a1a56": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dca23e863ffePuKyUkOVW8ZhLo",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
