@@ -327,13 +327,20 @@ bubblewrap's nested namespace, so the command cannot unmount it to reach the
 entry underneath. The scan records the device and inode of each file it masks
 and each directory it hides. The launcher opens every such path without
 following symlinks and mounts onto the open descriptor only if the identity
-still matches. Another program could otherwise rename a secret's directory
-between the scan and the launch and leave the mask on an empty path. A
-mismatch, or a missing path that has appeared, makes the launcher refuse with
-"a protected path changed while the command was prepared; retry" or "a
-protected path appeared while the command was prepared; retry". The check
-covers the entries the scan identified. A secret created after the scan is
-covered by the next command, as the differences below describe.
+still matches. A program outside the sandbox could otherwise rename a
+secret's directory between the scan and the launch and leave the mask on an
+empty path. A mismatch, or a missing path that has appeared, makes the
+launcher refuse with "a protected path changed while the command was
+prepared; retry" or "a protected path appeared while the command was
+prepared; retry". A refused launch runs nothing, so it quarantines nothing.
+
+A command cannot move a secret itself: the masked file is a mount point, and
+each directory between it and its scan root is pinned. Without those pins, a
+command could rename a secret's directory back and forth while another
+command's scan runs, and that scan would miss the secret. The identity check
+covers only the entries the scan found. A secret created after the scan, or
+moved by a program outside the sandbox while the scan runs, is covered by the
+next command, as the differences below describe.
 
 ### Mount layout
 
@@ -350,10 +357,20 @@ directory looks empty: Git ignores it, it matches a secret pattern, it is a
 `denyRoots` entry, the scan could not list it, its file system may match
 names regardless of case, it is a Windows drive, or it holds host service
 sockets, or it is a second mount of a protected tree (see below). Entries
-that the plan allows inside a hidden directory are bound back: allowlisted build output in an ignored tree, an `exemptRoots` entry, and
-the relaxation group's `allowPaths`. The walk that finds allowlisted names in
-ignored trees shares the budget of 4,096 directories with the macOS profile.
-Whatever lies beyond the budget stays hidden.
+that the plan allows inside a hidden directory are bound back: allowlisted
+build output in an ignored tree, an `exemptRoots` entry, and the relaxation
+group's `allowPaths`. The walk that finds allowlisted names in ignored trees
+shares the budget of 4,096 directories with the macOS profile. Whatever lies
+beyond the budget stays hidden. A restored entry keeps the write protection
+the rules give it. A dependency in an ignored `.opencode`, for example, is
+restored read-only.
+
+A file bound back could not be replaced by a rename, because it would be a
+mount point in a directory the command cannot write. So when an ignored
+directory holds an allowed file, such as `coverage.out`, it is not hidden.
+The directories that lead to the file stay in place and writable. Each of
+their other entries is covered: a directory is hidden, a file masked and a
+symlink pinned read-only.
 
 A mount point cannot be renamed or removed, so a pinned entry fails with
 `EBUSY` where macOS reports `EPERM`. No mount can cover a symlink, so a
@@ -417,8 +434,11 @@ system again at `/mnt/wslg/distro` and the runtime directory at
 the sandbox through `systemd-run --user`. The resolver reads
 `/proc/self/mountinfo` and finds, for each scan root, `denyRoots` entry and
 hidden service directory, every other mount of the same device that shows
-it. It hides each such alias as a whole, unless the alias holds a scan root
-or the working directory.
+it or a mount beneath it. A directory bind-mounted into home, such as
+`~/.ssh` from `/persist/ssh`, is thus also hidden at its source. Each such
+alias is hidden as a whole. A scan root inside an alias, such as a working
+directory reached through `/mnt/wslg/distro`, is restored and scanned at that
+path, so the rest of the alias stays hidden.
 
 **Windows drives.** WSL mounts Windows drives such as `/mnt/c` outside every
 scan root, so a secret on them, such as `/mnt/c/Users/<you>/.ssh/id_rsa`,
@@ -477,12 +497,16 @@ the probe fails there until `kernel.apparmor_restrict_unprivileged_userns` is
 - A new ignored file in a visible directory stays visible for the rest of the
   command.
 - Git-ignored paths are read-only: an ignored directory is empty and read-only,
-  and an ignored file is masked. macOS denies only their reads. Builds that
+  and an ignored file is masked. macOS denies only their reads. An ignored
+  directory that leads to an allowed file stays writable, and lists its
+  covered entries. Builds that
   write ignored output must list it in `artifactAllowlist`. An exception such
   as `.env.example` inside an ignored directory stays hidden.
 - A hidden directory lists as empty apart from its marker. macOS lets
   `ls` list an ignored directory.
-- Pinned directory nodes fail renames with `EBUSY` instead of `EPERM`.
+- Pinned directory nodes fail renames with `EBUSY` instead of `EPERM`. Every
+  directory that leads from a scan root to a secret is pinned, so a command
+  cannot rename it. macOS allows that rename.
 - A file cannot be renamed into or out of a pinned directory, or a directory
   restored inside a hidden one, because the two sides lie on different mounts.
   `rename` fails with `EXDEV`, and `mv` falls back to copying and deleting.
@@ -998,7 +1022,9 @@ standard input: the root and every entry with the device, inode and type that
 component at a time, without following symlinks, and deletes the entries
 deepest first. An entry whose identity no longer matches was replaced after
 approval and stays. A directory that gained an entry after approval cannot be
-removed and stays too. Either way the worker exits with status 1 and the tool
+removed and stays too. On Linux, an entry that the deletion confinement
+covers with a mount is reported as protected by the policy. Either way the
+worker exits with status 1 and the tool
 reports a partial cleanup. A process can still swap an entry between the check
 and the deletion, and a new entry that reuses a deleted entry's inode number
 passes the check, because no kernel offers an unlink conditional on the inode.
@@ -1011,8 +1037,10 @@ profile-cache restriction remain effective. The macOS backend passes the
 profile directly with `sandbox-exec -p`; it does not introduce a
 scope-dependent cache entry or nest an existing sandbox. On Linux, bubblewrap
 mounts the host read-only and binds only the cleanup root writable. Each
-approved entry the strict policy forbids changing, such as a secret file, is
-bound read-only onto itself, so the worker cannot remove it. A delete-only
+approved entry the strict policy forbids changing becomes a mount, so the
+worker cannot remove it: a secret file is masked, a directory keeps its own
+node in place while its approved contents go, and any other entry, such as a
+symlink, is pinned read-only. A delete-only
 seccomp filter blocks everything but deletion, as described in
 [Isolation beyond files](#isolation-beyond-files).
 
