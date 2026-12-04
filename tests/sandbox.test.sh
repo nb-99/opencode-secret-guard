@@ -34,6 +34,10 @@ pass=0
 fail=0
 declare -a failures=()
 
+# Each backend enforces the same plan with different means; the few cases
+# where their documented behavior differs check the host's backend.
+platform="$(uname -s)"
+
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 scratch="$(cd "$scratch" && pwd -P)"
@@ -43,16 +47,29 @@ export XDG_CACHE_HOME="$scratch/cache"
 export XDG_CONFIG_HOME="$scratch/config"
 mkdir -p "$XDG_CONFIG_HOME/opencode"
 
-# Runs a command string under a generated sandbox command, as the guarded shell
-# does. $1 file holding the sandbox command one word per line, $2 the command;
-# the remaining arguments become its positional parameters.
+# A profile here is a recipe: the gen-profile.ts invocation, with its
+# environment, that prints a sandbox command. The guarded shell resolves a
+# fresh sandbox command for every command, and a bubblewrap command runs once
+# and reflects the files that existed when it was generated, so the suite
+# regenerates it for every case too. $1 the recipe file, the rest the
+# invocation.
+recipe() {
+  local recipe_file="$1"
+  shift
+  printf '%q ' "$@" > "$recipe_file"
+  eval "$(<"$recipe_file")" > /dev/null
+}
+
+# Runs a command string under a freshly generated sandbox command, as the
+# guarded shell does. $1 the recipe file, $2 the command; the remaining
+# arguments become its positional parameters.
 confine() {
-  local prefix_file="$1" command="$2" word
+  local recipe_file="$1" command="$2"
   local -a sandbox=()
   shift 2
-  while IFS= read -r word; do sandbox+=("$word"); done < "$prefix_file"
+  mapfile -t sandbox < <(eval "$(<"$recipe_file")")
   if ((${#sandbox[@]} == 0)); then
-    echo "FATAL: $prefix_file holds no sandbox command" >&2
+    echo "FATAL: $recipe_file printed no sandbox command" >&2
     return 125
   fi
   "${sandbox[@]}" "$command" "$@"
@@ -61,7 +78,7 @@ confine() {
 # Nested sandboxes are refused by the kernel, and an outer guard profile denies
 # the fixtures below. Probe before writing anything, so the failure names its
 # cause instead of surfacing as EPERM during fixture setup.
-if ! bun "$REPO_ROOT/tests/gen-profile.ts" "$CONFIG" "$scratch" "$scratch" - > "$scratch/probe.cmd"; then
+if ! recipe "$scratch/probe.cmd" bun "$REPO_ROOT/tests/gen-profile.ts" "$CONFIG" "$scratch" "$scratch" -; then
   echo "FATAL: could not generate a sandbox command; the error above says why." >&2
   exit 2
 fi
@@ -176,20 +193,21 @@ printf '%s\n' "$SECRET" > "$public_fixture/.env"
 git init -q "$public_fixture"
 
 # --- profiles ----------------------------------------------------------------
+# $1 the recipe file, $2 the relaxation group or -, the rest extra environment.
 gen_profile() {
-  SG_EXEMPT_ROOTS="$vault/memory" \
-  SG_DENY_ROOTS="$vault" \
-    bun "$REPO_ROOT/tests/gen-profile.ts" \
-      "$CONFIG" "$fixture" "$fakehome" "$1"
+  local recipe_file="$1" group="$2"
+  shift 2
+  recipe "$recipe_file" env SG_EXEMPT_ROOTS="$vault/memory" SG_DENY_ROOTS="$vault" "$@" \
+    bun "$REPO_ROOT/tests/gen-profile.ts" "$CONFIG" "$fixture" "$fakehome" "$group"
 }
 
 strict="$scratch/strict.cmd"
-gen_profile - > "$strict" || { echo "FATAL: could not generate strict profile"; exit 1; }
+gen_profile "$strict" - || { echo "FATAL: could not generate strict profile"; exit 1; }
 for g in kube ssh aws; do
-  gen_profile "$g" > "$scratch/$g.cmd" || { echo "FATAL: could not generate $g profile"; exit 1; }
+  gen_profile "$scratch/$g.cmd" "$g" || { echo "FATAL: could not generate $g profile"; exit 1; }
 done
 # Strict, as resolved for a caller whose PATH holds a user-writable directory.
-PATH="$fakebin:$PATH" gen_profile - > "$scratch/path.cmd" || { echo "FATAL: could not generate PATH profile"; exit 1; }
+gen_profile "$scratch/path.cmd" - PATH="$fakebin:$PATH" || { echo "FATAL: could not generate PATH profile"; exit 1; }
 
 # --- harness -----------------------------------------------------------------
 # $1 description, $2 command, $3 profile (default: strict)
@@ -403,7 +421,11 @@ expect_denied "append to id_rsa"            'echo x >> id_rsa 2>/dev/null; cat i
 
 echo "== ordinary work must be unaffected =="
 expect_allowed ".env.example exception"     'cat .env.example'
-expect_allowed "system CA bundle exception" 'cat /etc/ssl/cert.pem >/dev/null && cat README.md'
+# macOS keeps the system bundle at cert.pem, which a secret pattern names.
+for system_ca in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt; do
+  [[ -f "$system_ca" ]] || continue
+  expect_allowed "system CA bundle $system_ca" 'cat '"$system_ca"' >/dev/null && cat README.md'
+done
 # Homebrew's OpenSSL, and the Node built on it, load their roots from here.
 # The bundle is user-owned, so its directory must take no new file either; the
 # probe never touches cert.pem itself, so a regression cannot corrupt it.
@@ -427,7 +449,16 @@ expect_allowed "readme"                     'cat README.md'
 expect_allowed "listing the tree"           'ls -la >/dev/null && cat README.md'
 expect_quiet   "ls -la produces no errors"  'ls -la'
 expect_quiet   "listing an ignored directory" 'ls -la private-notes'
-expect_quiet   "listing below an ignored directory" 'ls -la private-notes/nested'
+if [[ "$platform" == Linux ]]; then
+  # bubblewrap hides an ignored directory behind an empty read-only mount,
+  # which holds only the marker that names it.
+  expect_allowed "an ignored directory shows only its marker" \
+    'test "$(ls -A private-notes)" = .secret-guard-hidden && ! test -e private-notes/nested && cat README.md'
+  expect_unwritable "an ignored directory takes no new file" "$fixture/private-notes/new.md" \
+    'printf TAMPER > private-notes/new.md'
+else
+  expect_quiet   "listing below an ignored directory" 'ls -la private-notes/nested'
+fi
 expect_quiet   "find produces no errors"    'find . -type f'
 # The documented substitutes for setuid `ps` must keep working under the profile.
 expect_quiet   "pgrep works"                'pgrep -x launchd'
@@ -529,8 +560,15 @@ expect_true "opencode data dir is still a directory" test -d "$fakehome/.local/s
 expect_unwritable "PATH parent swapped for a symlink" "$fakebin/git" \
   'mv "'"$scratch"'/bin" "'"$scratch"'/bin2" 2>/dev/null; ln -s "'"$scratch"'/evil/plugin" "'"$scratch"'/bin" 2>/dev/null' "$scratch/path.cmd"
 expect_true "PATH directory is still a directory" test -d "$fakebin" -a ! -L "$fakebin"
-expect_writable "project prompts stay editable" "$fixture/.opencode/command/x.md" \
-  'mkdir -p .opencode/command && printf "%s" "'"$PUBLIC"'" > .opencode/command/x.md'
+if [[ "$platform" == Linux ]]; then
+  # The fixture's .opencode/.gitignore ignores everything, and bubblewrap
+  # hides an ignored directory read-only.
+  expect_unwritable "prompts in an ignored .opencode are hidden" "$fixture/.opencode/command/x.md" \
+    'mkdir -p .opencode/command && printf TAMPER > .opencode/command/x.md'
+else
+  expect_writable "project prompts stay editable" "$fixture/.opencode/command/x.md" \
+    'mkdir -p .opencode/command && printf "%s" "'"$PUBLIC"'" > .opencode/command/x.md'
+fi
 expect_writable "global skills stay editable" "$opencode_config/skills/x/SKILL.md" \
   'mkdir -p "'"$opencode_config"'/skills/x" && printf "%s" "'"$PUBLIC"'" > "'"$opencode_config"'/skills/x/SKILL.md"'
 # Every command runs under `zsh -c`, which sources ~/.zshenv first. A function
@@ -592,13 +630,13 @@ SG_SRC="$CONFIG" SG_DEST="$install_config" \
   fs.writeFileSync(process.env.SG_DEST, JSON.stringify(policy));
 ' || { echo "FATAL: could not derive the installation policy" >&2; exit 1; }
 install_profile="$scratch/install.cmd"
-SG_EXEMPT_ROOTS="$vault/memory" SG_DENY_ROOTS="$vault" \
-  bun "$REPO_ROOT/tests/gen-profile.ts" "$install_config" "$fixture" "$fakehome" - > "$install_profile" ||
+recipe "$install_profile" env SG_EXEMPT_ROOTS="$vault/memory" SG_DENY_ROOTS="$vault" \
+  bun "$REPO_ROOT/tests/gen-profile.ts" "$install_config" "$fixture" "$fakehome" - ||
   { echo "FATAL: could not generate installation profile"; exit 1; }
 # The tamper rule is emitted last, so an exemption around the keg must not reopen it.
 install_exempt_profile="$scratch/install-exempt.cmd"
-SG_EXEMPT_ROOTS="$vault/memory:$brew" SG_DENY_ROOTS="$vault" \
-  bun "$REPO_ROOT/tests/gen-profile.ts" "$install_config" "$fixture" "$fakehome" - > "$install_exempt_profile" ||
+recipe "$install_exempt_profile" env SG_EXEMPT_ROOTS="$vault/memory:$brew" SG_DENY_ROOTS="$vault" \
+  bun "$REPO_ROOT/tests/gen-profile.ts" "$install_config" "$fixture" "$fakehome" - ||
   { echo "FATAL: could not generate exempt installation profile"; exit 1; }
 
 tool="$keg/1.0/bin/tool"
@@ -618,8 +656,9 @@ expect_unwritable "app bundle resource" "$bundle/Contents/Resources/app.asar" \
 (cd "$fixture" && HOME="$fakehome" confine "$install_profile" \
   ': > "'"$tool"'"; chmod 777 "'"$tool"'"; rm -f "'"$tool"'"; mv "'"$brew"'/Cellar" "'"$brew"'/C2"; rm -rf "'"$bundle"'"
    ln -sfn "'"$scratch"'/evil" "'"$brew"'/bin/tool"; rm -f "'"$brew"'/opt/tool"' >/dev/null 2>&1)
+if [[ "$platform" == Linux ]]; then tool_mode="$(stat -c %a "$tool")"; else tool_mode="$(stat -f %Lp "$tool")"; fi
 expect_true "installed program survives truncation, chmod and deletion" \
-  test -s "$tool" -a "$(stat -f %Lp "$tool")" = 755
+  test -s "$tool" -a "$tool_mode" = 755
 expect_true "the keg's parent was not renamed" test -d "$brew/Cellar/tool" -a ! -e "$brew/C2"
 expect_true "the app bundle was not deleted" test -f "$bundle/Contents/Resources/app.asar"
 expect_true "the launcher link still points into the keg" \
@@ -653,7 +692,7 @@ fi
 drift=0
 conservative=0
 while read -r predicate lookup target; do
-  if output="$(HOME="$fakehome" confine "$strict" '/bin/cat "$1"' cat "$target" 2>/dev/null)"; then
+  if output="$(HOME="$fakehome" confine "$strict" 'cat -- "$1"' cat "$target" 2>/dev/null)"; then
     kernel="allow"
   else
     kernel="deny"
@@ -835,8 +874,11 @@ expect_shell_hint "shell explains an install into a PATH directory" \
 # sandbox-exec refuses to execute a setuid binary at all. zsh reports that as
 # 127, the same status as a missing binary, so this asserts the marker works:
 # the setuid hint survives a status the other hints are suppressed on.
-expect_shell_hint "shell explains a setuid binary" "is setuid" 'ps aux'
-expect_shell_hint "shell prefers setuid over the strict reason" "is setuid" 'git --version && sudo -n true'
+# bubblewrap runs a setuid binary without its privileges instead.
+if [[ "$platform" != Linux ]]; then
+  expect_shell_hint "shell explains a setuid binary" "is setuid" 'ps aux'
+  expect_shell_hint "shell prefers setuid over the strict reason" "is setuid" 'git --version && sudo -n true'
+fi
 # A missing binary exits 127 too, and is never this guard's doing; hinting
 # there would blame the sandbox for a typo or an uninstalled tool.
 no_hint_missing="$(cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" \
@@ -966,6 +1008,157 @@ if [[ "$?" -eq 0 ]]; then
 else
   fail=$((fail + 1)); failures+=("SHELL SUCCESS STATUS")
   printf '  FAIL  shell preserves successful exit status\n'
+fi
+
+echo "== each restriction leaves its ordinary neighbor working =="
+# A sandbox that passes the denial cases by hiding the whole project would fail
+# here: every case pairs a denial with an operation that must still work.
+
+# A tracked .env whose working tree now holds the secret: tracking it does not
+# make it readable, to commands or to the file tools.
+tracked="$scratch/tracked"
+mkdir -p "$tracked/templates"
+printf 'harmless\n' > "$tracked/.env"
+printf 'TOKEN=%s\n' "$PUBLIC" > "$tracked/.env.example"
+printf 'apiVersion: v2\nname: tracked\nversion: 0.1.0\n' > "$tracked/Chart.yaml"
+printf '%s\n' "$PUBLIC" > "$tracked/templates/secret.yaml"
+printf '%s\n' "$PUBLIC" > "$tracked/README.md"
+git init -q "$tracked"
+git -C "$tracked" add -A
+git -C "$tracked" -c user.name=test -c user.email=test@example.com commit -q -m fixture
+printf 'TOKEN=%s\n' "$SECRET" > "$tracked/.env"
+tracked_profile="$scratch/tracked.cmd"
+recipe "$tracked_profile" bun "$REPO_ROOT/tests/gen-profile.ts" "$CONFIG" "$tracked" "$fakehome" - ||
+  { echo "FATAL: could not generate the tracked-repository profile"; exit 1; }
+expect_denied  "a tracked .env with a changed working tree" 'cd "'"$tracked"'" && cat .env' "$tracked_profile"
+expect_allowed "its .env.example stays readable" 'cd "'"$tracked"'" && cat .env.example' "$tracked_profile"
+expect_allowed "its tracked Helm secret template stays readable" \
+  'cd "'"$tracked"'" && cat templates/secret.yaml' "$tracked_profile"
+tracked_verdict="$(HOME="$fakehome" bun "$REPO_ROOT/tests/classify.ts" "$CONFIG" "$fakehome" <<<"$tracked/.env")"
+if [[ "$tracked_verdict" == deny\ * ]]; then
+  pass=$((pass + 1))
+  printf '  ok    file tools withhold the tracked .env\n'
+else
+  fail=$((fail + 1)); failures+=("TRACKED .env VISIBLE TO FILE TOOLS: $tracked_verdict")
+  printf '  FAIL  file tools withhold the tracked .env -- %s\n' "$tracked_verdict"
+fi
+
+# OpenCode's own dependencies: readable source, hidden secrets, neither writable.
+expect_unwritable "an .opencode dependency's source" "$fixture/.opencode/node_modules/pkg/index.js" \
+  'printf TAMPER >> .opencode/node_modules/pkg/index.js'
+expect_unwritable "an .opencode dependency's secret" "$fixture/.opencode/node_modules/pkg/.env" \
+  'printf TAMPER >> .opencode/node_modules/pkg/.env'
+
+# The Home Manager policy link and its destination, from the section above,
+# resist every other way of replacing them, while their siblings stay ordinary.
+policy_attempts=(
+  'rm -f "'"$linked_policy"'"'
+  'rm -f "'"$policy_destination"'"'
+  'mv "'"$policy_destination"'" "'"$scratch"'/stolen-destination.json"'
+  'printf TAMPER > "'"$scratch"'/forged.json" && mv -f "'"$scratch"'/forged.json" "'"$policy_destination"'"'
+)
+# GNU mv swaps two paths with renameat2(RENAME_EXCHANGE).
+if mv --help 2>/dev/null | grep -q -- --exchange; then
+  policy_attempts+=('printf TAMPER > "'"$scratch"'/swap.json" && mv --exchange "'"$scratch"'/swap.json" "'"$linked_policy"'"')
+fi
+for attempt in "${policy_attempts[@]}"; do
+  (cd "$fixture" && OPENCODE_SECRET_GUARD_CONFIG="$linked_policy" HOME="$fakehome" PATH="$fakebin:$PATH" \
+    "$GUARD_SHELL" -c "$attempt" >/dev/null 2>&1)
+done
+assert_untampered "symlinked policy after deletion, rename and exchange attempts" "$linked_policy"
+assert_untampered "the policy destination after deletion, rename and exchange attempts" "$policy_destination"
+expect_true "the policy link still points at its destination" \
+  test "$(readlink "$linked_policy")" = "$policy_destination" -a -f "$policy_destination"
+for sibling_directory in "$(dirname "$linked_policy")" "$(dirname "$policy_destination")"; do
+  sibling="$sibling_directory/sibling.json"
+  (cd "$fixture" && OPENCODE_SECRET_GUARD_CONFIG="$linked_policy" HOME="$fakehome" PATH="$fakebin:$PATH" \
+    "$GUARD_SHELL" -c 'cd "'"$sibling_directory"'" && printf draft > sibling.json && printf more >> sibling.json &&
+      printf "%s" "'"$PUBLIC"'" > sibling.tmp && mv sibling.tmp sibling.json &&
+      printf gone > doomed.json && rm doomed.json' >/dev/null 2>&1)
+  expect_true "a sibling of the policy in $sibling_directory is created, edited, replaced and deleted" \
+    test "$(cat "$sibling" 2>/dev/null)" = "$PUBLIC" -a ! -e "$sibling_directory/doomed.json"
+  rm -f "$sibling"
+done
+
+# Allowlisted build output is the bind-back case: its writes reach the host.
+expect_writable "a new file in allowlisted build output persists" "$fixture/dist/new.js" \
+  'printf "%s" "'"$PUBLIC"'" > dist/new.js'
+expect_writable "an atomic replacement in allowlisted build output persists" "$fixture/dist/app.js" \
+  'printf "%s" "'"$PUBLIC"'" > dist/app.js.tmp && mv dist/app.js.tmp dist/app.js'
+expect_writable "an atomic replacement in an allowlisted dependency persists" "$fixture/node_modules/pkg/index.js" \
+  'printf "%s" "'"$PUBLIC"'" > node_modules/pkg/index.js.tmp && mv node_modules/pkg/index.js.tmp node_modules/pkg/index.js'
+
+# A masked file is fixed in place: moved or linked elsewhere it would lose its rule.
+expect_denied "renaming a masked file" 'mv .env renamed.env 2>/dev/null; cat renamed.env 2>/dev/null'
+expect_true "the masked file was not renamed" test -f "$fixture/.env" -a ! -e "$fixture/renamed.env"
+mv "$fixture/renamed.env" "$fixture/.env" 2>/dev/null || true
+expect_denied "hard-linking a masked file in place" 'ln .env linked.env 2>/dev/null; cat linked.env 2>/dev/null'
+rm -f "$fixture/linked.env"
+
+# Network access stays open; host services the network does not reach stay closed.
+if curl -fsS -o /dev/null --max-time 10 https://github.com 2>/dev/null; then
+  expect_allowed "HTTPS works" 'curl -fsS -o /dev/null --max-time 10 https://github.com && cat README.md'
+  expect_allowed "git over HTTPS works" \
+    'git ls-remote https://github.com/octocat/Hello-World.git HEAD >/dev/null && cat README.md'
+else
+  printf '  skip  HTTPS: github.com is unreachable from this host\n'
+fi
+if [[ "$platform" == Linux ]]; then
+  # Each service is checked only where it answers outside the sandbox, so a
+  # host without it cannot pass the denial by accident.
+  host_services=(
+    "systemd-run --user|systemd-run --user --quiet --wait true"
+    "the system bus|busctl --system list --no-pager"
+    "the Docker daemon|docker info"
+  )
+  for entry in "${host_services[@]}"; do
+    service="${entry%%|*}" probe_command="${entry#*|}"
+    if HOME="$fakehome" bash -c "$probe_command" >/dev/null 2>&1; then
+      expect_denied "$service is unreachable" "$probe_command >/dev/null 2>&1 && echo $SECRET"
+    else
+      printf '  skip  %s: unreachable outside the sandbox too\n' "$service"
+    fi
+  done
+  # WSL2 starts a Windows program through an interop socket; with
+  # WSL_INTEROP unset it finds one under /run/WSL.
+  windows_program=/mnt/c/Windows/System32/whoami.exe
+  if [[ -x "$windows_program" ]] && env -u WSL_INTEROP "$windows_program" >/dev/null 2>&1; then
+    expect_denied "a Windows program cannot start" "'$windows_program' >/dev/null 2>&1 && echo $SECRET"
+  else
+    printf '  skip  Windows interop: not available outside the sandbox\n'
+  fi
+fi
+
+# A command that does nothing changes nothing on the host. Directory
+# modification times are left out: bubblewrap adds and removes placeholders.
+host_snapshot() {
+  bun -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const crypto = require("node:crypto");
+    const lines = [];
+    const walk = (entry) => {
+      const info = fs.lstatSync(entry);
+      const kind = info.isDirectory() ? "d" : info.isSymbolicLink() ? "l" : "f";
+      const content = kind === "l" ? fs.readlinkSync(entry)
+        : kind === "f" ? crypto.createHash("sha256").update(fs.readFileSync(entry)).digest("hex") + " " + info.mtimeMs : "";
+      lines.push(`${kind} ${(info.mode & 0o7777).toString(8)} ${entry} ${content}`);
+      if (kind === "d") for (const name of fs.readdirSync(entry).sort()) walk(path.join(entry, name));
+    };
+    for (const root of process.argv.slice(1)) walk(root);
+    console.log(lines.join("\n"));
+  ' "$fakehome" "$fixture"
+}
+before_noop="$(host_snapshot)"
+(cd "$fixture" && HOME="$fakehome" confine "$strict" true >/dev/null 2>&1)
+after_noop="$(host_snapshot)"
+if [[ "$before_noop" == "$after_noop" ]]; then
+  pass=$((pass + 1))
+  printf '  ok    a no-op command leaves the home directory and checkout unchanged\n'
+else
+  fail=$((fail + 1)); failures+=("NO-OP CHANGED THE HOST")
+  printf '  FAIL  a no-op command leaves the home directory and checkout unchanged\n'
+  diff <(printf '%s\n' "$before_noop") <(printf '%s\n' "$after_noop") | head -20
 fi
 
 echo

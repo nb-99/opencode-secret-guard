@@ -6,9 +6,8 @@
   outputs =
     { self, nixpkgs }:
     let
-      # The file-tool layer is portable; "shell+files" mode needs a shell sandbox
-      # backend, and only macOS has one so far. Linux is offered so "files-only"
-      # installs are buildable and tested there.
+      # The file-tool layer is portable. "shell+files" mode needs a shell sandbox
+      # backend: sandbox-exec on macOS, bubblewrap on Linux.
       systems = [
         "aarch64-darwin"
         "x86_64-darwin"
@@ -17,7 +16,6 @@
       ];
       inherit (nixpkgs) lib;
       forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      isDarwin = system: lib.hasSuffix "darwin" system;
     in
     {
       packages = forAllSystems (pkgs: rec {
@@ -36,8 +34,8 @@
       );
 
       # The kernel suite cannot apply a sandbox inside the Nix build sandbox, so
-      # it is an app rather than a check. It is offered where a backend exists.
-      apps = lib.genAttrs (lib.filter isDarwin systems) (system: {
+      # it is an app rather than a check.
+      apps = lib.genAttrs systems (system: {
         integration =
           let
             pkgs = nixpkgs.legacyPackages.${system};

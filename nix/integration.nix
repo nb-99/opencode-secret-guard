@@ -9,6 +9,9 @@ let
     mkdir -p "$out/bin"
     ln -s ${package}/bin/path-lookup "$out/bin/path-lookup"
     ln -s ${package}/bin/cleanup-worker "$out/bin/cleanup-worker"
+    ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+      ln -s ${package}/bin/secret-guard-launch "$out/bin/secret-guard-launch"
+    ''}
     cp ${../bin/opencode-secret-guard} "$out/bin/opencode-secret-guard"
     ln -s ${package}/lib/node_modules/zod "$out/node_modules/zod"
   '';
@@ -22,7 +25,9 @@ pkgs.writeShellApplication {
     pkgs.bun
     pkgs.git
     pkgs.ripgrep
-  ];
+  ]
+  # macOS ships lsof; the suite checks that it still works under the sandbox.
+  ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.lsof;
   text = ''
     REPO_ROOT="''${REPO_ROOT:-${testSource}}"
     export REPO_ROOT
