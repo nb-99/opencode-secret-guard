@@ -528,19 +528,19 @@ Measured on WSL2 (kernel 6.18, 24 threads) with the installed package, for
 
 | Case                                                                 | Latency    | Mounts inside (host) |
 | -------------------------------------------------------------------- | ---------- | -------------------- |
-| This repository; a home of 2.0 million entries, 0.63 million scanned | 360–410 ms | 535 (57)             |
-| A repository whose allowlisted `node_modules` has 72,537 entries     | 297–315 ms | 536 (57)             |
-| A repository with 3,000 `.env` files and 200 ignored directories     | 490–580 ms | 3,730 (57)           |
+| This repository; a home of 2.0 million entries, 0.63 million scanned | 375–450 ms | 924 (51)             |
+| A repository whose allowlisted `node_modules` has 72,540 entries     | 375–400 ms | 919 (51)             |
+| A repository with 3,000 `.env` files and 200 ignored directories     | 650–720 ms | 7,119 (51)           |
 | A checkout on `/mnt/c`                                               | 395 ms     | refused              |
 
 The first command after a cold file cache took 1.5 s. The resolver accounts
 for almost all of the latency; `bun` itself starts in 5 ms, so the scan and
 Git's ignored-path list dominate. The allowlisted dependency tree adds no
-mounts and no measurable latency, because it stays visible and writable. In
-the second repository, the layout held 24 hidden directories, about 170 masks,
-219 pins, 9 placeholders and 3 watches. A Windows drive costs a tmpfs, a
-marker and a remount, whatever it holds. Each mask and hidden directory adds
-about 0.04 ms. The launcher closes each entry's descriptors once the entry is
+mounts and no measurable latency, because it stays visible and writable. Each
+masked secret also pins the directories between it and its scan root, so the
+3,000 `.env` files, each in its own directory, take 6,000 mounts. A Windows
+drive costs a tmpfs, a marker and a remount, whatever it holds. Each mount
+adds about 0.04 ms. The launcher closes each entry's descriptors once the entry is
 mounted, so the descriptor count does not grow with the layout.
 
 ## Renames and hard links
