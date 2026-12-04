@@ -1,0 +1,25 @@
+README.md
+  s_135539e2813889::t_1ffe017cb36b13 39
+  s_135539e2813889::t_164975ee82c1ff 200
+docs/design.md
+  s_135539e2813889::t_74c40cb294b1e2 507,509,518
+  s_135539e2813889::t_15a0b82f0c5567 312-316,318-319,325,327-336,352-353,359-361,379-384,413-422,493-495
+  s_135539e2813889::t_36f538c25d922a 519-520
+  s_135539e2813889::t_1ffe017cb36b13 462-463,486-488
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e7e29ca06eaa5dca364f5323a0e40ffc28a27ba2",
+  "prompts": {},
+  "sessions": {
+    "s_135539e2813889": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dbf340976ffegIlGQ4gj8mlR2d",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
