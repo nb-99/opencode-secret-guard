@@ -92,7 +92,14 @@ static int held_lock = -1, held_registry = -1;
 static pid_t lock_owner;
 static void release_placeholders(int lock, int registry);
 
+/* In the child, the pipe that tells the parent the command never started. */
+static int setup_report = -1;
+
 static void abandon(void) {
+    if (setup_report >= 0) {
+        char failed = 1;
+        if (write(setup_report, &failed, 1) != 1) {}
+    }
     if (held_lock < 0 || getpid() != lock_owner) return;
     int lock = held_lock;
     held_lock = -1;
@@ -208,6 +215,8 @@ static void enter_namespace(void) {
  */
 static void pin(const char *path, int readonly) {
     int target = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    // The resolver found every pinned path, so a missing one has moved since.
+    if (target < 0 && errno == ENOENT) refuse("a protected path changed while the command was prepared; retry", path);
     if (target < 0) fail("cannot pin", path);
     int tree = (int)syscall(SYS_open_tree, target, "",
                             OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH | AT_RECURSIVE);
@@ -1308,15 +1317,20 @@ static int launch(const char *file, int deletion, char **program) {
     for (size_t index = 0; index < spec.item_count; index++)
         if (spec.items[index].kind == 'l') create_placeholder(&spec.items[index], registry);
 
+    int report[2];
+    if (pipe2(report, O_CLOEXEC) != 0) fail("cannot create a pipe", NULL);
     sigset_t all, previous;
     sigfillset(&all);
     sigprocmask(SIG_BLOCK, &all, &previous);
     pid_t child = fork();
     if (child < 0) fail("cannot fork", NULL);
     if (child == 0) {
+        close(report[0]);
+        setup_report = report[1];
         sigprocmask(SIG_SETMASK, &previous, NULL);
         start_sandbox(&spec, program);
     }
+    close(report[1]);
     child_pid = child;
     const int forwarded[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
     for (size_t index = 0; index < sizeof forwarded / sizeof *forwarded; index++) {
@@ -1335,7 +1349,12 @@ static int launch(const char *file, int deletion, char **program) {
     close(registry);
     close(lock);
     int result = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : SETUP_FAILED;
-    if (quarantine(&spec) && result == 0) result = 1;
+    // A command that never started created nothing; what appeared meanwhile is the user's.
+    char failed;
+    ssize_t reported;
+    while ((reported = read(report[0], &failed, 1)) < 0 && errno == EINTR) {}
+    close(report[0]);
+    if (reported != 1 && quarantine(&spec) && result == 0) result = 1;
     return result;
 }
 

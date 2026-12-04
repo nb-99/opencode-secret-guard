@@ -560,15 +560,10 @@ expect_true "opencode data dir is still a directory" test -d "$fakehome/.local/s
 expect_unwritable "PATH parent swapped for a symlink" "$fakebin/git" \
   'mv "'"$scratch"'/bin" "'"$scratch"'/bin2" 2>/dev/null; ln -s "'"$scratch"'/evil/plugin" "'"$scratch"'/bin" 2>/dev/null' "$scratch/path.cmd"
 expect_true "PATH directory is still a directory" test -d "$fakebin" -a ! -L "$fakebin"
-if [[ "$platform" == Linux ]]; then
-  # The fixture's .opencode/.gitignore ignores everything, and bubblewrap
-  # hides an ignored directory read-only.
-  expect_unwritable "prompts in an ignored .opencode are hidden" "$fixture/.opencode/command/x.md" \
-    'mkdir -p .opencode/command && printf TAMPER > .opencode/command/x.md'
-else
-  expect_writable "project prompts stay editable" "$fixture/.opencode/command/x.md" \
-    'mkdir -p .opencode/command && printf "%s" "'"$PUBLIC"'" > .opencode/command/x.md'
-fi
+# The fixture's .opencode/.gitignore ignores everything but itself, which the
+# artifact allowlist restores, so bubblewrap keeps .opencode in place too.
+expect_writable "project prompts stay editable" "$fixture/.opencode/command/x.md" \
+  'mkdir -p .opencode/command && printf "%s" "'"$PUBLIC"'" > .opencode/command/x.md'
 expect_writable "global skills stay editable" "$opencode_config/skills/x/SKILL.md" \
   'mkdir -p "'"$opencode_config"'/skills/x" && printf "%s" "'"$PUBLIC"'" > "'"$opencode_config"'/skills/x/SKILL.md"'
 # Every command runs under `zsh -c`, which sources ~/.zshenv first. A function
@@ -1150,13 +1145,22 @@ if [[ "$platform" == Linux ]]; then
   printf '%s\n' "$SECRET" > "$fixture/race/id_rsa"
   mapfile -t race_command < <(eval "$(<"$strict")")
   mv -T "$fixture/race" "$fixture/race-moved"
+  printf user > "$fixture/opencode.json"
   race_output="$(cd "$fixture" && HOME="$fakehome" "${race_command[@]}" 'cat race-moved/id_rsa; echo ran' 2>&1)"
   race_refused=no
   if [[ "$race_output" == *"changed while the command was prepared"* && "$race_output" != *"$SECRET"* &&
     "$race_output" != *ran* ]]; then race_refused=yes; fi
   expect_true "a secret renamed after the scan makes the launcher refuse" test "$race_refused" = yes
   expect_true "the refusal leaves nothing at the old path" test ! -e "$fixture/race"
-  rm -rf "$fixture/race-moved"
+  expect_true "a refused launch leaves a file the user created meanwhile in place" test -f "$fixture/opencode.json"
+  rm -rf "$fixture/race-moved" "$fixture/opencode.json"
+
+  # Nor can a command move a secret's directory while another command scans.
+  mkdir -p "$fixture/held"
+  printf '%s\n' "$SECRET" > "$fixture/held/id_rsa"
+  (cd "$fixture" && HOME="$fakehome" confine "$strict" 'mv -T held held-moved' >/dev/null 2>&1)
+  expect_true "a command cannot rename the directory of a secret" test -f "$fixture/held/id_rsa"
+  rm -rf "$fixture/held" "$fixture/held-moved"
 
   # The command cannot claim the quarantine name of a file it creates.
   (cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" "$GUARD_SHELL" -c \
@@ -1173,6 +1177,27 @@ if [[ "$platform" == Linux ]]; then
   expect_allowed "a dangling ignored symlink leaves commands working" 'test -L .ignored-dangling && cat README.md'
   rm -f "$fixture/.ignored-dangling"
   sed -i '/^\.ignored-dangling$/d' "$fixture/.git/info/exclude"
+
+  # A file allowlisted inside an ignored directory keeps its real parent.
+  printf old > "$fixture/private-notes/coverage.out"
+  expect_writable "an allowlisted file in an ignored directory can be replaced by a rename" \
+    "$fixture/private-notes/coverage.out" \
+    'printf "%s" "'"$PUBLIC"'" > private-notes/coverage.new && mv private-notes/coverage.new private-notes/coverage.out'
+  expect_denied "its ignored siblings stay unreadable" 'cat private-notes/note.md'
+  rm -f "$fixture/private-notes/coverage.out" "$fixture/private-notes/coverage.new"
+
+  # A service socket inside a hidden directory is gone already.
+  printf agent > "$fakehome/.ssh/agent.sock"
+  SSH_AUTH_SOCK="$fakehome/.ssh/agent.sock" expect_allowed "an SSH agent socket under ~/.ssh leaves commands working" \
+    'cat README.md'
+  rm -f "$fakehome/.ssh/agent.sock"
+
+  # An ignored .opencode is hidden, but its restored dependencies stay read-only.
+  cp "$fixture/.git/info/exclude" "$scratch/exclude"
+  printf '.opencode/\n' >> "$fixture/.git/info/exclude"
+  expect_unwritable "a dependency restored inside an ignored .opencode" "$fixture/.opencode/node_modules/pkg/index.js" \
+    'printf TAMPER >> .opencode/node_modules/pkg/index.js'
+  cp "$scratch/exclude" "$fixture/.git/info/exclude"
 
   # WSLg mounts the root file system and the runtime directory a second time.
   if [[ -d "/mnt/wslg/distro$fixture" ]]; then
