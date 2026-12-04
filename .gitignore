@@ -3,6 +3,7 @@ result-*
 node_modules/
 /bin/path-lookup
 /bin/cleanup-worker
+/bin/secret-guard-launch
 
 # Added by ggshield
 .cache_ggshield

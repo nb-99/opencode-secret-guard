@@ -6,6 +6,7 @@
  */
 import type { GitignoreRules } from "./gitignore.ts";
 import type { GuardConfig } from "./policy.ts";
+import { bubblewrap } from "./bubblewrap.ts";
 import { sandboxExec } from "./sandbox-exec.ts";
 import type { TamperTargets } from "./tamper.ts";
 
@@ -32,18 +33,28 @@ export interface DeletionConfinement {
   root: string;
 }
 
+/** The command a guarded shell command runs under, and what the layout hides. */
+export interface ShellLaunch {
+  /**
+   * An absolute executable and its arguments, to which the command string is
+   * appended as the last one.
+   */
+  command: string[];
+  /** Git-ignored directories the command sees empty and read-only. */
+  hiddenDirectories: string[];
+}
+
 export interface SandboxBackend {
   readonly name: string;
   /** The sandbox refuses to execute setuid binaries, whatever the policy allows. */
   readonly blocksSetuid: boolean;
   probe(): Availability;
   /**
-   * The command a guarded shell command runs under: an absolute executable and
-   * its arguments, to which the command string is appended as the last one.
-   * The string must run under `zsh -c`, because the command analysis and the
-   * tamper rules for zsh's startup files assume zsh.
+   * The command a guarded shell command runs under. The command string must
+   * run under `zsh -c`, because the command analysis and the tamper rules for
+   * zsh's startup files assume zsh.
    */
-  shellCommand(confinement: ShellConfinement): string[];
+  shellCommand(confinement: ShellConfinement): ShellLaunch;
   /** The command a deletion runs under; the program and its arguments follow. */
   deletionCommand(confinement: DeletionConfinement): string[];
 }
@@ -51,7 +62,7 @@ export interface SandboxBackend {
 export type HostSandbox = { backend: SandboxBackend } | { backend: null; reason: string };
 
 /** Every backend the guard knows, in order of preference. */
-const BACKENDS: readonly SandboxBackend[] = [sandboxExec];
+const BACKENDS: readonly SandboxBackend[] = [sandboxExec, bubblewrap];
 
 /** The first backend this host can run, or why none can. */
 export function hostSandbox(): HostSandbox {

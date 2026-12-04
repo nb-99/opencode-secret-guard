@@ -50,7 +50,7 @@ export function fakeBackend(options: { blocksSetuid?: boolean } = {}): FakeBacke
     probe: () => ({ available: true }),
     shellCommand(confinement) {
       backend.shellConfinements.push(confinement);
-      return ["/fake/sandbox", `--group=${confinement.group ?? "-"}`, "/bin/sh", "-c"];
+      return { command: ["/fake/sandbox", `--group=${confinement.group ?? "-"}`, "/bin/sh", "-c"], hiddenDirectories: [] };
     },
     deletionCommand(confinement) {
       backend.deletionConfinements.push(confinement);

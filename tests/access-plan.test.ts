@@ -3,7 +3,7 @@
  * once: what a path may do follows from the plan, whatever kernel enforces it.
  */
 import { describe, expect, test } from "bun:test";
-import { buildAccessPlan, evaluateAccess } from "../src/access-plan.ts";
+import { accessEvaluator, buildAccessPlan, evaluateAccess } from "../src/access-plan.ts";
 import type { GitignoreRules } from "../src/gitignore.ts";
 import { validateConfig } from "../src/policy.ts";
 import defaultPolicy from "../policy/default.json";
@@ -83,5 +83,19 @@ describe("access plan", () => {
   test("a protected directory node cannot be renamed, but its group may", () => {
     expect(access(`${home}/.ssh`)).toEqual({ read: true, write: false });
     expect(access(`${home}/.ssh`, "ssh")).toEqual({ read: true, write: true });
+  });
+
+  test("the evaluator for many paths decides like the plan", () => {
+    const paths = [
+      `${repo}/src/index.ts`, `${repo}/.env`, `${repo}/.env.example`, `${repo}/.cache-dir`, `${repo}/.cache-dir/a`,
+      `${repo}/tmp/sub`, `${repo}/tmp/node_modules/pkg/.env`, `${repo}/debug.log`, `${repo}/chart/templates/secret.yaml`,
+      `${home}/.aws`, `${home}/.aws/credentials`, `${home}/.ssh`, `${home}/.zshenv`, `${home}/.config/secrets/x`,
+      `${repo}/vault/.env`, `${repo}/.opencode`, `${repo}/.opencode/node_modules/pkg/index.js`, "/", "/etc/passwd",
+    ];
+    for (const group of [null, "aws", "ssh", "npm"]) {
+      const plan = buildAccessPlan({ config, home, group, gitignore, tamper });
+      const evaluate = accessEvaluator(plan);
+      for (const target of paths) expect([group, target, evaluate(target)]).toEqual([group, target, evaluateAccess(plan, target)]);
+    }
   });
 });

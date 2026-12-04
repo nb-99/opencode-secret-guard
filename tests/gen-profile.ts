@@ -30,7 +30,7 @@ const config: GuardConfig = {
   denyRoots: split(process.env.SG_DENY_ROOTS) ?? base.denyRoots,
 };
 
-const words = host.backend.shellCommand({
+const { command: words } = host.backend.shellCommand({
   config,
   home,
   cwd: repoRoot,

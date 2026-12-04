@@ -4,7 +4,7 @@ import * as path from "node:path";
 import type { CommandAnalysis } from "./command-policy.ts";
 import { analyzeCommand, analyzeSegments, parseCommand, shellWords } from "./command-policy.ts";
 import { findRepoRoot } from "./gitignore.ts";
-import { matchesAny, realpath } from "./paths.ts";
+import { isInside, matchesAny, realpath } from "./paths.ts";
 import type { GuardConfig } from "./policy.ts";
 import type { SandboxBackend } from "./sandbox.ts";
 import { selectBackend } from "./sandbox.ts";
@@ -99,12 +99,12 @@ export function resolveShellPlan(
     home,
     writeProtectedRoots: guardConfig.writeProtectedRoots,
   });
-  const sandbox = backend.shellCommand({ config: guardConfig, home, cwd, group: analysis.group, tamper });
+  const launch = backend.shellCommand({ config: guardConfig, home, cwd, group: analysis.group, tamper });
   const scrub = scrubbedEnvironment(guardConfig, analysis.group);
   return {
-    sandbox,
+    sandbox: launch.command,
     group: analysis.group,
-    hint: failureHint({ analysis, command, tamper, scrub, home, cwd, backend }),
+    hint: failureHint({ analysis, command, tamper, scrub, home, cwd, backend, hiddenDirectories: launch.hiddenDirectories }),
     scrub,
   };
 }
@@ -214,6 +214,31 @@ export function tamperedPath(
   return null;
 }
 
+/**
+ * The first word of the command that names a path in a Git-ignored directory
+ * the sandbox hides, with that directory, or null.
+ */
+export function hiddenPath(
+  command: string,
+  hiddenDirectories: string[],
+  home: string,
+  cwd: string,
+): { word: string; directory: string } | null {
+  if (hiddenDirectories.length === 0) return null;
+  for (const segment of analyzeSegments(command) ?? []) {
+    for (const word of shellWords(segment.command) ?? []) {
+      if (!word || word.startsWith("-")) continue;
+      const expanded = word.startsWith("~/") ? path.join(home, word.slice(2)) : word;
+      const lexical = path.resolve(cwd, expanded);
+      for (const candidate of new Set([lexical, realpath(lexical)])) {
+        const directory = hiddenDirectories.find((hidden) => isInside(candidate, hidden));
+        if (directory) return { word, directory };
+      }
+    }
+  }
+  return null;
+}
+
 /** The installer invocation in the command, as `binary subcommand`, or null. */
 export function globalInstaller(command: string): string | null {
   for (const segment of analyzeSegments(command) ?? []) {
@@ -272,6 +297,8 @@ export function failureHint(options: {
   home: string;
   cwd: string;
   backend: Pick<SandboxBackend, "name" | "blocksSetuid">;
+  /** Git-ignored directories the sandbox shows empty and read-only. */
+  hiddenDirectories?: string[];
 }): FailureHint {
   const { analysis, command, tamper, scrub, home, cwd, backend } = options;
   const conditional = (text: string): FailureHint => ({ text, showOn127: false });
@@ -297,6 +324,16 @@ export function failureHint(options: {
         "what OpenCode loads at its next start, a directory on PATH, a configured protected root, or a trust " +
         "store such as Homebrew's CA bundle. No command may write those, so one command cannot disable the " +
         "guard or plant a root certificate for the next. Make the change from your own terminal.",
+    );
+  }
+
+  const hidden = hiddenPath(command, options.hiddenDirectories ?? [], home, cwd);
+  if (hidden) {
+    return conditional(
+      `secret-guard: if this failed on a missing file or a read-only file system, it is because \`${hidden.word}\` ` +
+        `lies in ${hidden.directory}, which Git ignores. The ${backend.name} sandbox shows each Git-ignored ` +
+        "directory empty and read-only, so a command can neither read nor write its files. If it holds build " +
+        "output, ask the user to add its name to `artifactAllowlist`; otherwise use a path Git does not ignore.",
     );
   }
 

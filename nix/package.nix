@@ -6,6 +6,10 @@
   bun,
   callPackage,
   stdenv,
+  pkg-config,
+  libseccomp,
+  bubblewrap,
+  zsh,
   # The flake's source revision, recorded in the decision log; null when unknown.
   revision ? null,
 }:
@@ -28,7 +32,9 @@ runCommand "opencode-secret-guard"
       makeWrapper
       bash
       stdenv.cc
-    ];
+    ]
+    ++ lib.optional stdenv.hostPlatform.isLinux pkg-config;
+    buildInputs = lib.optional stdenv.hostPlatform.isLinux libseccomp;
 
     meta = {
       description = "Keeps secrets out of an OpenCode agent's context";
@@ -36,20 +42,33 @@ runCommand "opencode-secret-guard"
       mainProgram = "opencode-secret-guard";
     };
   }
-  ''
-    mkdir -p "$out/lib" "$out/bin" "$out/share/opencode-secret-guard"
-    cc -std=c11 -O2 -Wall -Wextra -Werror ${../native/path-lookup.c} -o "$out/bin/path-lookup"
-    cc -std=c11 -O2 -Wall -Wextra -Werror ${../native/cleanup-worker.c} -o "$out/bin/cleanup-worker"
-    cp ${../src}/*.ts "$out/lib/"
-    install -m644 ${buildInfo} "$out/lib/build-info.ts"
-    mkdir -p "$out/lib/node_modules"
-    ln -s ${zod} "$out/lib/node_modules/zod"
-    cp ${../policy/default.json} "$out/share/opencode-secret-guard/default-policy.json"
+  (
+    ''
+      mkdir -p "$out/lib" "$out/bin" "$out/share/opencode-secret-guard"
+      cc -std=c11 -O2 -Wall -Wextra -Werror ${../native/path-lookup.c} -o "$out/bin/path-lookup"
+      cc -std=c11 -O2 -Wall -Wextra -Werror ${../native/cleanup-worker.c} -o "$out/bin/cleanup-worker"
+    ''
+    + lib.optionalString stdenv.hostPlatform.isLinux ''
+      # The Linux shell sandbox. bubblewrap and zsh are fixed store paths, so a
+      # command cannot plant a replacement on PATH.
+      cc -std=gnu11 -O2 -Wall -Wextra -Werror \
+        -DSECRET_GUARD_BWRAP='"${bubblewrap}/bin/bwrap"' \
+        -DSECRET_GUARD_ZSH='"${zsh}/bin/zsh"' \
+        ${../native/secret-guard-launch.c} $(pkg-config --cflags --libs libseccomp) -pthread \
+        -o "$out/bin/secret-guard-launch"
+    ''
+    + ''
+      cp ${../src}/*.ts "$out/lib/"
+      install -m644 ${buildInfo} "$out/lib/build-info.ts"
+      mkdir -p "$out/lib/node_modules"
+      ln -s ${zod} "$out/lib/node_modules/zod"
+      cp ${../policy/default.json} "$out/share/opencode-secret-guard/default-policy.json"
 
-    install -m755 ${../bin/opencode-secret-guard} "$out/bin/opencode-secret-guard"
-    # A store-path interpreter: the wrapper must not resolve bash through PATH.
-    patchShebangs "$out/bin/opencode-secret-guard"
-    # --set-default so a caller can still point at another interpreter.
-    wrapProgram "$out/bin/opencode-secret-guard" \
-      --set-default SECRET_GUARD_BUN ${bun}/bin/bun
-  ''
+      install -m755 ${../bin/opencode-secret-guard} "$out/bin/opencode-secret-guard"
+      # A store-path interpreter: the wrapper must not resolve bash through PATH.
+      patchShebangs "$out/bin/opencode-secret-guard"
+      # --set-default so a caller can still point at another interpreter.
+      wrapProgram "$out/bin/opencode-secret-guard" \
+        --set-default SECRET_GUARD_BUN ${bun}/bin/bun
+    ''
+  )

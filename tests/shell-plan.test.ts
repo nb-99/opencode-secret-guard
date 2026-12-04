@@ -61,7 +61,7 @@ describe("shell resolver protocol", () => {
     ["a relative executable", ["sandbox", "-c"]],
     ["an executable env would take as an assignment", ["/fake/a=b/sandbox", "-c"]],
   ])("refuses a sandbox command with %s, which the wrapper could not read back", (_, words) => {
-    const backend = { ...fakeBackend(), shellCommand: () => words as string[] };
+    const backend = { ...fakeBackend(), shellCommand: () => ({ command: words as string[], hiddenDirectories: [] }) };
     expect(() => host.during({ backend }, () => resolveForShell("echo hi", quiet()))).toThrow(/one word per line/);
   });
 
@@ -260,6 +260,16 @@ describe("failureHint", () => {
     // Relative to the working directory, and through a protected parent.
     expect(hint("cp evil.ts ../.config/opencode/plugins/evil.ts")).toContain("plugins/evil.ts");
     expect(hint("printf x > ~/notes.md")).toBe("");
+  });
+
+  test("names the hidden Git-ignored directory a path lies in", () => {
+    const hidden = (command: string) => failureHint({
+      analysis: quiet, command, tamper, scrub: [], home: "/Users/test", cwd: "/Users/test/repo",
+      backend: fakeBackend({ blocksSetuid: false }), hiddenDirectories: ["/Users/test/repo/.cache"],
+    }).text;
+    expect(hidden("echo x > .cache/out.log")).toContain("`.cache/out.log` lies in /Users/test/repo/.cache, which Git ignores");
+    expect(hidden("cat .cache")).toContain("artifactAllowlist");
+    expect(hidden("echo x > out.log")).toBe("");
   });
 
   test("explains a denied write to a trust store", () => {
