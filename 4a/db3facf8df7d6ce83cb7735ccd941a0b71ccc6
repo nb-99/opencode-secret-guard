@@ -1,0 +1,30 @@
+tests/cleanup.test.ts
+  s_135539e2813889::t_3a1e2562297669 10,32-33
+tests/support.ts
+  s_135539e2813889::t_03d2e0472390df 97-104
+src/policy.ts
+  s_135539e2813889::t_3407ddf540419a 310,336-337,632,645
+  s_135539e2813889::t_f9a20de7fe75e2 334-335,344,644
+  s_135539e2813889::t_7473db694bf64e 646
+tests/predicate.test.ts
+  s_135539e2813889::t_c15c6b5db0f52c 206-215
+  s_135539e2813889::t_3a1e2562297669 12,228-229,233
+tests/review-backend-config.test.ts
+  s_135539e2813889::t_3a1e2562297669 4,59,108,127
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4adb3facf8df7d6ce83cb7735ccd941a0b71ccc6",
+  "prompts": {},
+  "sessions": {
+    "s_135539e2813889": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dbf340976ffegIlGQ4gj8mlR2d",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
