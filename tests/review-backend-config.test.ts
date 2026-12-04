@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import { validateConfig } from "../src/policy.ts";
+import { withoutVersion9Keys } from "./support.ts";
 
 const policyPath = process.env.OPENCODE_SECRET_GUARD_CONFIG;
 if (!policyPath) throw new Error("OPENCODE_SECRET_GUARD_CONFIG must be set");
@@ -55,7 +56,7 @@ describe("permission review backend selection", () => {
 
 describe("permission review API selection", () => {
   const withVersion = (configVersion: number, permissionReview: unknown) =>
-    validateConfig({ ...raw, configVersion, permissionReview }, "test-policy", HOME, "/tmp").permissionReview;
+    validateConfig({ ...withoutVersion9Keys(raw), configVersion, permissionReview }, "test-policy", HOME, "/tmp").permissionReview;
   const OPENCODE = { model: "github-copilot/gpt-6-luna#low" };
 
   test("resolves each block's default API and the opencode deadline", () => {
@@ -104,7 +105,7 @@ describe("permission review API selection", () => {
 
 describe("permission review toasts", () => {
   const withVersion = (configVersion: number, permissionReview: unknown) =>
-    validateConfig({ ...raw, configVersion, permissionReview }, "test-policy", HOME, "/tmp").permissionReview;
+    validateConfig({ ...withoutVersion9Keys(raw), configVersion, permissionReview }, "test-policy", HOME, "/tmp").permissionReview;
 
   test("defaults to all and keeps attention", () => {
     expect(withReview({ mode: "auto" }).permissionReview.toasts).toBe("all");
@@ -123,7 +124,7 @@ describe("permission review toasts", () => {
 
 describe("permission review request limits and restriction screen", () => {
   const withVersion = (configVersion: number, permissionReview: unknown) =>
-    validateConfig({ ...raw, configVersion, permissionReview }, "test-policy", HOME, "/tmp").permissionReview;
+    validateConfig({ ...withoutVersion9Keys(raw), configVersion, permissionReview }, "test-policy", HOME, "/tmp").permissionReview;
   const OPENCODE = { model: "github-copilot/gpt-6-luna#low" };
 
   test("keeps a request limit in either block, and null as the backend default", () => {

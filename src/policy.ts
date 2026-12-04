@@ -307,6 +307,7 @@ function requireSockets(value: unknown, key: string, source: string): string[] {
 export function requireRelaxationGroups(
   value: unknown,
   source: string,
+  configVersion = SUPPORTED_CONFIG_VERSION,
 ): Record<string, RelaxationGroup> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw configError(source, '"relaxationGroups" must be an object');
@@ -330,13 +331,17 @@ export function requireRelaxationGroups(
       }
     }
 
+    const allowSockets = record.allowSockets === undefined ? [] : requireSockets(record.allowSockets, `${key}.allowSockets`, source);
+    if (allowSockets.length > 0 && configVersion < 9) {
+      throw configError(source, `"${key}.allowSockets" requires configVersion 9 or later`);
+    }
     groups[name] = {
       binaries: requireStringArray(record.binaries, `${key}.binaries`, source),
       allowPaths,
       allowEnvironment: record.allowEnvironment === undefined
         ? []
         : requireRegexArray(record.allowEnvironment, `${key}.allowEnvironment`, source),
-      allowSockets: record.allowSockets === undefined ? [] : requireSockets(record.allowSockets, `${key}.allowSockets`, source),
+      allowSockets,
     };
   }
   return groups;
@@ -624,7 +629,7 @@ export function validateConfig(
   }
 
   const permissionReview = requirePermissionReview(record.permissionReview, record.configVersion, source, home);
-  const relaxationGroups = requireRelaxationGroups(record.relaxationGroups, source);
+  const relaxationGroups = requireRelaxationGroups(record.relaxationGroups, source, record.configVersion);
   const denyRoots = requireRoots(record.denyRoots, "denyRoots", source, home);
   const exemptRoots = requireRoots(record.exemptRoots, "exemptRoots", source, home);
   const writeProtectedRoots = record.writeProtectedRoots === undefined
@@ -636,6 +641,9 @@ export function validateConfig(
     throw configError(source, '"writeProtectedRoots" requires configVersion 4 or later');
   }
   const scanExcludedRoots = requireRoots(record.scanExcludedRoots ?? DEFAULT_SCAN_EXCLUDED_ROOTS, "scanExcludedRoots", source, home);
+  if (Array.isArray(record.scanExcludedRoots) && record.scanExcludedRoots.length > 0 && record.configVersion < 9) {
+    throw configError(source, '"scanExcludedRoots" requires configVersion 9 or later');
+  }
   const config: GuardConfig = {
     configVersion: SUPPORTED_CONFIG_VERSION,
     mode: mode as GuardMode,

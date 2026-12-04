@@ -9,7 +9,7 @@ import { configPath, loadConfig, validateConfig } from "../src/policy.ts";
 import type { GuardConfig } from "../src/policy.ts";
 import { classifyPath, classifyPaths } from "../src/predicate.ts";
 import * as lookup from "../src/lookup.ts";
-import { MODES, NO_SANDBOX, stubHostSandbox } from "./support.ts";
+import { MODES, NO_SANDBOX, stubHostSandbox, withoutVersion9Keys } from "./support.ts";
 
 const policyPath = process.env.OPENCODE_SECRET_GUARD_CONFIG;
 if (!policyPath) {
@@ -203,6 +203,16 @@ describe("configuration loading", () => {
       { configVersion: 3, permissionReview: undefined, writeProtectedRoots: ["/Applications/OpenCode.app"] },
       /"writeProtectedRoots" requires configVersion 4/,
     ],
+    [
+      "a scan exclusion in a policy older than version 9",
+      { configVersion: 8, scanExcludedRoots: ["/var/cache"] },
+      /"scanExcludedRoots" requires configVersion 9/,
+    ],
+    [
+      "allowSockets in a policy older than version 9",
+      { configVersion: 8, relaxationGroups: { oci: { binaries: ["docker"], allowPaths: [], allowSockets: ["/run/docker.sock"] } } },
+      /"relaxationGroups.oci.allowSockets" requires configVersion 9/,
+    ],
     ["a non-object relaxationGroups", { relaxationGroups: [] }, /must be an object/],
     ["a relative tools.git", { tools: { git: "git" } }, /"tools.git" must be an absolute path/],
     ["a non-object tools", { tools: "git" }, /"tools" must be an object/],
@@ -215,11 +225,12 @@ describe("configuration loading", () => {
     ["an unknown mode", { mode: "files" }, /"mode" must be one of/],
     ["an uncompilable environment pattern", { secretEnvironmentPatterns: ["("] }, /invalid regular expression/],
   ])("%s is rejected", (name, patch, expected) => {
-    expect(() => loadConfig(policy(`${name}.json`, { ...valid(), ...patch }))).toThrow(expected);
+    const older = typeof patch.configVersion === "number" && patch.configVersion < 9;
+    expect(() => loadConfig(policy(`${name}.json`, { ...(older ? withoutVersion9Keys(valid()) : valid()), ...patch }))).toThrow(expected);
   });
 
   test("a version-2 policy loads with the fixed git and no environment patterns", () => {
-    const { tools, secretEnvironmentPatterns, writeProtectedRoots, scanExcludedRoots, permissionReview, ...rest } = valid();
+    const { tools, secretEnvironmentPatterns, writeProtectedRoots, permissionReview, ...rest } = withoutVersion9Keys(valid());
     const loaded = loadConfig(policy("v2.json", { ...rest, configVersion: 2 }));
     expect(loaded.tools.git).toBe("/usr/bin/git");
     expect(loaded.secretEnvironmentPatterns).toEqual([]);

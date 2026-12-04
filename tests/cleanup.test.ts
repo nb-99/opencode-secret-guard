@@ -7,7 +7,7 @@ import type { CleanupPlan } from "../src/cleanup.ts";
 import { loadConfig, validateConfig } from "../src/policy.ts";
 import type { GuardConfig } from "../src/policy.ts";
 import { sandboxExec } from "../src/sandbox-exec.ts";
-import { fakeBackend, stubHostSandbox } from "./support.ts";
+import { fakeBackend, stubHostSandbox, withoutVersion9Keys } from "./support.ts";
 
 const base = loadConfig(process.env.OPENCODE_SECRET_GUARD_CONFIG);
 const host = stubHostSandbox();
@@ -29,8 +29,8 @@ describe("cleanup policy", () => {
     expect(validateConfig({ ...base, cleanupRoot: undefined }, "test", fixture).cleanupRoot).toBeNull();
   });
   test("legacy policies remain usable without cleanup", () => {
-    expect(validateConfig({ ...base, configVersion: 1, cleanupRoot: null, permissionReview: undefined }, "test", fixture).cleanupRoot).toBeNull();
-    expect(() => validateConfig({ ...base, configVersion: 1, cleanupRoot: root, permissionReview: undefined }, "test", fixture))
+    expect(validateConfig({ ...withoutVersion9Keys(base as never), configVersion: 1, cleanupRoot: null, permissionReview: undefined }, "test", fixture).cleanupRoot).toBeNull();
+    expect(() => validateConfig({ ...withoutVersion9Keys(base as never), configVersion: 1, cleanupRoot: root, permissionReview: undefined }, "test", fixture))
       .toThrow("requires configVersion 2");
   });
   test.each([42, "", "relative", "/", "/tmp/..", "$TMPDIRX/scratch", "$HOME/scratch"])("rejects invalid root %j", (cleanupRoot) => {
