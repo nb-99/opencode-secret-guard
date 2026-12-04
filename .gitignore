@@ -2,6 +2,7 @@ result
 result-*
 node_modules/
 /bin/path-lookup
+/bin/cleanup-worker
 
 # Added by ggshield
 .cache_ggshield

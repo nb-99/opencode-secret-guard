@@ -2,13 +2,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isInside } from "./paths.ts";
 
-export type ScratchRoot = { root: string; device: number; inode: number };
+/** Identity is read with bigint precision, so a 64-bit inode number survives the comparison. */
+export type ScratchRoot = { root: string; device: bigint; inode: bigint };
 
 export function inspectScratchRoot(declared: string): ScratchRoot {
   if (!path.isAbsolute(declared) || declared.split(path.sep).includes("..")) throw new Error("invalid cleanupRoot");
   // Strip trailing slashes before lstat so they cannot make it follow the final link.
   const directory = path.resolve(declared);
-  const stat = fs.lstatSync(directory);
+  const stat = fs.lstatSync(directory, { bigint: true });
   if (!stat.isDirectory()) throw new Error("cleanupRoot must be an existing directory, not a symlink");
   const root = fs.realpathSync(directory);
   if (root === path.parse(root).root) throw new Error("refusing filesystem root");
