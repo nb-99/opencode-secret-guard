@@ -81,6 +81,9 @@ in
         mkdir -p pkg/bin
         ln -s ${package}/bin/path-lookup pkg/bin/path-lookup
         ln -s ${package}/bin/cleanup-worker pkg/bin/cleanup-worker
+        ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+          ln -s ${package}/bin/secret-guard-launch pkg/bin/secret-guard-launch
+        ''}
         cp ${../bin/opencode-secret-guard} pkg/bin/opencode-secret-guard
         mkdir -p node_modules
         ln -s ${zod} node_modules/zod
@@ -388,12 +391,15 @@ in
     test -x ${package}/bin/opencode-secret-guard
     test -x ${package}/bin/path-lookup
     test -x ${package}/bin/cleanup-worker
+    ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "test -x ${package}/bin/secret-guard-launch"}
     test -f ${package}/lib/lookup.ts
     test -f ${package}/lib/index.ts
     test -f ${package}/lib/cli.ts
     test -f ${package}/lib/cleanup.ts
     test -f ${package}/lib/sandbox.ts
     test -f ${package}/lib/sandbox-exec.ts
+    test -f ${package}/lib/bubblewrap.ts
+    test -f ${package}/lib/access-plan.ts
     test -f ${package}/lib/tui.ts
     test -f ${package}/lib/review-panel.ts
     test -f ${package}/lib/review-display.ts

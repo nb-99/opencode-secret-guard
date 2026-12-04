@@ -81,6 +81,43 @@ export function evaluateAccess(plan: AccessPlan, candidate: string): Access {
   return access;
 }
 
+/**
+ * The same decision as `evaluateAccess`, for many paths. Literal and tree
+ * targets become set lookups of the path and its ancestors, so a plan with
+ * thousands of Git-ignored entries stays cheap per path.
+ */
+export function accessEvaluator(plan: AccessPlan): (candidate: string) => Access {
+  const rules = plan.map((rule) => {
+    const literals = new Set<string>();
+    const subpaths = new Set<string>();
+    const beneath = new Set<string>();
+    const patterns: RegExp[] = [];
+    for (const target of rule.targets) {
+      if (target.kind === "literal") literals.add(target.path);
+      else if (target.kind === "subpath") subpaths.add(target.path.length > 1 ? target.path.replace(/\/$/, "") : "/");
+      else if (target.kind === "beneath") beneath.add(target.path.length > 1 ? target.path.replace(/\/$/, "") : "/");
+      else patterns.push(regex(target.regex));
+    }
+    return { rule, literals, subpaths, beneath, patterns };
+  });
+  return (candidate) => {
+    const ancestors: string[] = [];
+    for (let current = path.dirname(candidate); ; current = path.dirname(current)) {
+      ancestors.push(current);
+      if (current === path.dirname(current)) break;
+    }
+    const access: Access = { read: true, write: true };
+    for (const { rule, literals, subpaths, beneath, patterns } of rules) {
+      const matches = literals.has(candidate) || subpaths.has(candidate) ||
+        ancestors.some((ancestor) => subpaths.has(ancestor) || beneath.has(ancestor)) ||
+        patterns.some((pattern) => pattern.test(candidate));
+      if (!matches) continue;
+      for (const operation of rule.operations) access[operation] = rule.effect === "allow";
+    }
+    return access;
+  };
+}
+
 export function buildAccessPlan(options: {
   config: GuardConfig;
   home: string;

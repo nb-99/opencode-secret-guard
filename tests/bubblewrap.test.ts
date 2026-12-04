@@ -1,0 +1,385 @@
+/**
+ * The Linux backend's planning: the scan prefilter, the mount layout it
+ * expands the access plan into, and the specification the launcher reads.
+ * Everything here runs on every host; the kernel cases live in the
+ * integration suites.
+ */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { buildAccessPlan } from "../src/access-plan.ts";
+import type { FileLayout, ScanRequest, ScanResult } from "../src/bubblewrap.ts";
+import {
+  allowedSockets,
+  deletionSpecification,
+  fileLayout,
+  firstMissing,
+  HIDDEN_MARKER,
+  LAUNCHER,
+  layoutArguments,
+  scan,
+  scanLiterals,
+  writeSpecification,
+} from "../src/bubblewrap.ts";
+import { gitignoreRules } from "../src/gitignore.ts";
+import type { GuardConfig } from "../src/policy.ts";
+import { validateConfig } from "../src/policy.ts";
+
+const policyPath = process.env.OPENCODE_SECRET_GUARD_CONFIG;
+if (!policyPath) throw new Error("OPENCODE_SECRET_GUARD_CONFIG must be set");
+const rawPolicy = JSON.parse(fs.readFileSync(policyPath, "utf8"));
+
+/** The scan as the launcher defines it, with real regexes instead of literals. */
+function referenceScan(request: ScanRequest): ScanResult {
+  const patterns = request.patterns.map((pattern) => new RegExp(pattern));
+  const pruning = request.pruning.map((pattern) => new RegExp(pattern));
+  const result: ScanResult = { files: [], directories: [], pruned: [], unreadable: [], insensitive: [], unknown: [] };
+  const walk = (directory: string) => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const child = path.join(directory, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (request.excluded.includes(child)) continue;
+        if (pruning.some((pattern) => pattern.test(`${child}/`))) {
+          result.pruned.push(child);
+          continue;
+        }
+        if (patterns.some((pattern) => pattern.test(child) || pattern.test(`${child}/`))) result.directories.push(child);
+        walk(child);
+      } else if (patterns.some((pattern) => pattern.test(child))) {
+        result.files.push(child);
+      }
+    }
+  };
+  for (const root of request.roots) walk(root);
+  return result;
+}
+
+function literalHolds(literal: { kind: string; text: string }, candidate: string): boolean {
+  if (literal.kind === "starts") return candidate.startsWith(literal.text);
+  if (literal.kind === "ends") return candidate.endsWith(literal.text);
+  return candidate.includes(literal.text);
+}
+
+describe("scan literals", () => {
+  test.each([
+    ["/\\.env$", [{ kind: "ends", text: "/.env" }], false],
+    ["/\\.ssh/", [{ kind: "contains", text: "/.ssh/" }], true],
+    ["/secret\\.(json|ya?ml)$", [{ kind: "contains", text: "/secret." }], false],
+    ["^/nix/store/", [{ kind: "starts", text: "/nix/store/" }], true],
+    ["^/exact$", [{ kind: "starts", text: "/exact" }, { kind: "ends", text: "/exact" }], false],
+    ["ab?c", [{ kind: "contains", text: "a" }, { kind: "contains", text: "c" }], true],
+    ["ab+c", [{ kind: "contains", text: "ab" }, { kind: "contains", text: "c" }], true],
+    ["a{0,2}bc", [{ kind: "contains", text: "bc" }], true],
+    ["x\\x41y", [{ kind: "contains", text: "x" }, { kind: "contains", text: "y" }], true],
+    ["a|b", [], true],
+    ["\\bkey", [{ kind: "contains", text: "key" }], false],
+    ["key(?=\\.)", [{ kind: "contains", text: "key" }], false],
+    ["[a$]x", [{ kind: "contains", text: "x" }], true],
+  ])("%s", (source, literals, prefixClosed) => {
+    expect(scanLiterals(source)).toEqual({ literals: literals as never, prefixClosed });
+  });
+
+  test("every path a default pattern matches holds its literals", () => {
+    const names = [
+      ".env", ".env.local", ".env.example", "key.pem", "a.key", "id_rsa", "id_ed25519", ".netrc", ".npmrc",
+      "secrets", ".secrets", "x.secret", "secret.json", "app-secret.yaml", "app_secret-x.toml", "credentials",
+      "credentials.json", "kubeconfig", "a.kubeconfig", "s.tfstate", "s.tfstate.backup", "v.tfvars", ".ssh",
+      ".gnupg", ".aws", ".azure", ".kube", ".config", "gcloud", ".docker", "config.json", ".terraform.d",
+      "credentials.tfrc.json", ".vault-token", "sops", "age", "gh", "hosts.yml", "glab-cli", "fj", "hub",
+      "github-copilot", ".local", "share", "opencode", "auth.json", "account.json", "plain.txt",
+    ];
+    const paths = new Set<string>();
+    for (const first of names) {
+      paths.add(`/r/${first}`);
+      for (const second of names) {
+        paths.add(`/r/${first}/${second}`);
+        for (const third of ["x", "config", "auth.json", "hosts.yml", "age"]) paths.add(`/r/${first}/${second}/${third}`);
+      }
+    }
+    const patterns = [...rawPolicy.secretPatterns, ...rawPolicy.secretExceptions] as string[];
+    let checked = 0;
+    for (const source of patterns) {
+      const regex = new RegExp(source);
+      const { literals } = scanLiterals(source);
+      for (const candidate of paths) {
+        for (const spelling of [candidate, `${candidate}/`]) {
+          if (!regex.test(spelling)) continue;
+          checked++;
+          for (const literal of literals) expect([source, spelling, literalHolds(literal, spelling)]).toEqual([source, spelling, true]);
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(1000);
+  });
+});
+
+describe("layout", () => {
+  let fixture: string;
+  let home: string;
+  let repo: string;
+  let config: GuardConfig;
+  let tamper: { literals: string[]; subpaths: string[] };
+  const previousCache = process.env.XDG_CACHE_HOME;
+
+  const write = (target: string, content = "x\n") => {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content);
+  };
+  const git = (...args: string[]) =>
+    expect(spawnSync(config.tools.git, ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...args]).status).toBe(0);
+
+  beforeAll(() => {
+    fixture = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "secret-guard-bubblewrap-")));
+    home = path.join(fixture, "home");
+    repo = path.join(home, "repo");
+    process.env.XDG_CACHE_HOME = path.join(home, ".cache");
+    config = validateConfig(
+      { ...rawPolicy, denyRoots: ["~/vault"], exemptRoots: ["~/repo/secrets/public"], writeProtectedRoots: [] },
+      "test",
+      home,
+    );
+    write(path.join(home, ".ssh/id_ed25519"));
+    write(path.join(home, ".kube/config"));
+    write(path.join(home, ".cache/pkg/.env"));
+    write(path.join(home, "notes/.env"));
+    write(path.join(home, "dir.pem/inner.txt"));
+    write(path.join(home, "vault/journal.md"));
+    write(path.join(home, ".config/opencode/opencode.json"));
+    write(path.join(repo, ".gitignore"), "private-notes/\nlocal.conf\nnode_modules/\n");
+    write(path.join(repo, ".env"), "harmless\n");
+    write(path.join(repo, ".env.example"));
+    write(path.join(repo, "Chart.yaml"), "apiVersion: v2\nname: t\nversion: 0.1.0\n");
+    write(path.join(repo, "templates/secret.yaml"));
+    write(path.join(repo, "src/index.ts"));
+    write(path.join(repo, "secrets/token"));
+    write(path.join(repo, "secrets/public/readme.md"));
+    write(path.join(repo, "private-notes/a.md"));
+    write(path.join(repo, "private-notes/node_modules/pkg/index.js"));
+    write(path.join(repo, "private-notes/node_modules/pkg/.env"));
+    write(path.join(repo, "local.conf"));
+    write(path.join(repo, "node_modules/pkg/index.js"));
+    write(path.join(repo, "node_modules/pkg/.env"));
+    expect(spawnSync(config.tools.git, ["init", "-q", repo]).status).toBe(0);
+    git("add", "-A");
+    git("commit", "-q", "-m", "fixture");
+    write(path.join(repo, ".env"), "MARKER\n");
+    tamper = {
+      literals: [path.join(home, ".config/opencode/opencode.json"), path.join(home, ".config/opencode/opencode.jsonc"),
+        path.join(home, ".config/opencode"), path.join(home, ".config"), home, path.join(repo, ".opencode"), repo],
+      subpaths: [path.join(home, ".config/opencode/plugin")],
+    };
+  });
+
+  afterAll(() => {
+    if (previousCache === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = previousCache;
+    fs.rmSync(fixture, { recursive: true, force: true });
+  });
+
+  function layout(options: { group?: string | null; cwd?: string; scanner?: (request: ScanRequest) => ScanResult } = {}): FileLayout {
+    const group = options.group ?? null;
+    const gitignore = gitignoreRules(config.tools.git, repo, config.artifactAllowlist, 0);
+    const plan = buildAccessPlan({ config, home, group, gitignore, tamper });
+    return fileLayout({
+      config, home, cwd: options.cwd ?? repo, group, gitignore, tamper, plan, temporary: [],
+      scanner: options.scanner ?? referenceScan,
+    });
+  }
+  const hiddenPaths = (found: FileLayout) => found.hidden.map((entry) => entry.path);
+
+  test("masks secret files, including a tracked one, and keeps exceptions readable", () => {
+    const found = layout();
+    expect(found.masks).toContain(path.join(repo, ".env"));
+    expect(found.masks).toContain(path.join(home, "notes/.env"));
+    expect(found.masks).toContain(path.join(repo, "node_modules/pkg/.env"));
+    expect(found.masks).not.toContain(path.join(repo, ".env.example"));
+    expect(found.masks).not.toContain(path.join(repo, "templates/secret.yaml"));
+    expect(found.masks).not.toContain(path.join(repo, "node_modules/pkg/index.js"));
+  });
+
+  test("leaves excluded scan roots unscanned", () => {
+    expect(layout().masks).not.toContain(path.join(home, ".cache/pkg/.env"));
+  });
+
+  test("hides ignored directories, restoring allowlisted descendants with their secrets masked again", () => {
+    const found = layout();
+    const notes = found.hidden.find((entry) => entry.path === path.join(repo, "private-notes"));
+    expect(notes).toEqual({ path: path.join(repo, "private-notes"), reason: "ignored", restore: [path.join(repo, "private-notes/node_modules")] });
+    expect(found.masks).toContain(path.join(repo, "private-notes/node_modules/pkg/.env"));
+    expect(found.masks).toContain(path.join(repo, "local.conf"));
+  });
+
+  test("hides secret directories whole and restores an exempt root inside one", () => {
+    const found = layout();
+    expect(hiddenPaths(found)).toEqual(expect.arrayContaining([path.join(home, ".ssh"), path.join(home, ".kube"), path.join(repo, "secrets")]));
+    expect(found.hidden.find((entry) => entry.path === path.join(repo, "secrets"))!.restore).toEqual([path.join(repo, "secrets/public")]);
+    expect(found.hidden.find((entry) => entry.path === path.join(home, "vault"))!.reason).toBe("denied");
+  });
+
+  test("shows a group its own directory and nothing else", () => {
+    const found = layout({ group: "kube" });
+    expect(hiddenPaths(found)).not.toContain(path.join(home, ".kube"));
+    expect(hiddenPaths(found)).toContain(path.join(home, ".ssh"));
+  });
+
+  test("pins protected entries and a directory whose own name matches a file pattern", () => {
+    const pins = Object.fromEntries(layout().pins.map((entry) => [entry.path, entry.kind]));
+    expect(pins[path.join(home, ".config/opencode/opencode.json")]).toBe("r");
+    expect(pins[path.join(home, ".config/opencode")]).toBe("n");
+    expect(pins[path.join(home, "dir.pem")]).toBe("n");
+    expect(pins[path.join(home, ".cache/opencode-secret-guard")]).toBeUndefined();
+  });
+
+  test("puts placeholders outside the repository and watches inside it", () => {
+    const found = layout();
+    expect(found.placeholders).toContain(path.join(home, ".config/opencode/opencode.jsonc"));
+    expect(found.placeholders).toContain(path.join(home, ".config/opencode/plugin"));
+    expect(found.placeholders).toContain(path.join(home, ".npmrc"));
+    expect(found.watches).toEqual([path.join(repo, ".opencode")]);
+    expect(found.placeholders.some((entry) => entry.startsWith(`${repo}/`))).toBe(false);
+  });
+
+  test("lists parents before children", () => {
+    const found = layout();
+    const depths = found.pins.map((entry) => entry.path.split("/").length);
+    expect(depths).toEqual([...depths].sort((left, right) => left - right));
+  });
+
+  test("refuses a working directory the layout hides", () => {
+    expect(() => layout({ cwd: path.join(repo, "private-notes") })).toThrow(/working directory .* lies in/);
+  });
+
+  test("refuses a checkout on a file system of unknown lookup semantics, and hides one elsewhere", () => {
+    const unknown = (target: string) => (request: ScanRequest) => ({ ...referenceScan(request), unknown: [{ path: target, magic: "1021997" }] });
+    expect(() => layout({ scanner: unknown(repo) })).toThrow(/unknown lookup semantics.*files-only/);
+    const elsewhere = path.join(home, "mnt");
+    expect(layout({ scanner: unknown(elsewhere) }).hidden).toContainEqual({ path: elsewhere, reason: "lookup", restore: [] });
+  });
+
+  test("scans a directory the prefilter pruned although no pattern matches it", () => {
+    const requests: ScanRequest[] = [];
+    const scanner = (request: ScanRequest) => {
+      requests.push(request);
+      const result = referenceScan(request);
+      if (requests.length === 1) result.pruned.push(path.join(home, "notes"));
+      return result;
+    };
+    const found = layout({ scanner });
+    expect(requests[1]!.roots).toEqual([path.join(home, "notes")]);
+    expect(hiddenPaths(found)).not.toContain(path.join(home, "notes"));
+    expect(found.masks).toContain(path.join(home, "notes/.env"));
+  });
+
+  test.skipIf(!fs.existsSync(LAUNCHER))("the launcher's scan finds what the reference finds", () => {
+    const request: ScanRequest = {
+      roots: [home],
+      excluded: [path.join(home, ".cache")],
+      patterns: config.secretPatterns,
+      pruning: config.secretPatterns.filter((pattern) => scanLiterals(pattern).prefixClosed),
+    };
+    const native = scan(request);
+    const reference = referenceScan(request);
+    expect(new Set(native.pruned)).toEqual(new Set(reference.pruned));
+    expect(native.files).toEqual(expect.arrayContaining(reference.files));
+    expect(native.directories).toEqual(expect.arrayContaining(reference.directories));
+  });
+
+  test("mounts parents before children and remounts hidden directories read-only last", () => {
+    const found = layout();
+    const args = layoutArguments({
+      layout: found,
+      services: { directories: [], files: [] },
+      sockets: [],
+      empty: "/empty",
+      marker: (reason) => `/marker-${reason}`,
+    });
+    const notes = path.join(repo, "private-notes");
+    const at = (value: string) => args.indexOf(value);
+    expect(args.slice(at(notes) - 1, at(notes) + 3)).toEqual(["--tmpfs", notes, "--ro-bind", "/marker-ignored"]);
+    expect(args[at(notes) + 3]).toBe(path.join(notes, HIDDEN_MARKER));
+    expect(at(path.join(notes, "node_modules"))).toBeGreaterThan(at(notes));
+    expect(at(path.join(notes, "node_modules/pkg/.env"))).toBeGreaterThan(at(path.join(notes, "node_modules")));
+    const remounts = args.flatMap((value, index) => value === "--remount-ro" ? [index] : []);
+    expect(remounts.length).toBe(found.hidden.length);
+    expect(Math.min(...remounts)).toBeGreaterThan(args.lastIndexOf("--ro-bind"));
+  });
+
+  test("hides host services and restores only a group's own sockets", () => {
+    const runtime = path.join(fixture, "run-user");
+    const agent = path.join(runtime, "agent.sock");
+    write(agent);
+    const outside = path.join(fixture, "bus");
+    write(outside);
+    const args = layoutArguments({
+      layout: { hidden: [], masks: [], pins: [], placeholders: [], watches: [] },
+      services: { directories: [runtime], files: [agent, outside] },
+      sockets: [agent],
+      empty: "/empty",
+      marker: (reason) => `/marker-${reason}`,
+    });
+    expect(args).toEqual([
+      "--tmpfs", runtime, "--ro-bind", "/marker-socket", path.join(runtime, HIDDEN_MARKER),
+      "--bind", agent, agent,
+      "--ro-bind", "/empty", outside,
+      "--remount-ro", runtime,
+    ]);
+  });
+
+  test("expands allowSockets against the command's environment", () => {
+    const socket = path.join(fixture, "ssh-agent");
+    write(socket);
+    write(path.join(home, ".gnupg-sock"));
+    expect(allowedSockets(["$SSH_AUTH_SOCK", "$UNSET_VARIABLE/x", "~/.gnupg-sock", "/missing"], { SSH_AUTH_SOCK: socket }, home))
+      .toEqual([socket, path.join(home, ".gnupg-sock")]);
+  });
+
+  test("names the first missing component", () => {
+    expect(firstMissing(path.join(home, "missing/deeper/file"))).toBe(path.join(home, "missing"));
+    expect(firstMissing(path.join(home, "notes/.env/below"))).toBeNull();
+    expect(firstMissing(path.join(home, "notes"))).toBeNull();
+  });
+
+  test("writes a private specification the launcher can parse", () => {
+    const directory = path.join(fixture, "spec");
+    const stale = path.join(directory, "launch-1-old.spec");
+    write(stale);
+    fs.utimesSync(stale, new Date(0), new Date(0));
+    const file = writeSpecification(
+      {
+        mode: "shell",
+        placeholders: ["/p/q"],
+        watches: ["/w"],
+        pins: [{ kind: "r", path: "/r" }, { kind: "n", path: "/p/q/s" }],
+        arguments: ["--bind", "/", "/"],
+      },
+      directory,
+    );
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(fs.existsSync(stale)).toBe(false);
+    expect(fs.readFileSync(file, "utf8").split("\0")).toEqual([
+      "secret-guard-spec 1", "mshell", `L${directory}/placeholders.lock`, `G${directory}/placeholders`,
+      "w/w", "r/r", "l/p/q", "n/p/q/s", "a--bind", "a/", "a/", "",
+    ]);
+  });
+
+  test("keeps each approved entry the strict policy protects in place during deletion", () => {
+    const root = path.join(fixture, "scratch");
+    write(path.join(root, "job/.env"));
+    write(path.join(root, "job/out.txt"));
+    const entries = [path.join(root, "job"), path.join(root, "job/.env"), path.join(root, "job/out.txt")];
+    const specification = deletionSpecification({
+      config, home, gitignore: { repoRoot: null, subpaths: [], literals: [], directories: [], helmSecretTemplates: [] },
+      tamper, entries, root,
+    });
+    expect(specification.mode).toBe("delete");
+    expect(specification.arguments).toContain("--ro-bind");
+    const protectedEntries = specification.arguments.flatMap((value, index) =>
+      value === "--ro-bind" && specification.arguments[index + 1] !== "/" ? [specification.arguments[index + 1]] : []);
+    expect(protectedEntries).toEqual([path.join(root, "job/.env")]);
+    expect(specification.arguments.slice(specification.arguments.indexOf("--bind"), specification.arguments.indexOf("--bind") + 3))
+      .toEqual(["--bind", root, root]);
+  });
+});

@@ -139,6 +139,9 @@ export const sandboxExec: SandboxBackend = {
     if (!fs.existsSync(SANDBOX_EXEC)) return { available: false, reason: `needs ${SANDBOX_EXEC}, which is missing` };
     return { available: true };
   },
-  shellCommand: (confinement) => [SANDBOX_EXEC, "-f", profilePath(confinement), SHELL, "-c"],
+  shellCommand: (confinement) => ({
+    command: [SANDBOX_EXEC, "-f", profilePath(confinement), SHELL, "-c"],
+    hiddenDirectories: [],
+  }),
   deletionCommand: (confinement) => [SANDBOX_EXEC, "-p", deletionProfile(confinement)],
 };
