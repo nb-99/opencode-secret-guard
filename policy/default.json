@@ -1,5 +1,5 @@
 {
-  "configVersion": 8,
+  "configVersion": 9,
   "mode": "shell+files",
   "cleanupRoot": null,
   "permissionReview": {
@@ -193,6 +193,10 @@
       "allowEnvironment": [
         "^(GH|GITHUB|GITLAB|GLAB|FORGEJO)_TOKEN$"
       ],
+      "allowSockets": [
+        "$SSH_AUTH_SOCK",
+        "$XDG_RUNTIME_DIR/gnupg"
+      ],
       "binaries": [
         "git",
         "ssh",
@@ -248,6 +252,13 @@
   ],
   "exemptRoots": [],
   "writeProtectedRoots": [],
+  "scanExcludedRoots": [
+    "~/go/pkg/mod",
+    "~/.npm",
+    "~/.cache",
+    "~/.m2",
+    "~/.gradle"
+  ],
   "secretEnvironment": [],
   "secretEnvironmentPatterns": [
     "(^|_)(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS?)(_|$)"

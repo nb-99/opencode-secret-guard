@@ -192,7 +192,7 @@ describe("sandbox-exec backend", () => {
     const previous = process.env.XDG_CACHE_HOME;
     process.env.XDG_CACHE_HOME = path.join(fixture, "cache");
     try {
-      const command = sandboxExec.shellCommand({ config, home: fixture, cwd: repo, group: null, tamper });
+      const { command } = sandboxExec.shellCommand({ config, home: fixture, cwd: repo, group: null, tamper });
       expect(command).toEqual([SANDBOX_EXEC, "-f", expect.stringMatching(/\.sb$/), "/bin/zsh", "-c"]);
       expect(command[2]!.startsWith(path.join(fixture, "cache", "opencode-secret-guard") + "/")).toBe(true);
       expect(fs.readFileSync(command[2]!, "utf8").startsWith("(version 1)\n(allow default)")).toBe(true);

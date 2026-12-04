@@ -1,0 +1,1142 @@
+/**
+ * The Linux backend: bubblewrap with a seccomp filter, set up by
+ * native/secret-guard-launch.c.
+ *
+ * Linux has no path-matching sandbox like SBPL, so this module expands the
+ * access plan into concrete paths on every command: a native scan finds the
+ * files that may match a secret pattern, and the plan decides each one. A
+ * denied file is covered by an empty read-only file, a denied directory by an
+ * empty read-only directory, and an entry no command may change is pinned as a
+ * mount on itself. The launcher receives the layout in a specification file
+ * and applies it.
+ */
+import * as childProcess from "node:child_process";
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Access, AccessPlan } from "./access-plan.ts";
+import { accessEvaluator, buildAccessPlan } from "./access-plan.ts";
+import type { GitignoreRules } from "./gitignore.ts";
+import { findRepoRoot, gitignoreRules, IGNORED_DIRECTORY_LIMIT } from "./gitignore.ts";
+import { isInside, realpath } from "./paths.ts";
+import type { GuardConfig } from "./policy.ts";
+import { cacheDirectory, expandHome } from "./policy.ts";
+import type { Availability, DeletionConfinement, SandboxBackend, ShellConfinement, ShellLaunch } from "./sandbox.ts";
+import { protectedNodes } from "./tamper.ts";
+
+export const LAUNCHER = fileURLToPath(new URL("../bin/secret-guard-launch", import.meta.url));
+
+/** Keep in sync with native/secret-guard-launch.c. */
+const SPEC_HEADER = "secret-guard-spec 2";
+const MAX_SPEC_BYTES = 64 * 1024 * 1024;
+/** The file each hidden directory holds, explaining why it looks empty. */
+export const HIDDEN_MARKER = ".secret-guard-hidden";
+/** A specification the launcher never consumed is removed after this long. */
+const STALE_SPEC_MS = 24 * 60 * 60 * 1000;
+/** How many entries of ignored directories that lead to an allowed file are covered one by one. */
+const PARTIAL_COVER_LIMIT = 4096;
+
+// ---- the scan prefilter ----------------------------------------------------
+
+export type ScanLiteral = { kind: "contains" | "starts" | "ends"; text: string };
+
+/**
+ * Literal substrings every path matching `source` must contain, and whether
+ * every extension of a matching path matches as well. The launcher's scan uses
+ * the literals to skip paths no pattern can match; the real regex decides the
+ * rest. Anything this parser does not understand yields fewer literals, never
+ * a wrong one.
+ */
+export function scanLiterals(source: string): { literals: ScanLiteral[]; prefixClosed: boolean } {
+  type Atom = { text: string | null; quantifier: "one" | "optional" | "repeat" };
+  const atoms: Atom[] = [];
+  let startAnchor = false;
+  let endAnchor = false;
+  let prefixClosed = true;
+  let alternation = false;
+
+  /** The index after the character class starting at `start`. */
+  const skipClass = (start: number): number => {
+    let index = start + 1;
+    if (source[index] === "^") index++;
+    if (source[index] === "]") index++;
+    while (index < source.length && source[index] !== "]") index += source[index] === "\\" ? 2 : 1;
+    return index + 1;
+  };
+
+  for (let index = 0; index < source.length;) {
+    const character = source[index]!;
+    if (character === "\\") {
+      const next = source[index + 1];
+      index += 2;
+      if (next === undefined) {
+        atoms.push({ text: null, quantifier: "one" });
+      } else if (next === "b" || next === "B") {
+        prefixClosed = false;
+        atoms.push({ text: null, quantifier: "one" });
+      } else if (next === "x") {
+        index += 2;
+        atoms.push({ text: null, quantifier: "one" });
+      } else if (next === "u") {
+        if (source[index] === "{") index = source.indexOf("}", index) + 1 || source.length;
+        else index += 4;
+        atoms.push({ text: null, quantifier: "one" });
+      } else if (next === "c") {
+        index += 1;
+        atoms.push({ text: null, quantifier: "one" });
+      } else if (next === "p" || next === "P" || next === "k") {
+        const close = source[index] === "{" ? "}" : source[index] === "<" ? ">" : null;
+        if (close) index = source.indexOf(close, index) + 1 || source.length;
+        atoms.push({ text: null, quantifier: "one" });
+      } else if (/[A-Za-z0-9]/.test(next)) {
+        atoms.push({ text: null, quantifier: "one" });
+      } else {
+        atoms.push({ text: next, quantifier: "one" });
+      }
+      continue;
+    }
+    if (character === "[") {
+      index = skipClass(index);
+      atoms.push({ text: null, quantifier: "one" });
+      continue;
+    }
+    if (character === "(") {
+      let depth = 0;
+      for (; index < source.length; index++) {
+        const inner = source[index]!;
+        if (inner === "\\") {
+          if (source[index + 1] === "b" || source[index + 1] === "B") prefixClosed = false;
+          index++;
+        } else if (inner === "[") {
+          index = skipClass(index) - 1;
+        } else if (inner === "$") {
+          prefixClosed = false;
+        } else if (inner === "(") {
+          // A lookaround at any depth can reject a longer path that shares the prefix.
+          if (/^\(\?<?[=!]/.test(source.slice(index))) prefixClosed = false;
+          depth++;
+        } else if (inner === ")" && --depth === 0) {
+          index++;
+          break;
+        }
+      }
+      atoms.push({ text: null, quantifier: "one" });
+      continue;
+    }
+    index++;
+    if (character === "|") {
+      alternation = true;
+    } else if (character === ".") {
+      atoms.push({ text: null, quantifier: "one" });
+    } else if (character === "^") {
+      if (index === 1) startAnchor = true;
+      else atoms.push({ text: null, quantifier: "one" });
+    } else if (character === "$") {
+      prefixClosed = false;
+      if (index === source.length) endAnchor = true;
+      else atoms.push({ text: null, quantifier: "one" });
+    } else if (character === "?" || character === "*" || character === "+") {
+      const last = atoms.at(-1);
+      // A "?" after another quantifier makes it lazy and changes nothing here.
+      if (last && last.quantifier === "one") last.quantifier = character === "+" ? "repeat" : "optional";
+    } else if (character === "{" && /^\d+(,\d*)?\}/.test(source.slice(index))) {
+      const quantifier = /^(\d+)(,\d*)?\}/.exec(source.slice(index))!;
+      index += quantifier[0].length;
+      const last = atoms.at(-1);
+      if (last && last.quantifier === "one") last.quantifier = Number(quantifier[1]) === 0 ? "optional" : "repeat";
+    } else {
+      atoms.push({ text: character, quantifier: "one" });
+    }
+  }
+  if (alternation) return { literals: [], prefixClosed };
+
+  const literals: ScanLiteral[] = [];
+  let run = "";
+  let first = 0;
+  const flush = (last: number, repeated = false) => {
+    if (run) {
+      const starts = startAnchor && first === 0;
+      // A repeated last atom can match more copies of itself before the end.
+      const ends = endAnchor && last === atoms.length - 1 && !repeated;
+      if (starts) literals.push({ kind: "starts", text: run });
+      if (ends) literals.push({ kind: "ends", text: run });
+      if (!starts && !ends) literals.push({ kind: "contains", text: run });
+    }
+    run = "";
+  };
+  for (const [index, atom] of atoms.entries()) {
+    if (atom.text === null || atom.quantifier === "optional") {
+      flush(index - 1);
+      first = index + 1;
+      continue;
+    }
+    if (!run) first = index;
+    run += atom.text;
+    if (atom.quantifier === "repeat") {
+      flush(index, true);
+      first = index + 1;
+    }
+  }
+  flush(atoms.length - 1);
+  return { literals, prefixClosed };
+}
+
+// ---- the scan --------------------------------------------------------------
+
+export interface ScanRequest {
+  roots: string[];
+  excluded: string[];
+  patterns: string[];
+  /** Patterns whose match on a directory, written with a trailing slash, covers everything beneath it. */
+  pruning: string[];
+}
+
+export interface ScanResult {
+  files: string[];
+  directories: string[];
+  pruned: string[];
+  unreadable: string[];
+  insensitive: string[];
+  unknown: { path: string; magic: string }[];
+  /** "<device> <inode>" of each file and pruned directory, as the scan found it. */
+  identities?: Map<string, string>;
+}
+
+function encodeScanRequest(request: ScanRequest): Buffer {
+  const records: string[] = [
+    ...request.roots.map((root) => `R${root}`),
+    ...request.excluded.map((root) => `X${root}`),
+  ];
+  const tags = { contains: "c", starts: "s", ends: "e" } as const;
+  for (const pattern of request.patterns) {
+    const { literals, prefixClosed } = scanLiterals(pattern);
+    records.push(`p${prefixClosed && request.pruning.includes(pattern) ? 1 : 0}`);
+    for (const literal of literals) records.push(`${tags[literal.kind]}${literal.text}`);
+  }
+  return Buffer.from(records.map((record) => `${record}\0`).join(""));
+}
+
+export function scan(request: ScanRequest, launcher = LAUNCHER): ScanResult {
+  const result = childProcess.spawnSync(launcher, ["--scan"], {
+    input: encodeScanRequest(request),
+    maxBuffer: 1024 * 1024 * 1024,
+    timeout: 120_000,
+  });
+  if (result.error) throw new Error(`secret-guard: cannot scan for secret files: ${result.error.message}`);
+  if (result.status !== 0) {
+    throw new Error(`secret-guard: cannot scan for secret files: ${result.stderr.toString().trim() || `exit status ${result.status}`}`);
+  }
+  const found: ScanResult = {
+    files: [], directories: [], pruned: [], unreadable: [], insensitive: [], unknown: [], identities: new Map(),
+  };
+  const identified = (value: string): string => {
+    const tab = value.indexOf("\t");
+    found.identities!.set(value.slice(tab + 1), value.slice(0, tab));
+    return value.slice(tab + 1);
+  };
+  for (const record of result.stdout.toString("utf8").split("\0")) {
+    if (!record) continue;
+    const value = record.slice(1);
+    switch (record[0]) {
+      case "F":
+      case "O":
+        found.files.push(identified(value));
+        break;
+      case "D":
+        found.directories.push(value);
+        break;
+      case "P":
+        found.pruned.push(identified(value));
+        break;
+      case "H":
+        found.unreadable.push(value);
+        break;
+      case "I":
+        found.insensitive.push(value);
+        break;
+      case "U": {
+        const tab = value.indexOf("\t");
+        found.unknown.push({ magic: value.slice(0, tab), path: value.slice(tab + 1) });
+        break;
+      }
+      default:
+        throw new Error(`secret-guard: the scan returned an unknown record ${JSON.stringify(record[0])}`);
+    }
+  }
+  return found;
+}
+
+// ---- the file layout -------------------------------------------------------
+
+export type HiddenReason = "ignored" | "secret" | "denied" | "unscanned" | "lookup" | "windows" | "socket" | "alias";
+
+const MARKER_TEXT: Record<HiddenReason, string> = {
+  ignored: "Git ignores this directory. The secret-guard sandbox shows it empty and read-only, so a guarded " +
+    "command can neither read nor write its files. If it holds build output, add its name to " +
+    "\"artifactAllowlist\" in the secret-guard policy.",
+  secret: "This directory matches a secret pattern of the secret-guard policy. The sandbox shows it empty and " +
+    "read-only. A relaxation group's own commands may still see it.",
+  denied: "This directory is a \"denyRoots\" entry of the secret-guard policy. The sandbox shows it empty and read-only.",
+  unscanned: "secret-guard could not list this directory, so it cannot tell which of its files are secret. " +
+    "The sandbox shows it empty and read-only.",
+  lookup: "This directory is on a file system that may match names regardless of case, so a secret file could be " +
+    "opened under another spelling. The sandbox shows it empty and read-only.",
+  windows: "This is a Windows drive. secret-guard cannot scan it for secret files, so the sandbox shows it empty and " +
+    "read-only. Copy what a command needs to a Linux file system, or use \"mode\": \"files-only\".",
+  socket: "secret-guard hides the services listening here. A relaxation group may name a socket in \"allowSockets\".",
+  alias: "This is a second mount of files that secret-guard protects at their usual path, such as WSLg's " +
+    "/mnt/wslg/distro. The sandbox covers only the usual path, so it shows this one empty and read-only.",
+};
+
+/** An empty read-only directory mounted over `path`, with `restore` mounted back inside it. */
+export interface Hidden {
+  path: string;
+  reason: HiddenReason;
+  restore: string[];
+}
+
+export interface FileLayout {
+  hidden: Hidden[];
+  /** Files covered by an empty read-only file. */
+  masks: string[];
+  /** Entries mounted on themselves: "n" keeps the entry in place, "r" also makes it read-only. */
+  pins: { kind: "n" | "r"; path: string }[];
+  /** Missing paths no command may create; the launcher creates a placeholder there for the command's duration. */
+  placeholders: string[];
+  /**
+   * Missing paths in the repository no command may create. A placeholder there
+   * would show up in `git status`, so the launcher moves aside whatever the
+   * command created there instead.
+   */
+  watches: string[];
+  /** "<device> <inode>" of the masks and hidden directories the scan found. */
+  identities: Map<string, string>;
+}
+
+function lstat(target: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(target);
+  } catch {
+    return null;
+  }
+}
+
+function depth(target: string): number {
+  return target === "/" ? 0 : target.split("/").length - 1;
+}
+
+function byDepth<T>(key: (item: T) => string): (left: T, right: T) => number {
+  return (left, right) => depth(key(left)) - depth(key(right)) || (key(left) < key(right) ? -1 : key(left) > key(right) ? 1 : 0);
+}
+
+/**
+ * Entries with an allowlisted name inside an ignored tree, found by walking
+ * its directories breadth first. The walk shares one budget across all trees;
+ * whatever lies beyond it stays hidden.
+ */
+export function allowlistedDescendants(root: string, allowed: Set<string>, budget: { directories: number }): string[] {
+  const found: string[] = [];
+  const queue = [root];
+  while (queue.length > 0 && budget.directories > 0) {
+    const current = queue.shift()!;
+    budget.directories--;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const child = path.join(current, entry.name);
+      if (allowed.has(entry.name)) found.push(child);
+      else if (entry.isDirectory()) queue.push(child);
+    }
+  }
+  return found;
+}
+
+/** Keep in sync with PLACEHOLDER_TARGET in native/secret-guard-launch.c. */
+export const PLACEHOLDER_TARGET = "/proc/secret-guard-placeholder";
+
+/** Whether `target` is a placeholder some launcher created and may remove at any time. */
+function isPlaceholder(target: string, stats: fs.Stats): boolean {
+  if (!stats.isSymbolicLink()) return false;
+  try {
+    return fs.readlinkSync(target) === PLACEHOLDER_TARGET;
+  } catch {
+    return false;
+  }
+}
+
+/** The first component of `target` that does not exist, or null when it exists or cannot be created. */
+export function firstMissing(target: string): string | null {
+  let current = "/";
+  for (const name of target.split("/").filter(Boolean)) {
+    const next = path.join(current, name);
+    const stats = lstat(next);
+    if (!stats || isPlaceholder(next, stats)) return lstat(current)?.isDirectory() ? next : null;
+    if (!stats.isDirectory()) return null;
+    current = next;
+  }
+  return null;
+}
+
+/** Whether `target` lies in a hidden directory without being restored there. */
+function concealed(target: string, hidden: Hidden[]): boolean {
+  return hidden.some((entry) =>
+    isInside(target, entry.path) && !entry.restore.some((restored) => isInside(target, restored)));
+}
+
+/** Keeps the hidden directories that are visible themselves, parents first. */
+function effectiveHidden(candidates: Hidden[]): Hidden[] {
+  const merged = new Map<string, Hidden>();
+  for (const candidate of candidates) {
+    const existing = merged.get(candidate.path);
+    if (existing) existing.restore.push(...candidate.restore);
+    else merged.set(candidate.path, { ...candidate, restore: [...candidate.restore] });
+  }
+  const kept: Hidden[] = [];
+  for (const candidate of [...merged.values()].sort(byDepth((entry) => entry.path))) {
+    if (concealed(candidate.path, kept)) continue;
+    candidate.restore = [...new Set(candidate.restore)].filter((restored) => restored !== candidate.path).sort();
+    kept.push(candidate);
+  }
+  return kept;
+}
+
+export interface LayoutInput {
+  config: GuardConfig;
+  home: string;
+  cwd: string;
+  group: string | null;
+  gitignore: GitignoreRules;
+  tamper: { literals: string[]; subpaths: string[] };
+  plan: AccessPlan;
+  /** Temporary directories to scan besides the repository and home. */
+  temporary?: string[];
+  /** Windows drive mounts; by default those of this host. */
+  drives?: string[];
+  /** The mount table that reveals second mounts of protected trees; by default this host's. */
+  mountinfo?: string;
+  /** Directories of host service sockets, hidden at every mount of their file system. */
+  services?: string[];
+  scanner?: (request: ScanRequest) => ScanResult;
+}
+
+/**
+ * Expands the access plan into the mounts that enforce it. Throws when the
+ * layout cannot protect the working directory, naming the path and a remedy.
+ */
+export function fileLayout(input: LayoutInput): FileLayout {
+  const { config, home, cwd, group, gitignore, tamper, plan } = input;
+  const evaluate = accessEvaluator(plan);
+  const access = new Map<string, Access>();
+  const decide = (target: string): Access => {
+    let found = access.get(target);
+    if (!found) access.set(target, found = evaluate(target));
+    return found;
+  };
+  /** Everything beneath a directory, as far as rules on whole trees decide it. */
+  const beneath = (directory: string): Access => decide(`${directory}/\0`);
+
+  const canonicalHome = realpath(home);
+  const canonicalCwd = realpath(cwd);
+  const repoRoot = gitignore.repoRoot;
+  const relaxation = group ? config.relaxationGroups[group] : undefined;
+  const openRoots = [
+    ...(relaxation?.allowPaths ?? []).map((entry) => realpath(path.join(home, entry))),
+    ...config.exemptRoots.map(realpath),
+  ];
+  const restoredInside = (directory: string): string[] =>
+    openRoots.filter((root) => root !== directory && isInside(root, directory) && lstat(root) && decide(root).read);
+
+  const hidden: Hidden[] = [];
+  const masks = new Set<string>();
+  const pins = new Map<string, "n" | "r">();
+  const placeholders = new Set<string>();
+  const pin = (target: string, kind: "n" | "r") => {
+    if (pins.get(target) !== "r") pins.set(target, kind);
+  };
+
+  const allowed = new Set(config.artifactAllowlist);
+  const budget = { directories: IGNORED_DIRECTORY_LIMIT, covered: PARTIAL_COVER_LIMIT };
+  /**
+   * Hides an ignored directory with `restore` brought back inside it. A
+   * restored file must stay replaceable by a rename, which needs its real
+   * parent, so each directory that leads to one stays in place, pinned, and
+   * only its other entries are covered, as far as the budget allows.
+   */
+  const coverIgnored = (directory: string, restore: string[]) => {
+    const leadsToFile = restore.some((entry) => isInside(entry, directory) && !lstat(entry)?.isDirectory());
+    let names: string[] | null = null;
+    try {
+      if (leadsToFile) names = fs.readdirSync(directory);
+    } catch {
+      names = null;
+    }
+    if (!names || names.length > budget.covered) {
+      hidden.push({ path: directory, reason: "ignored", restore });
+      return;
+    }
+    budget.covered -= names.length;
+    pin(directory, "n");
+    const restored = new Set(restore);
+    for (const name of names) {
+      const child = path.join(directory, name);
+      const stats = lstat(child);
+      if (!stats || restored.has(child)) continue;
+      if (stats.isDirectory()) {
+        if (!beneath(child).read) coverIgnored(child, restore.filter((entry) => entry !== child && isInside(entry, child)));
+      } else if (!decide(child).read) {
+        if (stats.isSymbolicLink()) pin(child, "r");
+        else masks.add(child);
+      }
+    }
+  };
+  const hideIgnored = (directory: string) => {
+    if (beneath(directory).read) return;
+    const restore = allowlistedDescendants(directory, allowed, budget).filter((entry) => decide(entry).read);
+    coverIgnored(directory, [...restore, ...restoredInside(directory)]);
+  };
+  for (const directory of gitignore.subpaths) {
+    if (lstat(directory)?.isDirectory()) hideIgnored(directory);
+  }
+  for (const file of gitignore.literals) {
+    const stats = lstat(file);
+    if (stats?.isDirectory()) hideIgnored(file);
+    // A mount cannot cover a symlink; pinned, it keeps pointing where it did.
+    else if (stats?.isSymbolicLink() && !decide(file).read) pin(file, "r");
+    else if (stats && !decide(file).read) masks.add(file);
+  }
+
+  for (const root of config.denyRoots.map(realpath)) {
+    const stats = lstat(root);
+    if (stats?.isDirectory()) hidden.push({ path: root, reason: "denied", restore: restoredInside(root) });
+    // Another launcher's placeholder is left to `protect`, which treats it as missing.
+    else if (!stats || isPlaceholder(root, stats)) continue;
+    else if (stats.isSymbolicLink()) pin(root, "r");
+    else masks.add(root);
+  }
+  for (const drive of input.drives ?? windowsDrives()) {
+    hidden.push({ path: drive, reason: "windows", restore: restoredInside(drive) });
+  }
+
+  // Scan roots, without duplicates; a root inside another is skipped by the outer walk.
+  const workRoot = repoRoot ?? (isInside(canonicalCwd, canonicalHome) ? null : canonicalCwd);
+  const candidates = [
+    workRoot,
+    canonicalHome,
+    ...(input.temporary ?? temporaryDirectories(config)),
+    ...hidden.flatMap((entry) => entry.restore.filter((restored) => lstat(restored)?.isDirectory())),
+  ].filter((root): root is string => root !== null);
+  const roots = [...new Set(candidates)].filter((root) => lstat(root)?.isDirectory());
+  // A second mount of a protected tree, such as WSLg's /mnt/wslg/distro, shows its files without the masks.
+  const trees = [...roots, ...config.denyRoots.map(realpath).filter((root) => lstat(root)), ...(input.services ?? [])];
+  for (const alias of aliasMounts(trees, input.mountinfo ?? readMountinfo())) {
+    // The repository's ignore list and protected paths would apply only at the alias, not at its usual path.
+    if (isInside(canonicalCwd, alias)) {
+      throw new Error(
+        `secret-guard: the working directory ${canonicalCwd} lies in ${alias}, a second mount of a tree the ` +
+          "Linux sandbox protects. Run the command from the path where that tree is usually mounted.",
+      );
+    }
+    // Another scan root, such as a temporary directory, is scanned at that path itself.
+    if (roots.includes(alias)) continue;
+    const stats = lstat(alias);
+    if (stats?.isDirectory()) hidden.push({ path: alias, reason: "alias", restore: roots.filter((root) => isInside(root, alias)) });
+    else if (stats && !stats.isSymbolicLink()) masks.add(alias);
+  }
+  const cache = realpath(cacheDirectory());
+  const excluded = new Set([
+    ...config.scanExcludedRoots.map((root) => realpath(expandHome(root, home))),
+    // Pinned read-only as a whole below; other launchers' specifications come and go there.
+    cache,
+    ...hidden.map((entry) => entry.path),
+    ...roots.filter((root) => roots.some((outer) => outer !== root && isInside(root, outer))),
+  ]);
+
+  const nodes = protectedNodes(config, home);
+  // A pattern without literals would prune every directory the scan meets.
+  const prefixClosed = config.secretPatterns.filter((pattern) => {
+    const parsed = scanLiterals(pattern);
+    return parsed.prefixClosed && parsed.literals.length > 0;
+  });
+  const pruning = prefixClosed.map((pattern) => new RegExp(pattern));
+  const patterns = [...new Set([...config.secretPatterns, ...nodes.regexes])];
+  const scanner = input.scanner ?? scan;
+  const found = scanner({ roots, excluded: [...excluded], patterns, pruning: prefixClosed });
+  const identities = new Map(found.identities ?? []);
+  // The scan prunes on literals alone. A directory no pruning pattern really
+  // matches is scanned on its own; a root's own directory is never pruned.
+  for (let pending = found.pruned; pending.length > 0;) {
+    const wrong = new Set(pending.filter((directory) => !pruning.some((pattern) => pattern.test(`${directory}/`))));
+    found.pruned = found.pruned.filter((directory) => !wrong.has(directory));
+    if (wrong.size === 0) break;
+    found.directories.push(...wrong);
+    const more = scanner({ roots: [...wrong], excluded: [...excluded], patterns, pruning: prefixClosed });
+    found.files.push(...more.files);
+    found.directories.push(...more.directories);
+    found.pruned.push(...more.pruned);
+    found.unreadable.push(...more.unreadable);
+    found.insensitive.push(...more.insensitive);
+    found.unknown.push(...more.unknown);
+    for (const [entry, identity] of more.identities ?? []) identities.set(entry, identity);
+    pending = more.pruned;
+  }
+
+  const covers = (directory: string) =>
+    directory === canonicalCwd || (repoRoot !== null && isInside(repoRoot, directory)) || isInside(canonicalCwd, directory);
+  const refuseUnless = (directory: string, problem: string) => {
+    if (roots.includes(directory) || covers(directory)) {
+      throw new Error(
+        `secret-guard: ${directory} ${problem}, so the Linux sandbox cannot protect the secret files in it. ` +
+          "Move the checkout to a Linux file system such as one under your home directory, or use " +
+          '"mode": "files-only".',
+      );
+    }
+  };
+  for (const { path: directory, magic } of found.unknown) {
+    refuseUnless(directory, `is on a file system of unknown lookup semantics (type 0x${magic})`);
+    hidden.push({ path: directory, reason: "lookup", restore: [] });
+  }
+  for (const directory of found.insensitive) {
+    refuseUnless(directory, "matches names regardless of case");
+    hidden.push({ path: directory, reason: "lookup", restore: [] });
+  }
+  for (const directory of found.unreadable) {
+    if (covers(directory)) throw new Error(`secret-guard: cannot list ${directory}, so the Linux sandbox cannot tell which files in it are secret.`);
+    hidden.push({ path: directory, reason: "unscanned", restore: [] });
+  }
+  const secretDirectories = found.pruned.filter((directory) => !beneath(directory).read);
+  // A secret exception beneath a hidden directory is bound back, as the policy
+  // order puts exceptions after the patterns.
+  const exceptions = secretDirectories.length > 0 && config.secretExceptions.length > 0
+    ? scanner({ roots: secretDirectories, excluded: [...excluded], patterns: config.secretExceptions, pruning: [] }).files
+      .filter((file) => decide(file).read)
+    : [];
+  // A command could otherwise move a secret's directory while another
+  // command's scan runs, and that command would find no secret to cover.
+  const held = new Set<string>();
+  const holdAncestors = (target: string) => {
+    const root = roots.find((candidate) => isInside(target, candidate) && !roots.some((outer) => outer !== candidate && isInside(candidate, outer)));
+    if (!root) return;
+    for (let parent = path.dirname(target); parent !== root && isInside(parent, root) && !held.has(parent); parent = path.dirname(parent)) {
+      held.add(parent);
+      pin(parent, "n");
+    }
+  };
+  for (const directory of secretDirectories) {
+    const restore = [...restoredInside(directory), ...exceptions.filter((file) => isInside(file, directory))];
+    hidden.push({ path: directory, reason: "secret", restore });
+    holdAncestors(directory);
+  }
+  if (workRoot && !beneath(workRoot).read) hidden.push({ path: workRoot, reason: "secret", restore: restoredInside(workRoot) });
+  for (const directory of found.directories) {
+    if (!decide(directory).write) pin(directory, "n");
+  }
+  for (const file of found.files) {
+    const decision = decide(file);
+    if (!decision.read) {
+      masks.add(file);
+      holdAncestors(file);
+    } else if (!decision.write) {
+      pin(file, "r");
+    }
+  }
+
+  // What no command may change: tamper targets, protected directory nodes and
+  // the guard's cache. A missing one gets a placeholder at its first missing
+  // component, so that no command can create it.
+  const protect = (target: string, tree: boolean) => {
+    if (decide(target).write) return;
+    const stats = lstat(target);
+    if (!stats || isPlaceholder(target, stats)) {
+      const missing = stats ? target : firstMissing(target);
+      if (missing) placeholders.add(missing);
+      return;
+    }
+    pin(target, tree || !stats.isDirectory() ? "r" : "n");
+  };
+  for (const target of tamper.literals) protect(target, false);
+  for (const target of tamper.subpaths) protect(target, true);
+  for (const target of nodes.literals) protect(target, false);
+  protect(cache, true);
+
+  // The launcher reads its markers from the cache while it mounts.
+  for (const entry of hidden) {
+    if (entry.path !== cache && isInside(cache, entry.path)) entry.restore.push(cache);
+  }
+  const effective = effectiveHidden(hidden);
+  if (concealed(canonicalCwd, effective)) {
+    const cover = effective.find((entry) => isInside(canonicalCwd, entry.path))!;
+    throw new Error(
+      `secret-guard: the working directory ${canonicalCwd} lies in ${cover.path}, which the Linux sandbox hides: ` +
+        `${MARKER_TEXT[cover.reason]}`,
+    );
+  }
+  // A pin on a hidden directory is dropped with it, but an entry restored
+  // inside keeps the protection that the rules give it.
+  for (const restored of effective.flatMap((entry) => entry.restore)) {
+    const stats = lstat(restored);
+    if (!stats) continue;
+    if (stats.isDirectory() ? !beneath(restored).write : !decide(restored).write) pin(restored, "r");
+    else if (stats.isDirectory() && !decide(restored).write) pin(restored, "n");
+  }
+  const visible = (target: string) => !concealed(target, effective);
+  const missing = [...placeholders].filter((entry) => visible(entry) && !pins.has(entry)).sort(byDepth((entry) => entry));
+  return {
+    hidden: effective,
+    masks: [...masks].filter(visible).sort(byDepth((entry) => entry)),
+    pins: [...pins].map(([target, kind]) => ({ kind, path: target })).filter((entry) => visible(entry.path))
+      .sort(byDepth((entry) => entry.path)),
+    placeholders: missing.filter((entry) => !repoRoot || !isInside(entry, repoRoot)),
+    watches: missing.filter((entry) => repoRoot !== null && isInside(entry, repoRoot)),
+    identities,
+  };
+}
+
+/** The supported temporary directories that exist, canonical and without duplicates. */
+export function temporaryDirectories(config: GuardConfig): string[] {
+  const candidates = [os.tmpdir(), "/tmp", "/var/tmp", ...(config.cleanupRoot ? [config.cleanupRoot] : [])];
+  return [...new Set(candidates.map(realpath))].filter((directory) => lstat(directory)?.isDirectory());
+}
+
+interface Mount {
+  device: string;
+  /** The directory of the file system that the mount shows. */
+  root: string;
+  mountPoint: string;
+  type: string;
+  source: string;
+  options: string;
+}
+
+function parseMountinfo(mountinfo: string): Mount[] {
+  const unescape = (field: string) => field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+  const mounts: Mount[] = [];
+  for (const line of mountinfo.split("\n")) {
+    const separator = line.indexOf(" - ");
+    if (separator < 0) continue;
+    const [, , device, root, mountPoint] = line.slice(0, separator).split(" ");
+    const [type, source, options] = line.slice(separator + 3).split(" ");
+    if (!device || !root || !mountPoint || !type) continue;
+    mounts.push({
+      device, root: unescape(root), mountPoint: unescape(mountPoint), type, source: unescape(source ?? ""), options: options ?? "",
+    });
+  }
+  return mounts;
+}
+
+/**
+ * The Windows drives WSL mounts, such as /mnt/c, from a mountinfo table. The
+ * scan cannot rely on their lookup semantics, and walking them on every
+ * command would be slow, so they are hidden whole.
+ */
+export function windowsDrives(mountinfo = readMountinfo()): string[] {
+  const drives: string[] = [];
+  for (const { mountPoint, type, source, options } of parseMountinfo(mountinfo)) {
+    const drvfs = type === "drvfs" || /(^|[;,])aname=drvfs([;,]|$)/.test(options);
+    const driveSource = /^[A-Za-z]:\\/.test(source);
+    if (drvfs || (["9p", "virtiofs"].includes(type) && driveSource)) drives.push(mountPoint);
+  }
+  return drives.filter((drive) => !drives.some((outer) => outer !== drive && isInside(drive, outer))).sort();
+}
+
+/**
+ * Where else the mount table shows each of `trees`: another mount of the same
+ * file system that places the tree's files, or those of a mount beneath it,
+ * at another path. Masks and the policy's path rules apply to paths, so such a
+ * second view would show the files unprotected, even inside a scanned tree. The
+ * source of a mount beneath a tree is left alone when a tree holds it.
+ */
+export function aliasMounts(trees: string[], mountinfo = readMountinfo()): string[] {
+  const mounts = parseMountinfo(mountinfo);
+  const aliases = new Set<string>();
+  for (const tree of trees) {
+    let own: Mount | undefined;
+    for (const mount of mounts) {
+      if (isInside(tree, mount.mountPoint) && (!own || depth(mount.mountPoint) >= depth(own.mountPoint))) own = mount;
+    }
+    if (!own) continue;
+    // Each file system directory the tree shows, and where it shows it.
+    const views = [
+      { mount: own, inner: path.join(own.root, path.relative(own.mountPoint, tree)), at: tree, beneath: false },
+      ...mounts
+        .filter((mount) => mount !== own && mount.mountPoint !== tree && isInside(mount.mountPoint, tree))
+        .map((mount) => ({ mount, inner: mount.root, at: mount.mountPoint, beneath: true })),
+    ];
+    for (const view of views) {
+      for (const mount of mounts) {
+        if (mount === view.mount || mount.device !== view.mount.device) continue;
+        let alias: string;
+        let usual: string;
+        if (isInside(view.inner, mount.root)) {
+          alias = path.join(mount.mountPoint, path.relative(mount.root, view.inner));
+          usual = view.at;
+          // The source of a mount beneath the tree: within a tree, the rules apply at that path too.
+          if (view.beneath && trees.some((other) => isInside(alias, other))) continue;
+        } else if (isInside(mount.root, view.inner)) {
+          alias = mount.mountPoint;
+          usual = path.join(view.at, path.relative(view.inner, mount.root));
+        } else {
+          continue;
+        }
+        if (alias !== usual) aliases.add(alias);
+      }
+    }
+  }
+  return [...aliases].sort();
+}
+
+function readMountinfo(): string {
+  try {
+    return fs.readFileSync("/proc/self/mountinfo", "utf8");
+  } catch {
+    return "";
+  }
+}
+
+// ---- host services ---------------------------------------------------------
+
+/** Sockets, and directories of them, that reach host services no command needs by default. */
+export function hiddenServices(environment: NodeJS.ProcessEnv, uid: number): { directories: string[]; files: string[] } {
+  const docker = /^unix:\/\/(\/.+)$/.exec(environment.DOCKER_HOST ?? "")?.[1];
+  const directories = [`/run/user/${uid}`, environment.XDG_RUNTIME_DIR, "/run/WSL"];
+  const files = [
+    "/run/docker.sock",
+    "/var/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/run/containerd/containerd.sock",
+    "/run/dbus/system_bus_socket",
+    "/var/run/dbus/system_bus_socket",
+    "/run/snapd.socket",
+    docker,
+    environment.SSH_AUTH_SOCK,
+  ];
+  const existing = (entries: (string | undefined)[], directory: boolean) => [
+    ...new Set(entries.filter((entry): entry is string => !!entry && path.isAbsolute(entry)).map(realpath)),
+  ].filter((entry) => {
+    const stats = lstat(entry);
+    // A dangling symlink, such as a stale $SSH_AUTH_SOCK, reaches no service.
+    return stats !== null && !stats.isSymbolicLink() && stats.isDirectory() === directory;
+  });
+  return { directories: existing(directories, true), files: existing(files, false) };
+}
+
+/** A relaxation group's `allowSockets`, expanded against the command's environment. */
+export function allowedSockets(entries: string[], environment: NodeJS.ProcessEnv, home: string): string[] {
+  const found: string[] = [];
+  for (const entry of entries) {
+    let expanded = entry;
+    const reference = /^\$([A-Za-z_][A-Za-z0-9_]*)(\/.*)?$/.exec(entry);
+    if (reference) {
+      const value = environment[reference[1]!];
+      if (!value || !path.isAbsolute(value)) continue;
+      expanded = value + (reference[2] ?? "");
+    }
+    expanded = expandHome(expanded, home);
+    if (!path.isAbsolute(expanded)) continue;
+    const resolved = realpath(expanded);
+    // A symlink left after resolving dangles, and reaches no service.
+    const stats = lstat(resolved);
+    if (stats && !stats.isSymbolicLink()) found.push(resolved);
+  }
+  return found;
+}
+
+// ---- the specification -----------------------------------------------------
+
+interface Specification {
+  mode: "shell" | "delete";
+  placeholders: string[];
+  watches: string[];
+  pins: { kind: "n" | "r"; path: string }[];
+  /** The empty file that covers each mask. */
+  empty?: string;
+  /** Files to cover, each with the "<device> <inode>" the launcher expects there. */
+  masks: { path: string; identity: string }[];
+  /** Directories to hide under an empty one that holds `marker` and the `restore` entries. */
+  hidden: { path: string; identity: string; marker: string; restore: string[] }[];
+  arguments: string[];
+}
+
+/** "<device> <inode>" of the entry at `target` now, or null when there is none. */
+function currentIdentity(target: string): string | null {
+  try {
+    const stats = fs.lstatSync(target, { bigint: true });
+    return `${stats.dev} ${stats.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+/** The mounts of a layout, with identities from the scan or, for entries it did not find, from now. */
+export function layoutMounts(layout: Pick<FileLayout, "masks" | "hidden" | "identities">, marker: (reason: HiddenReason) => string):
+  Pick<Specification, "masks" | "hidden"> {
+  // An entry gone since the layout found it may have moved to a name nothing covers.
+  const identity = (target: string) => {
+    const found = layout.identities.get(target) ?? currentIdentity(target);
+    if (!found) throw new Error(`secret-guard: a protected path changed while the command was prepared; retry: ${target}`);
+    return found;
+  };
+  return {
+    masks: layout.masks.map((file) => ({ path: file, identity: identity(file) })),
+    hidden: layout.hidden.map((entry) => {
+      const found = identity(entry.path);
+      const inside = new Set(entry.restore.filter((restored) => restored !== entry.path && isInside(restored, entry.path)));
+      // An entry inside another restored one comes back with it.
+      const outermost = (restored: string) => {
+        for (let parent = path.dirname(restored); parent.length > entry.path.length; parent = path.dirname(parent)) {
+          if (inside.has(parent)) return false;
+        }
+        return true;
+      };
+      const restore = [...inside].filter(outermost).sort();
+      return { path: entry.path, identity: found, marker: marker(entry.reason), restore };
+    }),
+  };
+}
+
+/** Writes `content` to `target` unless it already holds exactly that. */
+function ensureFile(target: string, content: string): void {
+  try {
+    if (fs.readFileSync(target, "utf8") === content) return;
+  } catch {
+    // Missing or unreadable: replace it.
+  }
+  const temporary = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(temporary, content, { mode: 0o444 });
+  fs.renameSync(temporary, target);
+}
+
+/** The empty file that covers a masked file. */
+function emptyFile(directory: string): string {
+  const target = path.join(directory, "empty");
+  ensureFile(target, "");
+  return target;
+}
+
+function markerFile(directory: string, reason: HiddenReason): string {
+  const target = path.join(directory, `hidden-${reason}`);
+  ensureFile(target, `${MARKER_TEXT[reason]}\n`);
+  return target;
+}
+
+function sweepStaleSpecifications(directory: string): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(directory);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    if (!/^launch-.*\.spec$/.test(name)) continue;
+    const target = path.join(directory, name);
+    try {
+      if (now - fs.lstatSync(target).mtimeMs > STALE_SPEC_MS) fs.unlinkSync(target);
+    } catch {
+      // Consumed or removed meanwhile.
+    }
+  }
+}
+
+/** Writes a specification only this user can read; the launcher deletes it when it starts. */
+export function writeSpecification(specification: Specification, directory = cacheDirectory()): string {
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  sweepStaleSpecifications(directory);
+  const records = [
+    SPEC_HEADER,
+    `m${specification.mode}`,
+    `L${path.join(directory, "placeholders.lock")}`,
+    `G${path.join(directory, "placeholders")}`,
+    ...(specification.empty ? [`E${specification.empty}`] : []),
+    ...specification.watches.map((entry) => `w${entry}`),
+    // The launcher mounts in this order. A parent pinned after its child would
+    // copy the child's mount, and a mask beneath a hidden directory belongs on
+    // the restored entry, so every parent comes first.
+    ...[
+      ...specification.placeholders.map((entry) => ({ path: entry, records: [`l${entry}`] })),
+      ...specification.pins.map((entry) => ({ path: entry.path, records: [`${entry.kind}${entry.path}`] })),
+      ...specification.masks.map((entry) => ({ path: entry.path, records: [`M${entry.identity} ${entry.path}`] })),
+      ...specification.hidden.map((entry) => ({
+        path: entry.path,
+        records: [`h${entry.identity} ${entry.path}`, `k${entry.marker}`, ...entry.restore.map((restored) => `b${restored}`)],
+      })),
+    ]
+      .sort(byDepth((entry) => entry.path))
+      .flatMap((entry) => entry.records),
+    ...specification.arguments.map((argument) => `a${argument}`),
+  ];
+  for (const record of records) {
+    if (record.includes("\0")) throw new Error("secret-guard: a path in the sandbox layout contains a NUL byte.");
+  }
+  const content = Buffer.from(records.map((record) => `${record}\0`).join(""));
+  if (content.length > MAX_SPEC_BYTES) throw new Error("secret-guard: the sandbox layout is too large.");
+  const target = path.join(directory, `launch-${process.pid}-${randomBytes(12).toString("hex")}.spec`);
+  const descriptor = fs.openSync(target, "wx", 0o600);
+  try {
+    fs.writeSync(descriptor, content);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+  return target;
+}
+
+const ISOLATION = ["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session"];
+
+/**
+ * bubblewrap arguments that hide host services. The launcher mounts the file
+ * layout itself, before bubblewrap starts, so each mount lands on the entry
+ * the scan found.
+ */
+export function serviceArguments(options: {
+  services: { directories: string[]; files: string[] };
+  sockets: string[];
+  /** The layout's hidden directories; a service inside one is gone already. */
+  hidden: Hidden[];
+  empty: string;
+  marker: (reason: HiddenReason) => string;
+}): string[] {
+  const { sockets, hidden, empty, marker } = options;
+  const visible = (target: string) => !concealed(target, hidden);
+  const services = {
+    directories: options.services.directories.filter(visible),
+    files: options.services.files.filter(visible),
+  };
+  const args: string[] = [];
+  for (const directory of services.directories) {
+    args.push("--tmpfs", directory, "--ro-bind", marker("socket"), path.join(directory, HIDDEN_MARKER));
+    for (const socket of sockets) {
+      if (socket !== directory && isInside(socket, directory)) args.push("--bind", socket, socket);
+    }
+  }
+  for (const file of services.files) {
+    if (sockets.includes(file) || services.directories.some((directory) => isInside(file, directory))) continue;
+    args.push("--ro-bind", empty, file);
+  }
+  for (const directory of services.directories) args.push("--remount-ro", directory);
+  return args;
+}
+
+// ---- the backend -----------------------------------------------------------
+
+let probed: Availability | undefined;
+
+export function probeLauncher(launcher = LAUNCHER): Availability {
+  if (!fs.existsSync(launcher)) return { available: false, reason: `needs the launcher ${launcher}, which is missing` };
+  const result = childProcess.spawnSync(launcher, ["--probe"], { encoding: "utf8", timeout: 10_000 });
+  if (result.error) return { available: false, reason: `cannot run ${launcher}: ${result.error.message}` };
+  if (result.status === 0) return { available: true };
+  return { available: false, reason: (result.stdout || result.stderr).trim() || `${launcher} --probe failed` };
+}
+
+function emptyRules(): GitignoreRules {
+  return { repoRoot: null, subpaths: [], literals: [], directories: [], helmSecretTemplates: [] };
+}
+
+export function shellSpecification(confinement: ShellConfinement, environment: NodeJS.ProcessEnv = process.env): {
+  specification: Specification;
+  layout: FileLayout;
+} {
+  const { config, home, cwd, group, tamper } = confinement;
+  const repoRoot = findRepoRoot(cwd);
+  // Directories inside ignored trees are listed only for the macOS profile.
+  const gitignore = repoRoot ? gitignoreRules(config.tools.git, repoRoot, config.artifactAllowlist, 0) : emptyRules();
+  // The layout protects the cache directory, so it must exist first.
+  const directory = cacheDirectory();
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const plan = buildAccessPlan({ config, home, group, gitignore, tamper });
+  const services = hiddenServices(environment, process.getuid?.() ?? 0);
+  const layout = fileLayout({ config, home, cwd, group, gitignore, tamper, plan, services: services.directories });
+  const relaxation = group ? config.relaxationGroups[group] : undefined;
+  const empty = emptyFile(directory);
+  const marker = (reason: HiddenReason) => markerFile(directory, reason);
+  const args = [
+    ...ISOLATION,
+    "--share-net",
+    "--bind", "/", "/",
+    "--dev", "/dev",
+    "--proc", "/proc",
+    ...serviceArguments({
+      services,
+      sockets: allowedSockets(relaxation?.allowSockets ?? [], environment, home),
+      hidden: layout.hidden,
+      empty,
+      marker,
+    }),
+    "--chdir", realpath(cwd),
+  ];
+  return {
+    specification: {
+      mode: "shell",
+      placeholders: layout.placeholders,
+      watches: layout.watches,
+      pins: layout.pins,
+      empty,
+      ...layoutMounts(layout, marker),
+      arguments: args,
+    },
+    layout,
+  };
+}
+
+/**
+ * The deletion worker sees the host read-only, except the cleanup root. Each
+ * approved entry the strict policy forbids changing becomes a mount, so the
+ * worker cannot remove it: a secret file is masked, a directory keeps its node
+ * in place, and any other entry, such as a symlink, is pinned read-only.
+ */
+export function deletionSpecification(confinement: DeletionConfinement): Specification {
+  const { config, home, gitignore, tamper, entries, root } = confinement;
+  const evaluate = accessEvaluator(buildAccessPlan({ config, home, group: null, gitignore, tamper }));
+  const directory = cacheDirectory();
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const masks: string[] = [];
+  const pins: { kind: "n" | "r"; path: string }[] = [];
+  for (const entry of entries) {
+    const access = evaluate(entry);
+    const stats = lstat(entry);
+    if (!stats || (access.read && access.write)) continue;
+    // The inventory lists each descendant, so a directory keeps only its own node in place.
+    if (stats.isDirectory()) pins.push({ kind: "n", path: entry });
+    else if (stats.isSymbolicLink() || access.read) pins.push({ kind: "r", path: entry });
+    else masks.push(entry);
+  }
+  const layout = { hidden: [], masks, identities: new Map<string, string>() };
+  return {
+    mode: "delete",
+    placeholders: [],
+    watches: [],
+    pins,
+    empty: emptyFile(directory),
+    ...layoutMounts(layout, (reason) => markerFile(directory, reason)),
+    arguments: [
+      ...ISOLATION,
+      "--ro-bind", "/", "/",
+      "--dev", "/dev",
+      "--proc", "/proc",
+      "--bind", root, root,
+      "--chdir", root,
+    ],
+  };
+}
+
+export const bubblewrap: SandboxBackend = {
+  name: "bubblewrap",
+  blocksSetuid: false,
+  probe() {
+    if (process.platform !== "linux") return { available: false, reason: "needs Linux" };
+    return probed ??= probeLauncher();
+  },
+  shellCommand(confinement): ShellLaunch {
+    const { specification, layout } = shellSpecification(confinement);
+    return {
+      command: [LAUNCHER, "--spec", writeSpecification(specification), "-c"],
+      hiddenDirectories: layout.hidden.filter((entry) => entry.reason === "ignored").map((entry) => entry.path),
+    };
+  },
+  deletionCommand: (confinement) => [LAUNCHER, "--spec", writeSpecification(deletionSpecification(confinement)), "--"],
+};

@@ -12,12 +12,12 @@ jobs:
       fail-fast: false
       matrix:
         # The unit tests cover both modes on each system with a fake backend.
-        # The kernel suite runs only where a shell sandbox backend exists.
+        # The kernel suite runs on each system's own backend.
         include:
           - os: macos-15
             kernel: true
           - os: ubuntu-latest
-            kernel: false
+            kernel: true
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -32,6 +32,12 @@ jobs:
 
       - name: Flake checks
         run: nix flake check -L
+
+      # Ubuntu lets only programs with an AppArmor profile mount in an
+      # unprivileged user namespace, and the store's bubblewrap has none.
+      - name: Allow unprivileged user namespaces
+        if: matrix.kernel && runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       # Cannot be a check: no sandbox can be applied inside the Nix build sandbox.
       - name: Kernel integration tests

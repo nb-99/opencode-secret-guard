@@ -2,12 +2,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { cleanupCommand, createCleanupTool, prepareCleanup } from "../src/cleanup.ts";
+import { cleanupCommand, cleanupInventory, createCleanupTool, prepareCleanup } from "../src/cleanup.ts";
 import type { CleanupPlan } from "../src/cleanup.ts";
 import { loadConfig, validateConfig } from "../src/policy.ts";
 import type { GuardConfig } from "../src/policy.ts";
 import { sandboxExec } from "../src/sandbox-exec.ts";
-import { fakeBackend, stubHostSandbox } from "./support.ts";
+import { fakeBackend, stubHostSandbox, withoutVersion9Keys } from "./support.ts";
 
 const base = loadConfig(process.env.OPENCODE_SECRET_GUARD_CONFIG);
 const host = stubHostSandbox();
@@ -29,8 +29,8 @@ describe("cleanup policy", () => {
     expect(validateConfig({ ...base, cleanupRoot: undefined }, "test", fixture).cleanupRoot).toBeNull();
   });
   test("legacy policies remain usable without cleanup", () => {
-    expect(validateConfig({ ...base, configVersion: 1, cleanupRoot: null, permissionReview: undefined }, "test", fixture).cleanupRoot).toBeNull();
-    expect(() => validateConfig({ ...base, configVersion: 1, cleanupRoot: root, permissionReview: undefined }, "test", fixture))
+    expect(validateConfig({ ...withoutVersion9Keys(base as never), configVersion: 1, cleanupRoot: null, permissionReview: undefined }, "test", fixture).cleanupRoot).toBeNull();
+    expect(() => validateConfig({ ...withoutVersion9Keys(base as never), configVersion: 1, cleanupRoot: root, permissionReview: undefined }, "test", fixture))
       .toThrow("requires configVersion 2");
   });
   test.each([42, "", "relative", "/", "/tmp/..", "$TMPDIRX/scratch", "$HOME/scratch"])("rejects invalid root %j", (cleanupRoot) => {
@@ -86,6 +86,21 @@ describe("cleanup targets", () => {
   test("keeps whitespace and shell metacharacters literal", () => {
     const name = "job/a b;$(echo nope)";
     expect(prepareCleanup(root, [name]).targets).toEqual([path.join(root, name)]);
+  });
+  test("records the identity and type of every inventory entry for the deletion worker", () => {
+    fs.symlinkSync(fixture, path.join(root, "job/link"));
+    const plan = prepareCleanup(root, ["job"]);
+    const identity = (target: string) => {
+      const stat = fs.lstatSync(target, { bigint: true });
+      return `${stat.dev} ${stat.ino} ${target}`;
+    };
+    expect(cleanupInventory(plan).split("\n")).toEqual([
+      `root ${identity(root)}`,
+      `d ${identity(path.join(root, "job"))}`,
+      `l ${identity(path.join(root, "job/link"))}`,
+      `f ${identity(path.join(root, "job/output"))}`,
+      "",
+    ]);
   });
 });
 
