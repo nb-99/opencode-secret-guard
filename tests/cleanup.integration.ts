@@ -209,8 +209,18 @@ test("descendant symlinks are unlinked without following their targets", async (
 
 test("secret denies survive cleanup confinement and report partial failure", async () => {
   fs.writeFileSync(path.join(root, "job/.env"), "keep secret");
-  await expect((await tool()).execute({ paths: ["job"] }, context())).rejects.toThrow("may be partial");
+  await expect((await tool()).execute({ paths: ["job"] }, context())).rejects
+    .toThrow(process.platform === "linux" ? /may be partial[\s\S]*\.env: protected by the policy/ : /may be partial/);
   expect(fs.readFileSync(path.join(root, "job/.env"), "utf8")).toBe("keep secret");
+});
+
+test("a directory only its own name protects keeps its node, and its ordinary files go", async () => {
+  fs.mkdirSync(path.join(root, "job/.env"));
+  fs.writeFileSync(path.join(root, "job/.env/output"), "ordinary");
+  await expect((await tool()).execute({ paths: ["job"] }, context())).rejects
+    .toThrow(process.platform === "linux" ? /may be partial[\s\S]*\.env: protected by the policy/ : /may be partial/);
+  expect(fs.existsSync(path.join(root, "job/.env"))).toBe(true);
+  expect(fs.existsSync(path.join(root, "job/.env/output"))).toBe(false);
 });
 
 test("a protected symlink survives cleanup without blocking the rest", async () => {

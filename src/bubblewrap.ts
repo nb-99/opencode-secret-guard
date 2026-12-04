@@ -101,7 +101,6 @@ export function scanLiterals(source: string): { literals: ScanLiteral[]; prefixC
       continue;
     }
     if (character === "(") {
-      if (/^\(\?<?[=!]/.test(source.slice(index))) prefixClosed = false;
       let depth = 0;
       for (; index < source.length; index++) {
         const inner = source[index]!;
@@ -113,6 +112,8 @@ export function scanLiterals(source: string): { literals: ScanLiteral[]; prefixC
         } else if (inner === "$") {
           prefixClosed = false;
         } else if (inner === "(") {
+          // A lookaround at any depth can reject a longer path that shares the prefix.
+          if (/^\(\?<?[=!]/.test(source.slice(index))) prefixClosed = false;
           depth++;
         } else if (inner === ")" && --depth === 0) {
           index++;
@@ -459,10 +460,41 @@ export function fileLayout(input: LayoutInput): FileLayout {
 
   const allowed = new Set(config.artifactAllowlist);
   const budget = { directories: IGNORED_DIRECTORY_LIMIT };
+  /**
+   * Hides an ignored directory with `restore` brought back inside it. A
+   * restored file must stay replaceable by a rename, which needs its real
+   * parent, so each directory that leads to one stays in place, and only its
+   * other entries are covered.
+   */
+  const coverIgnored = (directory: string, restore: string[]) => {
+    const leadsToFile = restore.some((entry) => isInside(entry, directory) && !lstat(entry)?.isDirectory());
+    let names: string[] | null = null;
+    try {
+      if (leadsToFile) names = fs.readdirSync(directory);
+    } catch {
+      names = null;
+    }
+    if (!names) {
+      hidden.push({ path: directory, reason: "ignored", restore });
+      return;
+    }
+    const restored = new Set(restore);
+    for (const name of names) {
+      const child = path.join(directory, name);
+      const stats = lstat(child);
+      if (!stats || restored.has(child)) continue;
+      if (stats.isDirectory()) {
+        if (!beneath(child).read) coverIgnored(child, restore.filter((entry) => entry !== child && isInside(entry, child)));
+      } else if (!decide(child).read) {
+        if (stats.isSymbolicLink()) pin(child, "r");
+        else masks.add(child);
+      }
+    }
+  };
   const hideIgnored = (directory: string) => {
     if (beneath(directory).read) return;
     const restore = allowlistedDescendants(directory, allowed, budget).filter((entry) => decide(entry).read);
-    hidden.push({ path: directory, reason: "ignored", restore: [...restore, ...restoredInside(directory)] });
+    coverIgnored(directory, [...restore, ...restoredInside(directory)]);
   };
   for (const directory of gitignore.subpaths) {
     if (lstat(directory)?.isDirectory()) hideIgnored(directory);
@@ -478,8 +510,10 @@ export function fileLayout(input: LayoutInput): FileLayout {
   for (const root of config.denyRoots.map(realpath)) {
     const stats = lstat(root);
     if (stats?.isDirectory()) hidden.push({ path: root, reason: "denied", restore: restoredInside(root) });
-    else if (stats?.isSymbolicLink()) pin(root, "r");
-    else if (stats) masks.add(root);
+    // Another launcher's placeholder is left to `protect`, which treats it as missing.
+    else if (!stats || isPlaceholder(root, stats)) continue;
+    else if (stats.isSymbolicLink()) pin(root, "r");
+    else masks.add(root);
   }
   for (const drive of input.drives ?? windowsDrives()) {
     hidden.push({ path: drive, reason: "windows", restore: restoredInside(drive) });
@@ -496,9 +530,11 @@ export function fileLayout(input: LayoutInput): FileLayout {
   const roots = [...new Set(candidates)].filter((root) => lstat(root)?.isDirectory());
   // A second mount of a protected tree, such as WSLg's /mnt/wslg/distro, shows its files without the masks.
   const trees = [...roots, ...config.denyRoots.map(realpath).filter((root) => lstat(root)), ...(input.services ?? [])];
-  for (const alias of aliasMounts(trees, [...roots, canonicalCwd], input.mountinfo ?? readMountinfo())) {
+  for (const alias of aliasMounts(trees, input.mountinfo ?? readMountinfo())) {
     const stats = lstat(alias);
-    if (stats?.isDirectory()) hidden.push({ path: alias, reason: "alias", restore: [] });
+    // A scan root reached through the alias, such as the working directory, is scanned at that path and stays.
+    if (roots.includes(alias)) continue;
+    if (stats?.isDirectory()) hidden.push({ path: alias, reason: "alias", restore: roots.filter((root) => isInside(root, alias)) });
     else if (stats && !stats.isSymbolicLink()) masks.add(alias);
   }
   const cache = realpath(cacheDirectory());
@@ -569,9 +605,21 @@ export function fileLayout(input: LayoutInput): FileLayout {
     ? scanner({ roots: secretDirectories, excluded: [...excluded], patterns: config.secretExceptions, pruning: [] }).files
       .filter((file) => decide(file).read)
     : [];
+  // A command could otherwise move a secret's directory while another
+  // command's scan runs, and that command would find no secret to cover.
+  const held = new Set<string>();
+  const holdAncestors = (target: string) => {
+    const root = roots.find((candidate) => isInside(target, candidate) && !roots.some((outer) => outer !== candidate && isInside(candidate, outer)));
+    if (!root) return;
+    for (let parent = path.dirname(target); parent !== root && isInside(parent, root) && !held.has(parent); parent = path.dirname(parent)) {
+      held.add(parent);
+      pin(parent, "n");
+    }
+  };
   for (const directory of secretDirectories) {
     const restore = [...restoredInside(directory), ...exceptions.filter((file) => isInside(file, directory))];
     hidden.push({ path: directory, reason: "secret", restore });
+    holdAncestors(directory);
   }
   if (workRoot && !beneath(workRoot).read) hidden.push({ path: workRoot, reason: "secret", restore: restoredInside(workRoot) });
   for (const directory of found.directories) {
@@ -579,8 +627,12 @@ export function fileLayout(input: LayoutInput): FileLayout {
   }
   for (const file of found.files) {
     const decision = decide(file);
-    if (!decision.read) masks.add(file);
-    else if (!decision.write) pin(file, "r");
+    if (!decision.read) {
+      masks.add(file);
+      holdAncestors(file);
+    } else if (!decision.write) {
+      pin(file, "r");
+    }
   }
 
   // What no command may change: tamper targets, protected directory nodes and
@@ -608,6 +660,14 @@ export function fileLayout(input: LayoutInput): FileLayout {
       `secret-guard: the working directory ${canonicalCwd} lies in ${cover.path}, which the Linux sandbox hides: ` +
         `${MARKER_TEXT[cover.reason]}`,
     );
+  }
+  // A pin on a hidden directory is dropped with it, but an entry restored
+  // inside keeps the protection that the rules give it.
+  for (const restored of effective.flatMap((entry) => entry.restore)) {
+    const stats = lstat(restored);
+    if (!stats) continue;
+    if (stats.isDirectory() ? !beneath(restored).write : !decide(restored).write) pin(restored, "r");
+    else if (stats.isDirectory() && !decide(restored).write) pin(restored, "n");
   }
   const visible = (target: string) => !concealed(target, effective);
   const missing = [...placeholders].filter((entry) => visible(entry) && !pins.has(entry)).sort(byDepth((entry) => entry));
@@ -671,11 +731,11 @@ export function windowsDrives(mountinfo = readMountinfo()): string[] {
 
 /**
  * Where else the mount table shows each of `trees`: another mount of the same
- * file system that places the tree's files at another path. Masks apply to
- * paths, so such a second view would show the files unmasked. A location
- * that holds a path of `keep`, such as the working directory, is left alone.
+ * file system that places the tree's files, or those of a mount beneath it,
+ * at another path. Masks apply to paths, so such a second view would show the
+ * files unmasked. A location inside a tree is covered by its own scan.
  */
-export function aliasMounts(trees: string[], keep: string[], mountinfo = readMountinfo()): string[] {
+export function aliasMounts(trees: string[], mountinfo = readMountinfo()): string[] {
   const mounts = parseMountinfo(mountinfo);
   const aliases = new Set<string>();
   for (const tree of trees) {
@@ -684,22 +744,29 @@ export function aliasMounts(trees: string[], keep: string[], mountinfo = readMou
       if (isInside(tree, mount.mountPoint) && (!own || depth(mount.mountPoint) >= depth(own.mountPoint))) own = mount;
     }
     if (!own) continue;
-    // The tree's directory within its file system.
-    const inner = path.join(own.root, path.relative(own.mountPoint, tree));
-    for (const mount of mounts) {
-      if (mount === own || mount.device !== own.device) continue;
-      let alias: string;
-      let usual: string;
-      if (isInside(inner, mount.root)) {
-        alias = path.join(mount.mountPoint, path.relative(mount.root, inner));
-        usual = tree;
-      } else if (isInside(mount.root, inner)) {
-        alias = mount.mountPoint;
-        usual = path.join(tree, path.relative(inner, mount.root));
-      } else {
-        continue;
+    // Each file system directory the tree shows, and where it shows it.
+    const views = [
+      { mount: own, inner: path.join(own.root, path.relative(own.mountPoint, tree)), at: tree },
+      ...mounts
+        .filter((mount) => mount !== own && mount.mountPoint !== tree && isInside(mount.mountPoint, tree))
+        .map((mount) => ({ mount, inner: mount.root, at: mount.mountPoint })),
+    ];
+    for (const view of views) {
+      for (const mount of mounts) {
+        if (mount === view.mount || mount.device !== view.mount.device) continue;
+        let alias: string;
+        let usual: string;
+        if (isInside(view.inner, mount.root)) {
+          alias = path.join(mount.mountPoint, path.relative(mount.root, view.inner));
+          usual = view.at;
+        } else if (isInside(mount.root, view.inner)) {
+          alias = mount.mountPoint;
+          usual = path.join(view.at, path.relative(view.inner, mount.root));
+        } else {
+          continue;
+        }
+        if (alias !== usual && !trees.some((other) => isInside(alias, other))) aliases.add(alias);
       }
-      if (alias !== usual && !keep.some((entry) => isInside(entry, alias))) aliases.add(alias);
     }
   }
   return [...aliases].sort();
@@ -799,9 +866,15 @@ export function layoutMounts(layout: Pick<FileLayout, "masks" | "hidden" | "iden
     hidden: layout.hidden.flatMap((entry) => {
       const found = identity(entry.path);
       if (!found) return [];
-      const inside = entry.restore.filter((restored) => restored !== entry.path && isInside(restored, entry.path));
+      const inside = new Set(entry.restore.filter((restored) => restored !== entry.path && isInside(restored, entry.path)));
       // An entry inside another restored one comes back with it.
-      const restore = inside.filter((restored) => !inside.some((outer) => outer !== restored && isInside(restored, outer)));
+      const outermost = (restored: string) => {
+        for (let parent = path.dirname(restored); parent.length > entry.path.length; parent = path.dirname(parent)) {
+          if (inside.has(parent)) return false;
+        }
+        return true;
+      };
+      const restore = [...inside].filter(outermost).sort();
       return [{ path: entry.path, identity: found, marker: marker(entry.reason), restore }];
     }),
   };
@@ -903,10 +976,17 @@ const ISOLATION = ["--unshare-all", "--unshare-user", "--disable-userns", "--die
 export function serviceArguments(options: {
   services: { directories: string[]; files: string[] };
   sockets: string[];
+  /** The layout's hidden directories; a service inside one is gone already. */
+  hidden: Hidden[];
   empty: string;
   marker: (reason: HiddenReason) => string;
 }): string[] {
-  const { services, sockets, empty, marker } = options;
+  const { sockets, hidden, empty, marker } = options;
+  const visible = (target: string) => !concealed(target, hidden);
+  const services = {
+    directories: options.services.directories.filter(visible),
+    files: options.services.files.filter(visible),
+  };
   const args: string[] = [];
   for (const directory of services.directories) {
     args.push("--tmpfs", directory, "--ro-bind", marker("socket"), path.join(directory, HIDDEN_MARKER));
@@ -964,6 +1044,7 @@ export function shellSpecification(confinement: ShellConfinement, environment: N
     ...serviceArguments({
       services,
       sockets: allowedSockets(relaxation?.allowSockets ?? [], environment, home),
+      hidden: layout.hidden,
       empty,
       marker,
     }),
@@ -986,36 +1067,31 @@ export function shellSpecification(confinement: ShellConfinement, environment: N
 /**
  * The deletion worker sees the host read-only, except the cleanup root. Each
  * approved entry the strict policy forbids changing becomes a mount, so the
- * worker cannot remove it: a secret file is masked, a secret directory hidden,
- * and any other entry, such as a symlink, pinned read-only.
+ * worker cannot remove it: a secret file is masked, a directory keeps its node
+ * in place, and any other entry, such as a symlink, is pinned read-only.
  */
 export function deletionSpecification(confinement: DeletionConfinement): Specification {
   const { config, home, gitignore, tamper, entries, root } = confinement;
   const evaluate = accessEvaluator(buildAccessPlan({ config, home, group: null, gitignore, tamper }));
   const directory = cacheDirectory();
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const hidden: Hidden[] = [];
   const masks: string[] = [];
-  const pins: { kind: "r"; path: string }[] = [];
+  const pins: { kind: "n" | "r"; path: string }[] = [];
   for (const entry of entries) {
     const access = evaluate(entry);
     const stats = lstat(entry);
     if (!stats || (access.read && access.write)) continue;
-    if (stats.isSymbolicLink() || access.read) pins.push({ kind: "r", path: entry });
-    else if (stats.isDirectory()) hidden.push({ path: entry, reason: "secret", restore: [] });
+    // The inventory lists each descendant, so a directory keeps only its own node in place.
+    if (stats.isDirectory()) pins.push({ kind: "n", path: entry });
+    else if (stats.isSymbolicLink() || access.read) pins.push({ kind: "r", path: entry });
     else masks.push(entry);
   }
-  const visible = (target: string) => !concealed(target, hidden);
-  const layout = {
-    hidden: effectiveHidden(hidden),
-    masks: masks.filter(visible),
-    identities: new Map<string, string>(),
-  };
+  const layout = { hidden: [], masks, identities: new Map<string, string>() };
   return {
     mode: "delete",
     placeholders: [],
     watches: [],
-    pins: pins.filter((entry) => visible(entry.path)),
+    pins,
     empty: emptyFile(directory),
     ...layoutMounts(layout, (reason) => markerFile(directory, reason)),
     arguments: [

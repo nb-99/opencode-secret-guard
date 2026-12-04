@@ -22,7 +22,7 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #else
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #endif
 #include <errno.h>
 #include <fcntl.h>
@@ -91,6 +91,19 @@ static int depth(const char *path) {
     int count = 0;
     for (; *path; path++) count += *path == '/';
     return count;
+}
+
+/* Whether the deletion sandbox covers the entry with a mount, as it does each one the policy protects. */
+static int protected_entry(int parent, const char *name) {
+#if defined(__linux__) && defined(STATX_ATTR_MOUNT_ROOT)
+    struct statx info;
+    return statx(parent, name, AT_SYMLINK_NOFOLLOW, 0, &info) == 0 &&
+           (info.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT) && (info.stx_attributes & STATX_ATTR_MOUNT_ROOT);
+#else
+    (void)parent;
+    (void)name;
+    return 0;
+#endif
 }
 
 static int deeper_first(const void *left, const void *right) {
@@ -173,9 +186,9 @@ int main(int argc, char **argv) {
             if (errno != ENOENT) reason = strerror(errno);
         } else if ((unsigned long long)info.st_dev != entry->device ||
                    (unsigned long long)info.st_ino != entry->inode || type_of(info.st_mode) != entry->type) {
-            reason = "replaced after approval";
+            reason = protected_entry(parent, name) ? "protected by the policy" : "replaced after approval";
         } else if (unlinkat(parent, name, entry->type == 'd' ? AT_REMOVEDIR : 0) != 0 && errno != ENOENT) {
-            reason = strerror(errno);
+            reason = errno == EBUSY && protected_entry(parent, name) ? "protected by the policy" : strerror(errno);
         }
         if (parent >= 0) close(parent);
         if (reason) {
