@@ -8,6 +8,7 @@ let
     cp -r ${../policy} "$out/policy"
     mkdir -p "$out/bin"
     ln -s ${package}/bin/path-lookup "$out/bin/path-lookup"
+    ln -s ${package}/bin/cleanup-worker "$out/bin/cleanup-worker"
     cp ${../bin/opencode-secret-guard} "$out/bin/opencode-secret-guard"
     ln -s ${package}/lib/node_modules/zod "$out/node_modules/zod"
   '';

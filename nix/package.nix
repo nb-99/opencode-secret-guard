@@ -39,6 +39,7 @@ runCommand "opencode-secret-guard"
   ''
     mkdir -p "$out/lib" "$out/bin" "$out/share/opencode-secret-guard"
     cc -std=c11 -O2 -Wall -Wextra -Werror ${../native/path-lookup.c} -o "$out/bin/path-lookup"
+    cc -std=c11 -O2 -Wall -Wextra -Werror ${../native/cleanup-worker.c} -o "$out/bin/cleanup-worker"
     cp ${../src}/*.ts "$out/lib/"
     install -m644 ${buildInfo} "$out/lib/build-info.ts"
     mkdir -p "$out/lib/node_modules"

@@ -80,6 +80,7 @@ in
         cp -r ${../policy} pkg/policy
         mkdir -p pkg/bin
         ln -s ${package}/bin/path-lookup pkg/bin/path-lookup
+        ln -s ${package}/bin/cleanup-worker pkg/bin/cleanup-worker
         cp ${../bin/opencode-secret-guard} pkg/bin/opencode-secret-guard
         mkdir -p node_modules
         ln -s ${zod} node_modules/zod
@@ -386,6 +387,7 @@ in
   layout = pkgs.runCommand "secret-guard-layout" { nativeBuildInputs = [ pkgs.bun ]; } ''
     test -x ${package}/bin/opencode-secret-guard
     test -x ${package}/bin/path-lookup
+    test -x ${package}/bin/cleanup-worker
     test -f ${package}/lib/lookup.ts
     test -f ${package}/lib/index.ts
     test -f ${package}/lib/cli.ts
