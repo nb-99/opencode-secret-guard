@@ -1,0 +1,26 @@
+tests/sandbox.test.sh
+  s_135539e2813889::t_05d7235f4222ec 1013-1162
+  s_135539e2813889::t_6b5fc088c61d31 50-65,67,70,72,81,196,198-201,205,207,210,633-634,638-639
+  s_135539e2813889::t_3dd9ec8250c443 659,661
+  s_135539e2813889::t_38870e37502d30 37-40,424-428,452-461,563-571,695,877-881
+  s_135539e2813889::t_1749464bfca3bb 1163
+nix/integration.nix
+  s_135539e2813889::t_50b21cfabc2a11 28-30
+  s_135539e2813889::t_2b8cd5effac0e0 12-14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d086d7484161929aae2663d3142efaf00d8c32cc",
+  "prompts": {},
+  "sessions": {
+    "s_135539e2813889": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dbf340976ffegIlGQ4gj8mlR2d",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
