@@ -262,7 +262,10 @@ after the Git-ignore deny. This also works when Git collapses an ignored parent
 such as `.opencode/` into one entry. Other files under that parent remain
 denied, and secret patterns are then re-applied, so `node_modules/pkg/.env`
 remains denied. Canonical targets of tracked files are removed from this layer,
-so an ignored symlink cannot make tracked project data unreadable.
+so an ignored symlink cannot make tracked project data unreadable. The list
+is read for each command, and a command may edit `.gitignore`, so one command
+can unignore a path for the next. Only the secret patterns then protect the
+files there.
 
 Helm templates named `secret.yaml` or `secret.yml` are source files, even
 though the generic filename deny matches them. The guard grants read/write on
@@ -332,7 +335,9 @@ secret's directory between the scan and the launch and leave the mask on an
 empty path. A mismatch, or a missing path that has appeared, makes the
 launcher refuse with "a protected path changed while the command was
 prepared; retry" or "a protected path appeared while the command was
-prepared; retry". A refused launch runs nothing, so it quarantines nothing.
+prepared; retry". The resolver refuses the same way when an entry it found
+has gone before it writes the specification. A refused launch runs nothing,
+so it quarantines nothing.
 
 A command cannot move a secret itself: the masked file is a mount point, and
 each directory between it and its scan root is pinned. Without those pins, a
@@ -363,14 +368,19 @@ group's `allowPaths`. The walk that finds allowlisted names in ignored trees
 shares the budget of 4,096 directories with the macOS profile. Whatever lies
 beyond the budget stays hidden. A restored entry keeps the write protection
 the rules give it. A dependency in an ignored `.opencode`, for example, is
-restored read-only.
+restored read-only. The guard's cache directory is restored into a hidden
+directory that holds it, such as a `denyRoots` entry `~/.cache`, because the
+launcher reads its markers there while it mounts.
 
 A file bound back could not be replaced by a rename, because it would be a
 mount point in a directory the command cannot write. So when an ignored
 directory holds an allowed file, such as `coverage.out`, it is not hidden.
-The directories that lead to the file stay in place and writable. Each of
+The directories that lead to the file stay in place and writable, and each
+is pinned, so no command can rename it to a name Git does not ignore. Each of
 their other entries is covered: a directory is hidden, a file masked and a
-symlink pinned read-only.
+symlink pinned read-only. These covers count against a budget of 4,096
+entries. An ignored directory beyond the budget is hidden whole, and its
+allowed file is bound back, so a rename cannot replace that file.
 
 A mount point cannot be renamed or removed, so a pinned entry fails with
 `EBUSY` where macOS reports `EPERM`. No mount can cover a symlink, so a
@@ -396,7 +406,10 @@ watched instead. After the command, the launcher renames anything the command
 created there to `<path>.secret-guard-quarantine-<time>-<random>`, prints a
 warning, and turns exit status 0 into 1. The 16 random hexadecimal digits keep
 the command from claiming the name in advance. OpenCode therefore never loads
-a plugin a command created, but the command could create it while it ran. If
+a plugin a command created, but the command could create it while it ran. A
+watched path that exists already when the launcher starts was created by
+someone else after the scan, so the launcher refuses with "a protected path
+appeared while the command was prepared; retry" and moves nothing. If
 the launcher itself is killed with `SIGKILL`, nothing is quarantined: the
 created path stays, and the next command still treats it as protected.
 
@@ -434,11 +447,14 @@ system again at `/mnt/wslg/distro` and the runtime directory at
 the sandbox through `systemd-run --user`. The resolver reads
 `/proc/self/mountinfo` and finds, for each scan root, `denyRoots` entry and
 hidden service directory, every other mount of the same device that shows
-it or a mount beneath it. A directory bind-mounted into home, such as
-`~/.ssh` from `/persist/ssh`, is thus also hidden at its source. Each such
-alias is hidden as a whole. A scan root inside an alias, such as a working
-directory reached through `/mnt/wslg/distro`, is restored and scanned at that
-path, so the rest of the alias stays hidden.
+it or a mount beneath it. Each such alias is hidden as a whole, even inside
+a scan root, because the policy's path rules, such as tamper protection, do
+not apply at the alias path. A directory bind-mounted into home, such as
+`~/.ssh` from `/persist/ssh`, is also hidden at its source, unless a scan root
+holds the source, where the rules apply. A working directory inside an alias,
+such as one reached through `/mnt/wslg/distro`, is refused: the repository's
+ignore list and protected paths would apply only there, not at the usual path
+the command could also reach.
 
 **Windows drives.** WSL mounts Windows drives such as `/mnt/c` outside every
 scan root, so a secret on them, such as `/mnt/c/Users/<you>/.ssh/id_rsa`,
