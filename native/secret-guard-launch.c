@@ -372,13 +372,21 @@ static int probe(void) {
     if (child == 0) {
         close(report[0]);
         const char *reason = NULL;
+        char detail[200];
         if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0)
             reason = "needs unprivileged user namespaces, which this kernel or its security module refuses";
         else {
-            int tree = (int)syscall(SYS_open_tree, AT_FDCWD, "/", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+            int tree = (int)syscall(SYS_open_tree, AT_FDCWD, "/", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE);
             struct mount_attr attr = {0};
             if (tree < 0 && errno == ENOSYS) reason = "needs open_tree and move_mount (Linux 5.2 or later)";
-            else if (syscall(SYS_mount_setattr, -1, "", AT_EMPTY_PATH, &attr, sizeof attr) != 0 && errno == ENOSYS)
+            else if (tree < 0) {
+                /* Ubuntu 23.10 and later create the namespace but deny the capabilities to mount in it. */
+                snprintf(detail, sizeof detail,
+                         "cannot mount in an unprivileged user namespace (%s); AppArmor or another security "
+                         "module restricts them",
+                         strerror(errno));
+                reason = detail;
+            } else if (syscall(SYS_mount_setattr, -1, "", AT_EMPTY_PATH, &attr, sizeof attr) != 0 && errno == ENOSYS)
                 reason = "needs mount_setattr (Linux 5.12 or later)";
         }
         if (reason) (void)!write(report[1], reason, strlen(reason));
