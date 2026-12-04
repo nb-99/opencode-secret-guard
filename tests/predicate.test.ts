@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { findRepoRoot, gitignoreRules, ignoreCache } from "../src/gitignore.ts";
 import { createV1Hooks, filterSearchOutput as filterSearchResult } from "../src/v1.ts";
-import { configPath, loadConfig } from "../src/policy.ts";
+import { configPath, loadConfig, validateConfig } from "../src/policy.ts";
 import type { GuardConfig } from "../src/policy.ts";
 import { classifyPath, classifyPaths } from "../src/predicate.ts";
 import * as lookup from "../src/lookup.ts";
@@ -153,7 +153,7 @@ describe("configuration loading", () => {
   });
 
   test("the generated policy validates", () => {
-    expect(baseConfig.configVersion).toBe(8);
+    expect(baseConfig.configVersion).toBe(9);
     expect(baseConfig.secretPatterns.length).toBeGreaterThan(0);
   });
 
@@ -174,7 +174,13 @@ describe("configuration loading", () => {
   });
 
   test.each([
-    ["a newer configVersion", { configVersion: 9 }, /unsupported configVersion 9/],
+    ["a newer configVersion", { configVersion: 10 }, /unsupported configVersion 10/],
+    ["a relative scan exclusion", { scanExcludedRoots: ["go/pkg/mod"] }, /absolute path/],
+    [
+      "a relative socket",
+      { relaxationGroups: { oci: { binaries: ["docker"], allowPaths: [], allowSockets: ["run/docker.sock"] } } },
+      /"relaxationGroups.oci.allowSockets" entry must be an absolute path/,
+    ],
     ["an unknown permissionReview mode", { permissionReview: { mode: "on" } }, /"permissionReview.mode" must be one of/],
     ["a null permissionReview mode", { permissionReview: { mode: null } }, /"permissionReview.mode" must be one of/],
     ["an unknown permissionReview key", { permissionReview: { mode: "auto", model: "x" } }, /unknown keys: model/],
@@ -213,13 +219,24 @@ describe("configuration loading", () => {
   });
 
   test("a version-2 policy loads with the fixed git and no environment patterns", () => {
-    const { tools, secretEnvironmentPatterns, writeProtectedRoots, permissionReview, ...rest } = valid();
+    const { tools, secretEnvironmentPatterns, writeProtectedRoots, scanExcludedRoots, permissionReview, ...rest } = valid();
     const loaded = loadConfig(policy("v2.json", { ...rest, configVersion: 2 }));
     expect(loaded.tools.git).toBe("/usr/bin/git");
     expect(loaded.secretEnvironmentPatterns).toEqual([]);
     expect(loaded.writeProtectedRoots).toEqual([]);
     expect(loaded.permissionReview).toEqual({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "all", restrictionScreen: true });
-    expect(loaded.configVersion).toBe(8);
+    expect(loaded.configVersion).toBe(9);
+    expect(loaded.scanExcludedRoots).toContain(path.join(os.homedir(), "go/pkg/mod"));
+  });
+
+  test("scan exclusions and sockets expand a leading ~", () => {
+    const loaded = validateConfig({
+      ...valid(),
+      scanExcludedRoots: ["~/.npm", "/var/cache"],
+      relaxationGroups: { oci: { binaries: ["docker"], allowPaths: [], allowSockets: ["$DOCKER_SOCK", "~/.docker/run", "/run/docker.sock"] } },
+    }, "test", "/home/example");
+    expect(loaded.scanExcludedRoots).toEqual(["/home/example/.npm", "/var/cache"]);
+    expect(loaded.relaxationGroups.oci!.allowSockets).toEqual(["$DOCKER_SOCK", "~/.docker/run", "/run/docker.sock"]);
   });
 
   test("permissionReview needs configVersion 5 and defaults to off", () => {
