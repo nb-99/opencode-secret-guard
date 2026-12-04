@@ -1,0 +1,33 @@
+tests/predicate.test.ts
+  s_135539e2813889::t_f16867da7eaf36 156,177-183,228-239
+  s_135539e2813889::t_0e36c8e6eb873e 222
+  s_135539e2813889::t_d3fadeab25e8fb 8
+src/policy.ts
+  s_135539e2813889::t_76233a1bee15fb 292
+  s_135539e2813889::t_67fa2536e0676f 33-37,295,301
+  s_135539e2813889::t_82a00cc58dc507 12,15,32,38-39,71-75,293-294,296-300,302-306,339,638,652
+policy/default.json
+  s_135539e2813889::t_67fa2536e0676f 2,196-199,255-261
+nix/hm-module.nix
+  s_135539e2813889::t_b5e65bb22217da 460
+  s_135539e2813889::t_b6189abf214202 203
+  s_135539e2813889::t_53bd8a16679881 77,198-202,204-205
+nix/merge-policy.nix
+  s_135539e2813889::t_53bd8a16679881 44,53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "8bab5032903a3830163380e68c4150d219d92095",
+  "prompts": {},
+  "sessions": {
+    "s_135539e2813889": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dbf340976ffegIlGQ4gj8mlR2d",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
