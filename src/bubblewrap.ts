@@ -257,7 +257,7 @@ export function scan(request: ScanRequest, launcher = LAUNCHER): ScanResult {
 
 // ---- the file layout -------------------------------------------------------
 
-export type HiddenReason = "ignored" | "secret" | "denied" | "unscanned" | "lookup" | "socket";
+export type HiddenReason = "ignored" | "secret" | "denied" | "unscanned" | "lookup" | "windows" | "socket";
 
 const MARKER_TEXT: Record<HiddenReason, string> = {
   ignored: "Git ignores this directory. The secret-guard sandbox shows it empty and read-only, so a guarded " +
@@ -270,6 +270,8 @@ const MARKER_TEXT: Record<HiddenReason, string> = {
     "The sandbox shows it empty and read-only.",
   lookup: "This directory is on a file system that may match names regardless of case, so a secret file could be " +
     "opened under another spelling. The sandbox shows it empty and read-only.",
+  windows: "This is a Windows drive. secret-guard cannot scan it for secret files, so the sandbox shows it empty and " +
+    "read-only. Copy what a command needs to a Linux file system, or use \"mode\": \"files-only\".",
   socket: "secret-guard hides the services listening here. A relaxation group may name a socket in \"allowSockets\".",
 };
 
@@ -384,6 +386,8 @@ export interface LayoutInput {
   plan: AccessPlan;
   /** Temporary directories to scan besides the repository and home. */
   temporary?: string[];
+  /** Windows drive mounts; by default those of this host. */
+  drives?: string[];
   scanner?: (request: ScanRequest) => ScanResult;
 }
 
@@ -442,6 +446,9 @@ export function fileLayout(input: LayoutInput): FileLayout {
     const stats = lstat(root);
     if (stats?.isDirectory()) hidden.push({ path: root, reason: "denied", restore: restoredInside(root) });
     else if (stats) masks.add(root);
+  }
+  for (const drive of input.drives ?? windowsDrives()) {
+    hidden.push({ path: drive, reason: "windows", restore: restoredInside(drive) });
   }
 
   // Scan roots, without duplicates; a root inside another is skipped by the outer walk.
@@ -558,6 +565,35 @@ export function fileLayout(input: LayoutInput): FileLayout {
 export function temporaryDirectories(config: GuardConfig): string[] {
   const candidates = [os.tmpdir(), "/tmp", "/var/tmp", ...(config.cleanupRoot ? [config.cleanupRoot] : [])];
   return [...new Set(candidates.map(realpath))].filter((directory) => lstat(directory)?.isDirectory());
+}
+
+/**
+ * The Windows drives WSL mounts, such as /mnt/c, from a mountinfo table. The
+ * scan cannot rely on their lookup semantics, and walking them on every
+ * command would be slow, so they are hidden whole.
+ */
+export function windowsDrives(mountinfo = readMountinfo()): string[] {
+  const unescape = (field: string) => field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+  const drives: string[] = [];
+  for (const line of mountinfo.split("\n")) {
+    const separator = line.indexOf(" - ");
+    if (separator < 0) continue;
+    const mountPoint = line.slice(0, separator).split(" ")[4];
+    const [type, source, options] = line.slice(separator + 3).split(" ");
+    if (!mountPoint || !type) continue;
+    const drvfs = type === "drvfs" || /(^|[;,])aname=drvfs([;,]|$)/.test(options ?? "");
+    const driveSource = /^[A-Za-z]:\\/.test(unescape(source ?? ""));
+    if (drvfs || (["9p", "virtiofs"].includes(type) && driveSource)) drives.push(unescape(mountPoint));
+  }
+  return drives.filter((drive) => !drives.some((outer) => outer !== drive && isInside(drive, outer))).sort();
+}
+
+function readMountinfo(): string {
+  try {
+    return fs.readFileSync("/proc/self/mountinfo", "utf8");
+  } catch {
+    return "";
+  }
 }
 
 // ---- host services ---------------------------------------------------------
