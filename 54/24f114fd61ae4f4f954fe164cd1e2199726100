@@ -1,0 +1,19 @@
+native/secret-guard-launch.c
+  s_135539e2813889::t_2c10511c74daaf 375,379,382-389
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5424f114fd61ae4f4f954fe164cd1e2199726100",
+  "prompts": {},
+  "sessions": {
+    "s_135539e2813889": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dbf340976ffegIlGQ4gj8mlR2d",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
