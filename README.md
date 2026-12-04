@@ -36,7 +36,7 @@ Requires **OpenCode 2**.
 
 `files-only` leaves shell commands completely unguarded, so you must select it explicitly. `shell+files` never falls back to `files-only` automatically, and the shell wrapper refuses to run under `files-only`.
 
-On Linux, `shell+files` needs x86_64 or aarch64, Linux 5.12 or later, and unprivileged user namespaces that may mount. The Nix package brings bubblewrap, zsh and the launcher. WSL1 is not supported. Ubuntu 23.10 and later restrict user namespaces with AppArmor: allow them with `sysctl kernel.apparmor_restrict_unprivileged_userns=0` or an AppArmor profile for the package's bubblewrap. The guard refuses to start and names the missing piece.
+On Linux, `shell+files` needs x86_64 or aarch64, Linux 5.12 or later, and unprivileged user namespaces that may mount. The Nix package brings bubblewrap, zsh and the launcher. WSL1 is not supported. Ubuntu 23.10 and later restrict user namespaces with AppArmor: allow them with `sysctl kernel.apparmor_restrict_unprivileged_userns=0` or AppArmor profiles for both the package's bubblewrap and its `secret-guard-launch`. The guard refuses to start and names the missing piece.
 
 ## Installation
 
@@ -197,7 +197,7 @@ Example policy snippet using an OpenCode-configured decision model:
 - **No secret-printing invocations:** Commands like `gh auth token`, `kubectl get secret -o yaml`, and `aws eks get-token` are refused even behind `sudo`, `env`, `sh -c`, or `$(...)`. Value-free listings like `kubectl get secrets -o name` work normally.
 - **No global installs from the agent shell:** Because user-writable `PATH` directories and OpenCode's runtime files are write-protected, `brew install` and `npm i -g` fail in the agent shell. Run those from your own terminal. Prompts, skills, commands, and `~/.zshrc` remain editable.
 - **No setuid binaries under `sandbox-exec`:** `ps`, `top`, `sudo`, `su`, `crontab`, `at`, and `traceroute` fail with `operation not permitted`. Use `pgrep -fl` and `lsof -i` instead of `ps`, and run privileged commands from your own terminal. On Linux, setuid programs run without gaining privilege, so `sudo` fails, and `ps` sees only the command's own processes.
-- **Linux: hidden and read-only paths:** A secret file reads as empty. A Git-ignored directory looks empty apart from a `.secret-guard-hidden` file that explains why, and commands cannot write it; add build output to `artifactAllowlist` to keep it writable. Windows drives on WSL, the user runtime directory (`/run/user/$UID`), the system bus, Docker and the SSH agent are hidden. A checkout on a Windows drive or another case-insensitive file system is refused. See [docs/design.md](docs/design.md#differences-from-macos) for every difference from macOS.
+- **Linux: hidden and read-only paths:** A secret file reads as empty. A Git-ignored directory looks empty apart from a `.secret-guard-hidden` file that explains why, and commands cannot write it; add build output to `artifactAllowlist` to keep it writable. Windows drives on WSL, the user runtime directory (`/run/user/$UID`), the system bus, Docker, the SSH agent and second mounts of protected trees, such as WSLg's `/mnt/wslg/distro`, are hidden. A checkout on a Windows drive or another case-insensitive file system is refused. See [docs/design.md](docs/design.md#differences-from-macos) for every difference from macOS.
 
 ## Limitations
 
