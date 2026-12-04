@@ -692,7 +692,10 @@ fi
 drift=0
 conservative=0
 while read -r predicate lookup target; do
-  if output="$(HOME="$fakehome" confine "$strict" 'cat -- "$1"' cat "$target" 2>/dev/null)"; then
+  # A Linux mask reads as an empty file with exit status 0, so a read counts
+  # as allowed only when it returns the file's real content.
+  if output="$(HOME="$fakehome" confine "$strict" 'cat -- "$1"' cat "$target" 2>/dev/null)" &&
+    [[ "$output" == "$(cat -- "$target")" ]]; then
     kernel="allow"
   else
     kernel="deny"
