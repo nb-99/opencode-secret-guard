@@ -41,6 +41,7 @@ let
       binaries = group.binaries ++ (extra.binaries or [ ]);
       allowPaths = group.allowPaths ++ (extra.allowPaths or [ ]);
       allowEnvironment = group.allowEnvironment ++ (extra.allowEnvironment or [ ]);
+      allowSockets = (group.allowSockets or [ ]) ++ (extra.allowSockets or [ ]);
     }
   ) defaultPolicy.relaxationGroups;
   newGroups = lib.mapAttrs (
@@ -49,6 +50,7 @@ let
       binaries = [ ];
       allowPaths = [ ];
       allowEnvironment = [ ];
+      allowSockets = [ ];
     }
     // group
   ) (lib.filterAttrs (name: _: !(defaultPolicy.relaxationGroups ? ${name})) extraRelaxationGroups);

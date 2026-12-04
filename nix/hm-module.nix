@@ -74,7 +74,7 @@ in
       default = "shell+files";
       description = ''
         `shell+files` enforces the boundary in the kernel and requires macOS
-        with `sandbox-exec`. `files-only` keeps the portable file-tool layer and
+        with `sandbox-exec`, or Linux with unprivileged user namespaces. `files-only` keeps the portable file-tool layer and
         leaves the shell tool unguarded, so it must be chosen deliberately.
       '';
     };
@@ -194,6 +194,14 @@ in
               type = types.listOf types.str;
               default = [ ];
               description = "Variable-name regexes the group's binaries keep despite the scrub.";
+            };
+            allowSockets = mkOption {
+              type = types.listOf types.str;
+              default = [ ];
+              description = ''
+                Unix sockets the Linux backend hides by default but the group's
+                binaries may reach, such as `"/run/docker.sock"`.
+              '';
             };
           };
         }
@@ -449,17 +457,7 @@ in
   };
 
   config = mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = cfg.mode != "shell+files" || pkgs.stdenv.hostPlatform.isDarwin;
-        message = ''
-          programs.opencode-secret-guard.mode = "shell+files" needs macOS, because
-          the boundary is enforced by sandbox-exec. Set mode = "files-only" to run
-          with the weaker file-tool layer alone.
-        '';
-      }
-    ]
-    ++
+    assertions =
       map
         (block: {
           assertion = (cfg.permissionReview.backend == block) == (cfg.permissionReview.${block} != null);

@@ -9,10 +9,10 @@ import { supportsAliasPattern } from "./path-pattern.ts";
  * reader refuses anything else, so a newer policy paired with an older plugin
  * fails by name instead of silently ignoring fields it does not know.
  */
-export const SUPPORTED_CONFIG_VERSION = 8;
+export const SUPPORTED_CONFIG_VERSION = 9;
 
 /** Older formats that still load, with defaults for the fields they predate. */
-export const ACCEPTED_CONFIG_VERSIONS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8];
+export const ACCEPTED_CONFIG_VERSIONS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 /** Overrides the policy location; otherwise the XDG default path is used. */
 export const CONFIG_ENVIRONMENT = "OPENCODE_SECRET_GUARD_CONFIG";
@@ -29,6 +29,14 @@ export interface RelaxationGroup {
   allowPaths: string[];
   /** Variable names (regexes) this group's binaries may keep despite the scrub. */
   allowEnvironment: string[];
+  /**
+   * Unix sockets, or directories of them, that the Linux backend hides by
+   * default but this group's binaries may reach: absolute paths, paths starting
+   * with "~/", or paths starting with one environment variable such as
+   * "$SSH_AUTH_SOCK", read when the command starts. An unset variable skips the
+   * entry.
+   */
+  allowSockets: string[];
 }
 
 export interface GuardTools {
@@ -60,6 +68,11 @@ export interface GuardConfig {
   exemptRoots: string[];
   /** Trees no command or file tool may write, such as an OpenCode installation. */
   writeProtectedRoots: string[];
+  /**
+   * Trees the Linux backend does not scan for secret files, such as read-only
+   * package caches. Literal rules still apply inside them. macOS ignores it.
+   */
+  scanExcludedRoots: string[];
   secretEnvironment: string[];
   secretEnvironmentPatterns: string[];
   cacheTtlMs: number;
@@ -276,6 +289,21 @@ export function requireRoots(value: unknown, key: string, source: string, home: 
   return roots;
 }
 
+/** Read-only package caches, skipped unless the policy names its own list. */
+export const DEFAULT_SCAN_EXCLUDED_ROOTS: readonly string[] = ["~/go/pkg/mod", "~/.npm", "~/.cache", "~/.m2", "~/.gradle"];
+
+const ENVIRONMENT_REFERENCE = /^\$[A-Za-z_][A-Za-z0-9_]*(\/.*)?$/;
+
+function requireSockets(value: unknown, key: string, source: string): string[] {
+  const sockets = requireStringArray(value, key, source);
+  for (const entry of sockets) {
+    if (!ENVIRONMENT_REFERENCE.test(entry) && !path.isAbsolute(entry) && !entry.startsWith("~/")) {
+      throw configError(source, `"${key}" entry must be an absolute path, start with "~/", or start with a variable such as "$SSH_AUTH_SOCK": ${entry}`);
+    }
+  }
+  return sockets;
+}
+
 export function requireRelaxationGroups(
   value: unknown,
   source: string,
@@ -308,6 +336,7 @@ export function requireRelaxationGroups(
       allowEnvironment: record.allowEnvironment === undefined
         ? []
         : requireRegexArray(record.allowEnvironment, `${key}.allowEnvironment`, source),
+      allowSockets: record.allowSockets === undefined ? [] : requireSockets(record.allowSockets, `${key}.allowSockets`, source),
     };
   }
   return groups;
@@ -606,6 +635,7 @@ export function validateConfig(
   if (writeProtectedRoots.length > 0 && record.configVersion < 4) {
     throw configError(source, '"writeProtectedRoots" requires configVersion 4 or later');
   }
+  const scanExcludedRoots = requireRoots(record.scanExcludedRoots ?? DEFAULT_SCAN_EXCLUDED_ROOTS, "scanExcludedRoots", source, home);
   const config: GuardConfig = {
     configVersion: SUPPORTED_CONFIG_VERSION,
     mode: mode as GuardMode,
@@ -619,6 +649,7 @@ export function validateConfig(
     denyRoots,
     exemptRoots,
     writeProtectedRoots,
+    scanExcludedRoots,
     secretEnvironment: requireEnvironmentNames(
       record.secretEnvironment,
       "secretEnvironment",
