@@ -21,6 +21,7 @@ import {
   layoutArguments,
   scan,
   scanLiterals,
+  windowsDrives,
   writeSpecification,
 } from "../src/bubblewrap.ts";
 import { gitignoreRules } from "../src/gitignore.ts";
@@ -179,13 +180,18 @@ describe("layout", () => {
     fs.rmSync(fixture, { recursive: true, force: true });
   });
 
-  function layout(options: { group?: string | null; cwd?: string; scanner?: (request: ScanRequest) => ScanResult } = {}): FileLayout {
+  function layout(options: {
+    group?: string | null;
+    cwd?: string;
+    drives?: string[];
+    scanner?: (request: ScanRequest) => ScanResult;
+  } = {}): FileLayout {
     const group = options.group ?? null;
     const gitignore = gitignoreRules(config.tools.git, repo, config.artifactAllowlist, 0);
     const plan = buildAccessPlan({ config, home, group, gitignore, tamper });
     return fileLayout({
       config, home, cwd: options.cwd ?? repo, group, gitignore, tamper, plan, temporary: [],
-      scanner: options.scanner ?? referenceScan,
+      drives: options.drives ?? [], scanner: options.scanner ?? referenceScan,
     });
   }
   const hiddenPaths = (found: FileLayout) => found.hidden.map((entry) => entry.path);
@@ -257,6 +263,30 @@ describe("layout", () => {
     expect(() => layout({ scanner: unknown(repo) })).toThrow(/unknown lookup semantics.*files-only/);
     const elsewhere = path.join(home, "mnt");
     expect(layout({ scanner: unknown(elsewhere) }).hidden).toContainEqual({ path: elsewhere, reason: "lookup", restore: [] });
+  });
+
+  test("hides a Windows drive whole, restoring an exempt root on it", () => {
+    const drive = path.join(home, "winc");
+    write(path.join(drive, "Users/me/.ssh/id_rsa"));
+    write(path.join(repo, "secrets/public/readme.md"));
+    const found = layout({ drives: [drive, path.join(repo, "secrets")] });
+    expect(found.hidden).toContainEqual({ path: drive, reason: "windows", restore: [] });
+    expect(found.masks.some((entry) => entry.startsWith(`${drive}/`))).toBe(false);
+    expect(found.hidden.find((entry) => entry.path === path.join(repo, "secrets"))!.restore)
+      .toEqual([path.join(repo, "secrets/public")]);
+    expect(() => layout({ drives: [drive], cwd: drive })).toThrow(/Windows drive/);
+  });
+
+  test("finds Windows drives in a mountinfo table", () => {
+    const mountinfo = [
+      "85 1 8:48 / / rw,relatime shared:1 - ext4 /dev/sdd rw",
+      "82 85 0:36 / /usr/lib/wsl/drivers ro,nosuid shared:28 - 9p drivers ro,aname=drivers;fmask=222",
+      "134 85 0:69 / /mnt/c rw,noatime shared:32 - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000",
+      "135 134 0:70 / /mnt/c/nested rw shared:33 - 9p D:\\134 rw,aname=drvfs;path=D:\\",
+      "136 85 0:71 / /mnt/my\\040drive rw shared:34 - virtiofs E:\\134 rw",
+      "137 85 0:72 / /srv/share rw shared:35 - 9p share rw,trans=virtio",
+    ].join("\n");
+    expect(windowsDrives(mountinfo)).toEqual(["/mnt/c", "/mnt/my drive"]);
   });
 
   test("scans a directory the prefilter pruned although no pattern matches it", () => {

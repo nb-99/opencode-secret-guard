@@ -1119,9 +1119,19 @@ if [[ "$platform" == Linux ]]; then
       printf '  skip  %s: unreachable outside the sandbox too\n' "$service"
     fi
   done
+  # A Windows drive cannot be scanned, so it is hidden whole.
+  windows_drive="$(awk '/ - 9p .*aname=drvfs/ { print $5; exit }' /proc/self/mountinfo)"
+  if [[ -n "$windows_drive" ]]; then
+    expect_allowed "a Windows drive shows only its marker" \
+      'test "$(ls -A "'"$windows_drive"'")" = .secret-guard-hidden && cat README.md'
+  else
+    printf '  skip  Windows drives: none mounted\n'
+  fi
   # WSL2 starts a Windows program through an interop socket; with
-  # WSL_INTEROP unset it finds one under /run/WSL.
-  windows_program=/mnt/c/Windows/System32/whoami.exe
+  # WSL_INTEROP unset it finds one under /run/WSL. The program is copied off
+  # the hidden Windows drive, so only the interop block can stop it.
+  windows_program="$scratch/whoami.exe"
+  cp /mnt/c/Windows/System32/whoami.exe "$windows_program" 2>/dev/null
   if [[ -x "$windows_program" ]] && env -u WSL_INTEROP "$windows_program" >/dev/null 2>&1; then
     expect_denied "a Windows program cannot start" "'$windows_program' >/dev/null 2>&1 && echo $SECRET"
   else
