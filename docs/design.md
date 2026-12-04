@@ -61,6 +61,12 @@ backend. On macOS that is
 /usr/bin/sandbox-exec -f <profile.sb> /bin/zsh -c '<command>'
 ```
 
+and on Linux
+
+```sh
+<package>/bin/secret-guard-launch --spec <file> -c '<command>'
+```
+
 ### Sandbox backends
 
 A backend turns the guard's policy into something the host's kernel enforces.
@@ -70,17 +76,22 @@ returns the command words a shell command (`shellCommand`) or a cleanup
 deletion (`deletionCommand`) runs under. The guard picks the first backend
 whose probe succeeds. A policy does not name one.
 
-| Backend        | Module                 | Host  | Mechanism                     |
-| -------------- | ---------------------- | ----- | ----------------------------- |
-| `sandbox-exec` | `lib/sandbox-exec.ts`  | macOS | an SBPL profile, `-f` or `-p` |
+| Backend        | Module                 | Host  | Mechanism                                     |
+| -------------- | ---------------------- | ----- | --------------------------------------------- |
+| `sandbox-exec` | `lib/sandbox-exec.ts`  | macOS | an SBPL profile, `-f` or `-p`                 |
+| `bubblewrap`   | `lib/bubblewrap.ts`    | Linux | a mount layout, seccomp, `secret-guard-launch` |
+
+Both backends compile the same ordered rules. `lib/access-plan.ts` builds them
+from the policy, the relaxation group, the Git-ignored paths and the tamper
+targets. The macOS backend turns the plan into SBPL text. The Linux backend
+asks the plan about concrete paths and turns the answers into mounts, as
+described in [Linux backend](#linux-backend).
 
 A backend must run the command string under `zsh -c`: the command analysis
-and the tamper rules for zsh's startup files assume zsh. Beyond its module and
-its entry in the backend list, a Linux backend also has to change what still
-assumes macOS: the Home Manager module's assertion for `shell+files`, the
-flake's `integration` app and the CI kernel step, which are offered on macOS
-only, and the fixed `/bin/zsh`, `/bin/rm` and `/usr/bin/true` paths, which
-NixOS does not have.
+and the tamper rules for zsh's startup files assume zsh. The macOS backend
+runs `/bin/zsh`. The Linux launcher runs the zsh it was built with, because
+NixOS has no `/bin/zsh`. The cleanup worker ships in the package's `bin`
+directory and is found relative to the resolver.
 
 The wrapper and the plugin ship as one package:
 
@@ -91,7 +102,11 @@ opencode-secret-guard/
 ├── lib/v1.ts, lib/v2.ts                  # host adapters
 ├── lib/guard.ts                          # version-independent tool-call policy
 ├── lib/cli.ts                            # resolver the shell calls
-├── lib/sandbox.ts, lib/sandbox-exec.ts   # backend boundary, macOS backend
+├── lib/sandbox.ts, lib/access-plan.ts    # backend boundary, backend-neutral rules
+├── lib/sandbox-exec.ts                   # macOS backend
+├── lib/bubblewrap.ts                     # Linux backend
+├── bin/cleanup-worker                    # deletes an approved inventory
+├── bin/secret-guard-launch               # Linux launcher (Linux builds only)
 └── share/opencode-secret-guard/default-policy.json
 ```
 
@@ -113,7 +128,8 @@ would let a sandboxed command plant a replacement that the next invocation runs
 unsandboxed. A missing `tools.git` fails by name. `isGitIgnored` accepts only
 Git's normal exit statuses, 0 for ignored and 1 for not ignored. It rejects
 other statuses without caching a verdict, so a Git failure cannot become an
-allow decision.
+allow decision. On Linux, the Nix build compiles the store paths of
+bubblewrap and zsh into `secret-guard-launch` for the same reason.
 
 One resolver invocation returns the number of words in the sandbox command on
 its first line, those words one per line, then a hint — prefixed with `!` or
@@ -184,8 +200,9 @@ uniformly. The generated shell and profile are exercised end to end by
 
 The shell receives whatever command `rtk.ts` has produced. It **fails closed**:
 a host without a shell sandbox backend, an invalid shell invocation, a missing
-resolver or `bun`, a malformed sandbox command, or a profile that cannot be
-generated aborts the command.
+resolver or `bun`, a malformed sandbox command, or a profile or mount layout
+that cannot be generated or applied aborts the command. The Linux launcher
+names the step that failed.
 
 This is safe only because OpenCode's shell tool (`bash` on V1, `shell` on V2) is not a persistent shell — `cd`
 and exported variables never survived between calls anyway.
@@ -272,6 +289,206 @@ re-validating every recorded directory's mtime on a cache hit costs more than
 regenerating, and denying ignored _files_ individually instead of the tree
 prefix would make enumeration deterministic at the price of leaving a
 just-created ignored file readable until the next rebuild.
+
+## Linux backend
+
+Linux has no sandbox that matches paths against patterns, as SBPL does.
+`lib/bubblewrap.ts` therefore asks the access plan about the concrete paths
+that exist when a command starts, and turns the answers into a mount layout
+for [bubblewrap](https://github.com/containers/bubblewrap). It does this for
+every command. Nothing is cached between commands, so `cacheTtlMs` has no
+effect on Linux.
+
+### How a command runs
+
+1. The resolver scans for secret files, as described below, and computes the
+   layout.
+2. It writes the layout to a specification file in
+   `~/.cache/opencode-secret-guard`, readable only by the user, and returns
+   `secret-guard-launch --spec <file> -c` as the sandbox command.
+3. The launcher reads and deletes the specification. It refuses a file that
+   another user owns or that others can read.
+4. It creates the placeholders for missing protected paths (see below).
+5. It forks. The child enters a new user and mount namespace and pins the
+   protected entries with `open_tree` and `move_mount`, without following
+   symlinks. It then builds the seccomp filter, sets `no_new_privs`, unsets
+   `WSL_INTEROP` and executes bubblewrap.
+6. bubblewrap creates new user, PID, IPC, UTS and mount namespaces, mounts a
+   fresh `/proc` and `/dev`, binds the host root writable onto `/`, applies
+   the layout, installs the filter and runs zsh. It
+   shares the network namespace and refuses further user namespaces.
+7. The parent stays in the host namespace and forwards signals. When the
+   command ends, it quarantines watched paths, removes placeholders that no
+   other launcher still needs, and exits with the command's status.
+
+A pin made in the launcher's namespace becomes a locked mount in
+bubblewrap's nested namespace, so the command cannot unmount it to reach the
+entry underneath. If an entry appears or changes between the scan and the
+launch, the launcher refuses with "a protected path appeared while the command
+was prepared; retry".
+
+### Mount layout
+
+| Plan decision                         | Mount                                                          |
+| ------------------------------------- | -------------------------------------------------------------- |
+| A file may not be read                | an empty read-only file (`<cache>/empty`) over it, the mask    |
+| A directory may not be read           | an empty read-only directory over it, with a marker file       |
+| An entry may be read but not replaced | the entry bound onto itself, read-only for files and trees      |
+| A directory node may not be renamed   | the directory bound onto itself, its contents stay writable    |
+| A protected path does not exist yet   | a placeholder, or a watch inside the repository                |
+
+A hidden directory holds only `.secret-guard-hidden`, a file that says why the
+directory looks empty: Git ignores it, it matches a secret pattern, it is a
+`denyRoots` entry, the scan could not list it, its file system may match
+names regardless of case, it is a Windows drive, or it holds host service
+sockets. Entries that the plan allows inside a hidden directory are bound
+back: allowlisted build output in an ignored tree, an `exemptRoots` entry, and
+the relaxation group's `allowPaths`. The walk that finds allowlisted names in
+ignored trees shares the budget of 4,096 directories with the macOS profile.
+Whatever lies beyond the budget stays hidden.
+
+A mount point cannot be renamed or removed, so a pinned entry fails with
+`EBUSY` where macOS reports `EPERM`.
+
+**Placeholders.** A missing protected path, such as `~/.aws/credentials` or
+`~/.config/opencode/opencode.json`, must stay missing, so the mount layout
+needs an entry to mount on. Outside the repository, the launcher creates a
+placeholder at the first missing component. The placeholder is a symlink to
+`/proc/secret-guard-placeholder`, a target that never exists, and is pinned
+read-only. Other programs on the host can see it while the command runs. The
+launcher records every placeholder in a registry in the cache directory,
+guarded by a file lock. The last launcher to finish removes them. If a
+launcher is killed before its cleanup, the next one that finishes removes its
+placeholders. The ADR proposed mounting `/dev/null` on the missing path
+instead. bubblewrap would then create that path on the host and leave it there
+after the command, so the placeholder exists only for the command's duration.
+
+**Watches.** Inside the repository, a placeholder would show up in
+`git status`. A missing protected path there, such as `<repo>/.opencode`, is
+watched instead. After the command, the launcher renames anything the command
+created there to `<path>.secret-guard-quarantine-<time>`, prints a warning,
+and turns exit status 0 into 1. OpenCode therefore never loads a plugin a
+command created, but the command could create it while it ran.
+
+### Scan
+
+The scan finds the files and directories a secret pattern may match. The
+roots are the repository (or the working directory outside a repository),
+`$HOME`, the temporary directories (`$TMPDIR`, `/tmp`, `/var/tmp`) and
+`cleanupRoot`, without duplicates. The launcher's `--scan` mode walks them in
+parallel. It skips directories that are already hidden and the
+`scanExcludedRoots` trees, by default the package caches `~/go/pkg/mod`,
+`~/.npm`, `~/.cache`, `~/.m2` and `~/.gradle`. A secret file inside an
+excluded tree stays readable. Only Linux reads `scanExcludedRoots`.
+
+The walk compares each path with literal substrings taken from the secret
+patterns and reports only the paths that may match. `lib/bubblewrap.ts`
+decides every reported path with the real access plan. A directory that a
+pattern covers as a whole, such as `~/.ssh/`, is not walked. If the real
+pattern does not match it after all, the resolver scans it separately. Git
+tracking makes no difference: a tracked `.env` is masked like an untracked
+one, and the tracked Helm-template exception applies as on macOS.
+
+The scan also checks each file system. A directory on a file system whose
+lookup is case-insensitive (ext4 casefold) or unknown, such as WSL's 9p
+mounts, could open a secret under another spelling. Such a directory is
+hidden. If it contains the repository or the working directory, the command
+is refused with the remedy: move the checkout to a Linux file system or use
+`files-only`. A directory the scan cannot list is hidden for the same reason,
+and refused when it contains the working directory.
+
+**Windows drives.** WSL mounts Windows drives such as `/mnt/c` outside every
+scan root, so a secret on them, such as `/mnt/c/Users/<you>/.ssh/id_rsa`,
+would stay readable. Every drvfs mount is hidden as a whole. A command
+cannot read or write Windows files. Windows programs on `PATH` cannot start
+either, since they live on the hidden drive.
+
+### Isolation beyond files
+
+- **seccomp.** The filter covers the native architecture and the compatibility
+  architectures the kernel accepts (`x86` and `x32` on `x86_64`, `arm` on
+  `aarch64`). The launcher does not build on other architectures. It denies
+  `io_uring`, the kernel keyring, `perf_event_open`, `socketcall`, `AF_VSOCK`
+  sockets, and `clone` or `unshare` with a new user namespace. `clone3`
+  returns `ENOSYS`, so the C library falls back to `clone`, whose flags the
+  filter can read. The deletion worker's filter also blocks creation, data
+  writes, truncation, renames, links, and changes to modes, owners, times and
+  extended attributes.
+- **Host services.** Unix sockets on the file system reach services outside
+  the sandbox. The layout hides `/run/user/$UID` (the user's systemd, D-Bus
+  session bus, keyring, GnuPG agent and Wayland), the system bus, the Docker,
+  Podman, containerd and snapd sockets, `$DOCKER_HOST` and the SSH agent. A
+  relaxation group's `allowSockets` binds a socket back for its own commands.
+  The default `ssh` group keeps `$SSH_AUTH_SOCK` and
+  `$XDG_RUNTIME_DIR/gnupg`. Landlock ABI 6 (Linux 6.12) also scopes abstract
+  Unix sockets to the sandbox. On older kernels, abstract sockets in the
+  shared network namespace stay reachable.
+- **WSL2.** Windows interop runs a Windows program through a socket under
+  `/run/WSL` or the one `WSL_INTEROP` names. The layout hides `/run/WSL`, the
+  launcher unsets `WSL_INTEROP`, and the filter denies `AF_VSOCK`. Each of the
+  first and last measures blocks interop on its own.
+- **Network.** The network namespace is shared, so HTTPS, `git` and package
+  managers work as on macOS.
+
+`probe()` runs `secret-guard-launch --probe` once per process. It refuses WSL1
+and names what is missing: bubblewrap, zsh, seccomp, unprivileged user
+namespaces, the permission to mount in one, `open_tree`/`move_mount` (Linux
+5.2) or `mount_setattr` (Linux 5.12). Ubuntu 23.10 and later create user
+namespaces but let only programs with an AppArmor profile mount in them, so
+the probe fails there until `kernel.apparmor_restrict_unprivileged_userns` is
+0 or an AppArmor profile covers the store's bubblewrap.
+
+### Differences from macOS
+
+- A secret file created while a command runs stays readable for the rest of
+  that command. The next command masks it.
+- A file outside every scan root stays readable unless `denyRoots` covers it.
+  macOS denies a secret pattern wherever it matches. A secret in a
+  `scanExcludedRoots` tree also stays readable.
+- A masked file reads as empty with exit status 0, and `stat` shows the empty
+  file's size, mode and times.
+- A new file matching an unanchored secret pattern, such as `x.env`, can be
+  created and read until the command ends. A literal secret path, such as
+  `~/.aws/credentials`, cannot be created.
+- A new ignored file in a visible directory stays visible for the rest of the
+  command.
+- Git-ignored paths are read-only: an ignored directory is empty and read-only,
+  and an ignored file is masked. macOS denies only their reads. Builds that
+  write ignored output must list it in `artifactAllowlist`. An exception such
+  as `.env.example` inside an ignored directory stays hidden.
+- A hidden directory lists as empty apart from its marker. macOS lets
+  `ls` list an ignored directory.
+- A `secretExceptions` match inside a directory that a secret pattern covers
+  as a whole, such as an exception under `~/.ssh/`, stays hidden. macOS
+  allows it, because its exception rules follow the pattern denies.
+- Pinned directory nodes fail renames with `EBUSY` instead of `EPERM`.
+- Placeholders for missing protected paths appear on the host while a command
+  runs. A protected path a command creates inside the repository is renamed
+  afterwards, and the command fails.
+- Windows drives, the user runtime directory, container and system bus
+  sockets and the SSH agent are hidden. macOS allows Unix sockets.
+- A checkout on a case-insensitive, unknown or unlistable file system is
+  refused.
+- A setuid binary runs without gaining privilege. macOS refuses to run it.
+
+### Measurements
+
+Measured on WSL2 (kernel 6.18, 24 threads) with the installed package, for
+`true` run five times through `opencode-secret-guard`:
+
+| Case                                                                 | Latency    | Mounts inside (host) |
+| -------------------------------------------------------------------- | ---------- | -------------------- |
+| This repository; a home of 2.0 million entries, 0.63 million scanned | 315–364 ms | 542 (57)             |
+| A repository whose allowlisted `node_modules` has 72,537 entries     | 297–315 ms | 536 (57)             |
+| A checkout on `/mnt/c`                                               | 395 ms     | refused              |
+
+The first command after a cold file cache took 1.5 s. The resolver accounts
+for almost all of the latency; `bun` itself starts in 5 ms, so the scan and
+Git's ignored-path list dominate. The allowlisted dependency tree adds no
+mounts and no measurable latency, because it stays visible and writable. In
+the second repository, the layout held 24 hidden directories, about 170 masks,
+219 pins, 9 placeholders and 3 watches. A Windows drive costs a tmpfs, a
+marker and a remount, whatever it holds.
 
 ## Renames and hard links
 
@@ -446,6 +663,12 @@ guidance and failure hint name substitutes. The hint is conditional because
 the command may have failed before reaching the named binary. It still appears
 on status 127, which zsh uses for a sandbox-denied executable as well as a
 missing one. `ping` is not setuid on current macOS and gets no such hint.
+
+On Linux, `no_new_privs` keeps a setuid program from gaining privilege, but it
+still runs. `ps` and `top` work, and `sudo` fails with its own message. The
+Linux backend's `blocksSetuid` is false, so the wrapper gives no setuid hint
+there. `ps` lists only the sandbox's own processes, because the command runs
+in a new PID namespace.
 
 ## Per-binary relaxation
 
@@ -739,20 +962,36 @@ The root identity, resolved targets, and inventory are checked again after
 approval. The edit prompt receives a path-only deletion manifest in the native
 `filepath` and `diff` metadata fields.
 
-Preflight checks provide useful errors, not a race-proof guarantee. The fixed
-`/bin/rm -rf -- ...` worker runs under the base profile with no credential
-relaxation. Additional deny rules restrict writes to exact inventoried paths,
-protect the root itself, and deny data writes and creation. They never add an
-allow rule, so secret denies and the profile-cache restriction remain effective.
-The macOS backend passes the profile directly with `sandbox-exec -p`; it does not introduce a
-scope-dependent cache entry or nest an existing sandbox. Literal path rules
-leave newly created descendants undeletable even after the preflight checks.
+Preflight checks provide useful errors, not a race-proof guarantee. The
+deletion worker, `bin/cleanup-worker`, reads the approved inventory on
+standard input: the root and every entry with the device, inode and type that
+`lstat` recorded before approval. It opens each entry from the root, one
+component at a time, without following symlinks, and deletes the entries
+deepest first. An entry whose identity no longer matches was replaced after
+approval and stays. A directory that gained an entry after approval cannot be
+removed and stays too. Either way the worker exits with status 1 and the tool
+reports a partial cleanup. A process can still swap an entry between the check
+and the deletion, and a new entry that reuses a deleted entry's inode number
+passes the check, because no kernel offers an unlink conditional on the inode.
+
+The worker runs under the backend's deletion confinement, with no credential
+relaxation. On macOS that is the base profile plus deny rules that restrict
+writes to the exact inventoried paths, protect the root itself, and deny data
+writes and creation. They never add an allow rule, so secret denies and the
+profile-cache restriction remain effective. The macOS backend passes the
+profile directly with `sandbox-exec -p`; it does not introduce a
+scope-dependent cache entry or nest an existing sandbox. On Linux, bubblewrap
+mounts the host read-only and binds only the cleanup root writable. Each
+approved entry the strict policy forbids changing, such as a secret file, is
+bound read-only onto itself, so the worker cannot remove it. A delete-only
+seccomp filter blocks everything but deletion, as described in
+[Isolation beyond files](#isolation-beyond-files).
 
 Custom tools do not inherit OpenCode's configured shell. Explicitly starting
 this confined worker is therefore part of the tool's contract. The plugin
 exposes it only when configured and requires successful shell validation before
-execution. Cancellation and worker errors propagate; a failed recursive delete
-may already have removed some allowed descendants.
+execution. Cancellation and worker errors propagate; a partial cleanup may
+already have removed some approved entries.
 
 ## Residual gaps
 
@@ -774,6 +1013,10 @@ may already have removed some allowed descendants.
   refused, but a program linking the framework directly is not.
 - `sandbox-exec` is formally deprecated by Apple. It still ships in macOS 26
   and is still used by Chrome and Claude Code.
+- On Linux, protection depends on the scan. A secret file outside the scan
+  roots and `denyRoots`, such as `/srv/app/.env`, is readable. So is one that
+  appears while a command runs, until that command ends. The launcher and
+  bubblewrap are trusted components; a bug in either can expose everything.
 
 ## Tests
 
@@ -784,23 +1027,32 @@ nix run .#integration  # + kernel tests; needs a shell sandbox backend, so it
 ```
 
 The tests form a matrix of the two modes and the two kinds of host, one with a
-shell sandbox backend (macOS) and one without (Linux). The unit tests select
-by capability, not by platform, so a new backend changes which cell a host is
-in without edits to them:
+shell sandbox backend and one without. The unit tests select by capability,
+not by platform, so a host's backend decides which cell it is in without
+edits to them:
 
 - The file-tool layer runs in both modes on every host. A fake backend from
   `tests/support.ts` stands in for the host's wherever a test is about what the
   guard plans rather than what a kernel enforces.
-- The macOS backend's profile text is checked on every host
-  (`tests/sandbox-exec.test.ts`).
+- The access plan, the macOS backend's profile text and the Linux backend's
+  mount layout and specification are checked on every host
+  (`tests/access-plan.test.ts`, `tests/sandbox-exec.test.ts`,
+  `tests/bubblewrap.test.ts`).
 - `tests/host-sandbox.test.ts` uses the host's real backend. Without one,
   `shell+files` must refuse to start and name why; with one, it must start.
 - `tests/wrapper.test.ts` runs the shipped wrapper on every host, against
   crafted resolver output and a stand-in sandbox.
 - The kernel suite (`tests/sandbox.test.sh`, `tests/cleanup.integration.ts`)
-  runs commands under the host backend's own sandbox command.
+  runs commands under the host backend's own sandbox command. On Linux it
+  regenerates the sandbox command for every case, because a specification
+  runs once and reflects the files that existed when it was written. Cases
+  whose documented behavior differs between the backends check the host's
+  backend. One section pairs each restriction with an ordinary operation that
+  must still work, so a sandbox that hid the whole project would fail it.
 
-CI runs `nix flake check` on macOS and Linux, and the kernel suite on macOS.
+CI runs `nix flake check` and the kernel suite on macOS and Linux. The Linux
+runner first allows unprivileged user namespaces to mount, which Ubuntu
+restricts to programs with an AppArmor profile.
 
 The kernel suite must run from a plain terminal. The kernel refuses to apply a
 sandbox inside an existing one, and its fixtures (a `.env`, ignored trees) are

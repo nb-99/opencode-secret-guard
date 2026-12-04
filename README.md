@@ -11,12 +11,12 @@ OpenCode's `permission.bash` rules match the command string, which shell expansi
 
 ## Features
 
-- **Kernel-enforced shell sandbox (macOS):** Runs every shell command under a generated `sandbox-exec` profile via OpenCode's `shell` setting without rewriting the command shown in the TUI. Covers variables, globs, redirections, interpreters, archivers, and `find -exec`.
+- **Kernel-enforced shell sandbox (macOS and Linux):** Runs every shell command under a generated `sandbox-exec` profile on macOS, or a bubblewrap mount layout with a seccomp filter on Linux, via OpenCode's `shell` setting without rewriting the command shown in the TUI. Covers variables, globs, redirections, interpreters, archivers, and `find -exec`.
 - **Unified file and browser tool guard (cross-platform):** Enforces the same policy on `read`, `write`, `edit`, `patch`, `list`, `glob`, `grep`, and browser file tools (`files.upload`, `files.drop`, `preview`). Filters `glob` and `grep` results and honors `.gitignore` with an allowlist for build artifacts.
 - **Scoped credential relaxation:** Grants credential binaries (`git`, `kubectl`, `aws`, `gcloud`, `az`, `docker`, `npm`, and others) access to their own credential paths only when every segment of the command is safe. Prints a one-line hint when a failed command lost its group or hit a guard rule.
 - **Secret-printing refusals and environment scrubbing:** Refuses commands whose output is a secret (`gh auth token`, `kubectl get secret -o yaml`, `aws eks get-token`, `op read`, `sops -d`, and similar) and strips secret environment variables (`*_TOKEN`, `*_SECRET`, `*_API_KEY`, etc.) before execution.
 - **Tamper protection:** Blocks writes to OpenCode's config, plugin and tool directories, caches, this package, the policy file, `~/.zshenv`, user-writable `PATH` directories, Homebrew's CA bundle directory, and configured `writeProtectedRoots`. Prevents renaming protected directories or hard-linking secrets.
-- **Guarded temporary cleanup (`cleanup_temp`):** Opt-in tool that lets an agent delete task directories under a configured scratch root (such as `$TMPDIR/opencode`) using OpenCode `edit` permissions and a write-confined `/bin/rm` sandbox, without weakening bash `rm` rules.
+- **Guarded temporary cleanup (`cleanup_temp`):** Opt-in tool that lets an agent delete task directories under a configured scratch root (such as `$TMPDIR/opencode`) using OpenCode `edit` permissions and a deletion worker that removes only the approved entries inside a write-confined sandbox, without weakening bash `rm` rules.
 - **Optional permission review:** Off by default. Sends eligible shell `ask` prompts to a model (Jev via OpenCode Zen, an OpenCode model, or an OpenAI-compatible endpoint) for one-time auto-approval, with live TUI sidebar status and toasts.
 
 ## Requirements and modes
@@ -31,10 +31,12 @@ Requires **OpenCode 2**.
 
 | Mode | Shell tool | File tools | Platform |
 | --- | --- | --- | --- |
-| `shell+files` (default) | Kernel-enforced | Guarded | macOS (`sandbox-exec`) |
+| `shell+files` (default) | Kernel-enforced | Guarded | macOS (`sandbox-exec`), Linux and WSL2 (bubblewrap) |
 | `files-only` | **Unguarded** | Guarded | macOS, Linux |
 
 `files-only` leaves shell commands completely unguarded, so you must select it explicitly. `shell+files` never falls back to `files-only` automatically, and the shell wrapper refuses to run under `files-only`.
+
+On Linux, `shell+files` needs x86_64 or aarch64, Linux 5.12 or later, and unprivileged user namespaces that may mount. The Nix package brings bubblewrap, zsh and the launcher. WSL1 is not supported. Ubuntu 23.10 and later restrict user namespaces with AppArmor: allow them with `sysctl kernel.apparmor_restrict_unprivileged_userns=0` or an AppArmor profile for the package's bubblewrap. The guard refuses to start and names the missing piece.
 
 ## Installation
 
@@ -120,30 +122,31 @@ Outside the Nix wrapper, set `SECRET_GUARD_BUN` to the absolute path of `bun` (t
 
 The plugin reads `~/.config/opencode/secret-guard.json` (or `$OPENCODE_SECRET_GUARD_CONFIG`). Start from [`policy/default.json`](policy/default.json). Roots may begin with `~`, which expands at runtime.
 
-Validation fails closed: an unsupported `configVersion`, invalid regex, non-absolute root, or non-`$HOME`-relative `allowPaths` entry aborts startup and refuses guarded tool calls. The current format is **`configVersion` 8**; versions 1 through 7 still load with defaults for newer fields.
+Validation fails closed: an unsupported `configVersion`, invalid regex, non-absolute root, or non-`$HOME`-relative `allowPaths` entry aborts startup and refuses guarded tool calls. The current format is **`configVersion` 9**; versions 1 through 8 still load with defaults for newer fields.
 
 | Key | Description |
 | --- | --- |
-| `configVersion` | Format version (`8`; `1` to `7` remain accepted). |
+| `configVersion` | Format version (`9`; `1` to `8` remain accepted). |
 | `mode` | `"shell+files"` (default) or `"files-only"`. |
 | `cleanupRoot` | Opt-in root for `cleanup_temp` (supports `~` and `$TMPDIR`), or `null` to disable. Requires `shell+files`. |
 | `tools.git` | Absolute path to `git` spawned by the guard (never resolved via `PATH`). |
 | `secretPatterns` | Regexes matching protected files and directories. |
 | `secretExceptions` | Regexes carving out non-secret lookalikes (for example `.env.example`). |
 | `artifactAllowlist` | Directory and file names allowed despite `.gitignore` (still subject to `secretPatterns`). |
-| `relaxationGroups` | Maps group names (`aws`, `azure`, `gcp`, `kube`, `npm`, `oci`, `ssh`, etc.) to `binaries`, `$HOME`-relative `allowPaths`, and `allowEnvironment` regexes. |
+| `relaxationGroups` | Maps group names (`aws`, `azure`, `gcp`, `kube`, `npm`, `oci`, `ssh`, etc.) to `binaries`, `$HOME`-relative `allowPaths`, `allowEnvironment` regexes, and `allowSockets`, the Unix sockets the Linux sandbox hides but the group may reach (`ssh` keeps `$SSH_AUTH_SOCK`). |
 | `secretPrintingCommands` | `{ "binary", "args" }` rules refused outright because their output is a secret. |
 | `denyRoots` | Absolute paths that are never relaxed and never excepted. |
 | `exemptRoots` | Existing directory trees exempted from secret checks (tamper and cache protection still win). |
 | `writeProtectedRoots` | Trees no command or file tool may modify, such as non-Nix OpenCode installs. Reads and execution stay allowed. |
+| `scanExcludedRoots` | Linux only: trees the sandbox does not scan for secret files, so secrets in them stay readable (default: package caches such as `~/.cache`, `~/.npm`, `~/go/pkg/mod`). |
 | `secretEnvironment` | Exact environment variable names always stripped before a command runs. |
 | `secretEnvironmentPatterns` | Regexes for environment variables stripped unless a group's `allowEnvironment` keeps them. |
-| `cacheTtlMs` | Milliseconds before a cached sandbox profile is regenerated (`2000` by default). |
+| `cacheTtlMs` | Milliseconds before a cached macOS sandbox profile is regenerated (`2000` by default). Linux computes the sandbox for every command. |
 | `permissionReview` | Optional model reviewer for shell `ask` prompts (see below). |
 
 ### Guarded temporary cleanup (`cleanup_temp`)
 
-Set `cleanupRoot` (for example `"$TMPDIR/opencode"`) to expose `cleanup_temp`. The tool accepts paths relative to that root, checks OpenCode's `edit` permission for every inventoried entry, and deletes them with `/bin/rm` inside a write-confined `sandbox-exec` profile that keeps the secret policy active.
+Set `cleanupRoot` (for example `"$TMPDIR/opencode"`) to expose `cleanup_temp`. The tool accepts paths relative to that root, checks OpenCode's `edit` permission for every inventoried entry, and deletes them with a worker that removes only entries unchanged since approval. The worker runs inside a write-confined sandbox that keeps the secret policy active. An entry replaced or added after approval stays, and the tool reports a partial cleanup.
 
 ```json
 { "paths": ["my-task/output", "my-task/download"] }
@@ -193,7 +196,8 @@ Example policy snippet using an OpenCode-configured decision model:
 - **Actionable failure hints:** When a command exits non-zero, the wrapper adds a conditional one-line note if a guard rule likely caused it (lost relaxation group, refused write path, `PATH` installer, scrubbed variable, or setuid binary). Split compound commands instead of retrying the same shape.
 - **No secret-printing invocations:** Commands like `gh auth token`, `kubectl get secret -o yaml`, and `aws eks get-token` are refused even behind `sudo`, `env`, `sh -c`, or `$(...)`. Value-free listings like `kubectl get secrets -o name` work normally.
 - **No global installs from the agent shell:** Because user-writable `PATH` directories and OpenCode's runtime files are write-protected, `brew install` and `npm i -g` fail in the agent shell. Run those from your own terminal. Prompts, skills, commands, and `~/.zshrc` remain editable.
-- **No setuid binaries under `sandbox-exec`:** `ps`, `top`, `sudo`, `su`, `crontab`, `at`, and `traceroute` fail with `operation not permitted`. Use `pgrep -fl` and `lsof -i` instead of `ps`, and run privileged commands from your own terminal.
+- **No setuid binaries under `sandbox-exec`:** `ps`, `top`, `sudo`, `su`, `crontab`, `at`, and `traceroute` fail with `operation not permitted`. Use `pgrep -fl` and `lsof -i` instead of `ps`, and run privileged commands from your own terminal. On Linux, setuid programs run without gaining privilege, so `sudo` fails, and `ps` sees only the command's own processes.
+- **Linux: hidden and read-only paths:** A secret file reads as empty. A Git-ignored directory looks empty apart from a `.secret-guard-hidden` file that explains why, and commands cannot write it; add build output to `artifactAllowlist` to keep it writable. Windows drives on WSL, the user runtime directory (`/run/user/$UID`), the system bus, Docker and the SSH agent are hidden. A checkout on a Windows drive or another case-insensitive file system is refused. See [docs/design.md](docs/design.md#differences-from-macos) for every difference from macOS.
 
 ## Limitations
 
@@ -202,21 +206,24 @@ Example policy snippet using an OpenCode-configured decision model:
 - **Plugin load failures:** If OpenCode cannot load the plugin (for example due to a wrong path), file tools run unguarded while the shell wrapper still enforces its sandbox. Verify the plugin appears in OpenCode's plugin list. Once loaded, policy or startup errors fail closed on every guarded tool call.
 - **Credential scoping, not capability isolation:** A relaxed binary's own extension mechanisms (for example a `git` alias) remain in scope for that binary.
 - **Case-insensitive and unknown filesystems:** On case-insensitive or unknown filesystems (including default macOS APFS and WSL DrvFS), file-tool pattern matching is conservative across case aliases; some naming exceptions such as `.env.example` may be refused unless covered by an explicit `exemptRoots` directory.
+- **Linux scan scope:** The Linux sandbox protects secret files in the repository, `$HOME`, the temporary directories and `denyRoots`, as they exist when a command starts. A secret elsewhere, such as `/srv/app/.env`, or one created during the command stays readable to that command. Each command pays for the scan, about 0.3 s on a large home directory.
 - **`sandbox-exec` snapshot semantics:** Apple formally deprecates `sandbox-exec` (still present in macOS 26). Generated profiles are snapshots until `cacheTtlMs` expires, so newly created directories may wait for a rebuild before enumeration.
 
 ## Development and tests
 
 ```sh
 nix flake check -L      # Typecheck, unit tests, default-policy, and package layout checks
-nix run .#integration   # macOS kernel sandbox tests (run from an unsandboxed terminal)
+nix run .#integration   # kernel sandbox tests on macOS or Linux (run from an unsandboxed terminal)
 ```
 
-For direct Bun runs from a checkout, install locked dependencies and link the compiled `path-lookup` helper first:
+For direct Bun runs from a checkout, install locked dependencies and link the compiled helpers first (`secret-guard-launch` exists on Linux only):
 
 ```sh
 npm ci
 nix build .#default
 ln -s ../result/bin/path-lookup bin/path-lookup
+ln -s ../result/bin/cleanup-worker bin/cleanup-worker
+ln -s ../result/bin/secret-guard-launch bin/secret-guard-launch
 bun test tests/*.test.ts
 ```
 
