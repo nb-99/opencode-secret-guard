@@ -36,6 +36,7 @@
 #include <linux/landlock.h>
 #include <linux/magic.h>
 #include <linux/mount.h>
+#include <linux/openat2.h>
 #include <pthread.h>
 #include <sched.h>
 #include <seccomp.h>
@@ -48,6 +49,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -79,20 +81,35 @@
 #endif
 
 /* Keep in sync with src/bubblewrap.ts. */
-#define SPEC_HEADER "secret-guard-spec 1"
+#define SPEC_HEADER "secret-guard-spec 2"
 #define PLACEHOLDER_TARGET "/proc/secret-guard-placeholder"
+#define HIDDEN_MARKER ".secret-guard-hidden"
 #define MAX_SPEC_BYTES (64u << 20)
 #define SETUP_FAILED 125
+
+/* The placeholder lock while this process holds it, so that a failure still removes the placeholders. */
+static int held_lock = -1, held_registry = -1;
+static pid_t lock_owner;
+static void release_placeholders(int lock, int registry);
+
+static void abandon(void) {
+    if (held_lock < 0 || getpid() != lock_owner) return;
+    int lock = held_lock;
+    held_lock = -1;
+    release_placeholders(lock, held_registry);
+}
 
 static void fail(const char *step, const char *path) {
     int saved = errno;
     fprintf(stderr, "secret-guard: launcher: %s%s%s: %s\n", step, path ? " " : "", path ? path : "",
             saved ? strerror(saved) : "failed");
+    abandon();
     _exit(SETUP_FAILED);
 }
 
 static void refuse(const char *step, const char *detail) {
     fprintf(stderr, "secret-guard: launcher: %s: %s\n", step, detail);
+    abandon();
     _exit(SETUP_FAILED);
 }
 
@@ -143,6 +160,25 @@ static int write_all(int fd, const void *data, size_t length) {
 
 /* ---- namespaces and pins ------------------------------------------------ */
 
+struct item {
+    char kind;
+    char *path;
+    int skipped;
+    unsigned long long device;
+    unsigned long long inode;
+};
+
+struct spec {
+    int deletion;
+    char *lock;
+    char *registry;
+    char *empty;
+    struct item *items;
+    size_t item_count;
+    char **arguments;
+    size_t argument_count;
+};
+
 static void write_file(const char *path, const char *text) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0 || write_all(fd, text, strlen(text)) != 0) fail("cannot write", path);
@@ -167,19 +203,164 @@ static void enter_namespace(void) {
  * Mounts an entry on itself, so it can no longer be deleted, renamed or
  * replaced. AT_SYMLINK_NOFOLLOW, and no MOVE_MOUNT_T_SYMLINKS, keep a final
  * symlink as the mount point instead of its target. A read-only pin also
- * makes the entry and everything beneath it unwritable.
+ * makes the entry and everything beneath it unwritable. The clone and the
+ * mount point come from one descriptor, so both are the same entry.
  */
 static void pin(const char *path, int readonly) {
-    int tree = (int)syscall(SYS_open_tree, AT_FDCWD, path,
-                            OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_SYMLINK_NOFOLLOW | AT_RECURSIVE);
+    int target = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (target < 0) fail("cannot pin", path);
+    int tree = (int)syscall(SYS_open_tree, target, "",
+                            OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH | AT_RECURSIVE);
     if (tree < 0) fail("cannot pin", path);
     if (readonly) {
         struct mount_attr attr = {.attr_set = MOUNT_ATTR_RDONLY};
         if (syscall(SYS_mount_setattr, tree, "", AT_EMPTY_PATH | AT_RECURSIVE, &attr, sizeof attr) != 0)
             fail("cannot make read-only", path);
     }
-    if (syscall(SYS_move_mount, tree, "", AT_FDCWD, path, MOVE_MOUNT_F_EMPTY_PATH) != 0) fail("cannot pin", path);
+    if (syscall(SYS_move_mount, tree, "", target, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) != 0)
+        fail("cannot pin", path);
     close(tree);
+    close(target);
+}
+
+/*
+ * Opens the entry the scan found at `path`. A different entry there, or none,
+ * means the layout no longer fits: a mask placed by path could miss the file
+ * it was meant for, which may now lie elsewhere.
+ */
+static int open_identified(const char *path, unsigned long long device, unsigned long long inode, int directory) {
+    int fd = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC | (directory ? O_DIRECTORY : 0));
+    struct stat info;
+    if (fd < 0 || fstat(fd, &info) != 0 || (unsigned long long)info.st_dev != device ||
+        (unsigned long long)info.st_ino != inode)
+        refuse("a protected path changed while the command was prepared; retry", path);
+    return fd;
+}
+
+static void attach(int tree, int target, const char *path) {
+    if (syscall(SYS_move_mount, tree, "", target, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) != 0)
+        fail("cannot cover", path);
+}
+
+static void make_readonly(int mount, int recursive, const char *path) {
+    struct mount_attr attr = {.attr_set = MOUNT_ATTR_RDONLY};
+    if (syscall(SYS_mount_setattr, mount, "", AT_EMPTY_PATH | (recursive ? AT_RECURSIVE : 0), &attr, sizeof attr) != 0)
+        fail("cannot make read-only", path);
+}
+
+/* Covers the file the scan found with a read-only copy of the empty file. */
+static void mask(int empty, const struct item *item) {
+    int target = open_identified(item->path, item->device, item->inode, 0);
+    int tree = (int)syscall(SYS_open_tree, empty, "", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH);
+    if (tree < 0) fail("cannot cover", item->path);
+    make_readonly(tree, 0, item->path);
+    attach(tree, target, item->path);
+    close(tree);
+    close(target);
+}
+
+/* Creates the missing directories of `relative` beneath `directory` and returns one for its last parent. */
+static int make_parents(int directory, char *relative, char **name) {
+    int current = fcntl(directory, F_DUPFD_CLOEXEC, 0);
+    if (current < 0) fail("cannot duplicate a descriptor", NULL);
+    char *component = relative;
+    for (char *slash; (slash = strchr(component, '/'));) {
+        *slash = '\0';
+        if (mkdirat(current, component, 0755) != 0 && errno != EEXIST) fail("cannot create", component);
+        int next = openat(current, component, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0) fail("cannot open", component);
+        *slash = '/';
+        close(current);
+        current = next;
+        component = slash + 1;
+    }
+    *name = component;
+    return current;
+}
+
+/*
+ * Brings an entry of the covered directory back inside the empty one. The
+ * entry is reached through the covered directory's own descriptor, which
+ * still leads to the original contents.
+ */
+static void restore(int original, int cover, const char *base, const char *path) {
+    size_t base_length = strlen(base);
+    if (strncmp(path, base, base_length) != 0 || path[base_length] != '/' || path[base_length + 1] == '\0')
+        refuse("malformed specification", path);
+    struct open_how how = {.flags = O_PATH | O_NOFOLLOW | O_CLOEXEC, .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
+    int source = (int)syscall(SYS_openat2, original, path + base_length + 1, &how, sizeof how);
+    if (source < 0) {
+        if (errno == ENOENT) return;
+        fail("cannot restore", path);
+    }
+    struct stat info;
+    if (fstat(source, &info) != 0) fail("cannot restore", path);
+    char *relative = strdup(path + base_length + 1);
+    if (!relative) refuse("cannot restore", "out of memory");
+    char *name;
+    int parent = make_parents(cover, relative, &name);
+    if (S_ISLNK(info.st_mode)) {
+        char target[PATH_MAX];
+        ssize_t length = readlinkat(source, "", target, sizeof target - 1);
+        if (length < 0) fail("cannot restore", path);
+        target[length] = '\0';
+        if (symlinkat(target, parent, name) != 0) fail("cannot restore", path);
+    } else {
+        int made = S_ISDIR(info.st_mode) ? mkdirat(parent, name, 0755) : mknodat(parent, name, S_IFREG | 0644, 0);
+        if (made != 0) fail("cannot restore", path);
+        int mountpoint = openat(parent, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        int tree = (int)syscall(SYS_open_tree, source, "",
+                                OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH | AT_RECURSIVE);
+        if (mountpoint < 0 || tree < 0) fail("cannot restore", path);
+        attach(tree, mountpoint, path);
+        close(tree);
+        close(mountpoint);
+    }
+    free(relative);
+    close(parent);
+    close(source);
+}
+
+/*
+ * Hides the directory the scan found under an empty read-only tmpfs that
+ * holds only the marker file and the restored entries. Returns the number of
+ * items consumed after the directory's own.
+ */
+static size_t hide(const struct spec *spec, size_t index) {
+    const struct item *item = &spec->items[index];
+    const char *marker = spec->items[index + 1].path;
+    int original = open_identified(item->path, item->device, item->inode, 1);
+
+    int context = (int)syscall(SYS_fsopen, "tmpfs", FSOPEN_CLOEXEC);
+    if (context < 0) fail("cannot create a file system for", item->path);
+    if (syscall(SYS_fsconfig, context, FSCONFIG_SET_STRING, "mode", "0755", 0) != 0 ||
+        syscall(SYS_fsconfig, context, FSCONFIG_SET_STRING, "size", "1m", 0) != 0 ||
+        syscall(SYS_fsconfig, context, FSCONFIG_CMD_CREATE, NULL, NULL, 0) != 0)
+        fail("cannot create a file system for", item->path);
+    int cover = (int)syscall(SYS_fsmount, context, FSMOUNT_CLOEXEC, MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID);
+    if (cover < 0) fail("cannot create a file system for", item->path);
+    close(context);
+
+    int source = open(marker, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    size_t length;
+    char *text = source < 0 ? NULL : read_all(source, 65536, &length);
+    if (!text) fail("cannot read", marker);
+    close(source);
+    int copy = openat(cover, HIDDEN_MARKER, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0444);
+    if (copy < 0 || write_all(copy, text, length) != 0) fail("cannot write the marker in", item->path);
+    close(copy);
+    free(text);
+
+    attach(cover, original, item->path);
+    size_t consumed = 1;
+    while (index + 1 + consumed < spec->item_count && spec->items[index + 1 + consumed].kind == 'b') {
+        restore(original, cover, item->path, spec->items[index + 1 + consumed].path);
+        consumed++;
+    }
+    make_readonly(cover, 0, item->path);
+    close(cover);
+    close(original);
+    return consumed;
 }
 
 /* ---- seccomp ------------------------------------------------------------ */
@@ -425,10 +606,10 @@ static int probe(void) {
  *
  * The output is a sequence of NUL-terminated records:
  *
- *   F<path>  a candidate regular file
- *   O<path>  a candidate that is neither a file, a directory nor a symlink
+ *   F<dev> <ino>\t<path>  a candidate regular file
+ *   O<dev> <ino>\t<path>  a candidate that is neither a file, a directory nor a symlink
  *   D<path>  a candidate directory, walked further
- *   P<path>  a candidate directory matching a pruning pattern, not walked
+ *   P<dev> <ino>\t<path>  a candidate directory matching a pruning pattern, not walked
  *   H<path>  a directory that cannot be listed, not walked
  *   I<path>  a directory with case-insensitive lookup, not walked
  *   U<magic>\t<path>  a file system of unknown lookup semantics, not walked
@@ -503,7 +684,7 @@ static pthread_mutex_t output_lock = PTHREAD_MUTEX_INITIALIZER;
 static void flush_output(struct output *output) {
     if (output->used == 0) return;
     pthread_mutex_lock(&output_lock);
-    if (write_all(STDOUT_FILENO, output->buffer, output->used) != 0) scan.failed = 1;
+    if (write_all(STDOUT_FILENO, output->buffer, output->used) != 0) __atomic_store_n(&scan.failed, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&output_lock);
     output->used = 0;
 }
@@ -513,7 +694,7 @@ static void emit(struct output *output, char tag, const char *prefix, const char
     size_t length = strlen(path);
     if (output->used + length + prefix_length + 2 > sizeof output->buffer) flush_output(output);
     if (length + prefix_length + 2 > sizeof output->buffer) {
-        scan.failed = 1;
+        __atomic_store_n(&scan.failed, 1, __ATOMIC_RELAXED);
         return;
     }
     output->buffer[output->used++] = tag;
@@ -525,10 +706,19 @@ static void emit(struct output *output, char tag, const char *prefix, const char
     output->used += length + 1;
 }
 
+/* A record prefixed with the entry's device and inode, which the launcher checks before it covers the entry. */
+static void emit_identified(struct output *output, char tag, int directory, const char *name, const char *path) {
+    struct stat info;
+    if (fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) != 0) return;
+    char identity[48];
+    snprintf(identity, sizeof identity, "%llu %llu\t", (unsigned long long)info.st_dev, (unsigned long long)info.st_ino);
+    emit(output, tag, identity, path);
+}
+
 static void enqueue(char *path, dev_t parent_device) {
     struct work *item = malloc(sizeof *item);
     if (!item) {
-        scan.failed = 1;
+        __atomic_store_n(&scan.failed, 1, __ATOMIC_RELAXED);
         free(path);
         return;
     }
@@ -651,16 +841,16 @@ static void walk(const char *directory, dev_t parent_device, struct output *outp
                 if (own > match) match = own;
             }
             if (match == 2) {
-                emit(output, 'P', NULL, path);
+                emit_identified(output, 'P', dirfd(stream), name, path);
                 continue;
             }
             if (match) emit(output, 'D', NULL, path);
             char *copy = strdup(path);
-            if (!copy) scan.failed = 1;
+            if (!copy) __atomic_store_n(&scan.failed, 1, __ATOMIC_RELAXED);
             else enqueue(copy, info.st_dev);
             continue;
         }
-        if (candidate(path, length)) emit(output, type == DT_REG ? 'F' : 'O', NULL, path);
+        if (candidate(path, length)) emit_identified(output, type == DT_REG ? 'F' : 'O', dirfd(stream), name, path);
     }
     closedir(stream);
 }
@@ -669,7 +859,7 @@ static void *scan_worker(void *argument) {
     (void)argument;
     struct output *output = malloc(sizeof *output);
     if (!output) {
-        scan.failed = 1;
+        __atomic_store_n(&scan.failed, 1, __ATOMIC_RELAXED);
         return NULL;
     }
     output->used = 0;
@@ -786,35 +976,28 @@ static int run_scan(void) {
 
 /* ---- launch ------------------------------------------------------------- */
 
-struct item {
-    char kind;
-    char *path;
-    int skipped;
-};
-
-struct spec {
-    int deletion;
-    char *lock;
-    char *registry;
-    struct item *items;
-    size_t item_count;
-    char **arguments;
-    size_t argument_count;
-};
 
 /*
  * The resolver writes the specification into the guard's cache directory,
  * which no guarded command may write. It is a sequence of NUL-terminated
  * records after the header, each a tag letter and a value:
  *
- *   m<shell|delete>  which seccomp filter applies
- *   L<path>          the lock file that orders placeholder cleanup
- *   G<path>          the registry of placeholders
- *   l<path>          a missing path: create a dangling symlink there and pin it
- *   w<path>          a missing path: quarantine whatever the command creates there
- *   n<path>          pin an existing entry
- *   r<path>          pin an existing entry read-only, with everything beneath it
- *   a<argument>      one bubblewrap argument
+ *   m<shell|delete>      which seccomp filter applies
+ *   L<path>              the lock file that orders placeholder cleanup
+ *   G<path>              the registry of placeholders
+ *   E<path>              the empty file that covers a masked file
+ *   l<path>              a missing path: create a dangling symlink there and pin it
+ *   w<path>              a missing path: quarantine whatever the command creates there
+ *   n<path>              pin an existing entry
+ *   r<path>              pin an existing entry read-only, with everything beneath it
+ *   M<dev> <ino> <path>  cover a file with the empty file
+ *   h<dev> <ino> <path>  hide a directory under an empty read-only one, followed by
+ *   k<path>              the marker file it holds, and
+ *   b<path>              each entry beneath it that is restored
+ *   a<argument>          one bubblewrap argument
+ *
+ * The launcher applies l, n, r, M and h in the order given, so a parent comes
+ * before the entries beneath it.
  */
 static void read_spec(const char *file, struct spec *spec) {
     int fd = open(file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -837,9 +1020,11 @@ static void read_spec(const char *file, struct spec *spec) {
     spec->arguments = calloc(records + 1, sizeof *spec->arguments);
     if (!spec->items || !spec->arguments) refuse("cannot read the specification", "out of memory");
     int mode = 0;
+    char previous = 0;
     for (char *record = text + strlen(text) + 1; record < text + length; record += strlen(record) + 1) {
         char tag = record[0];
         char *value = record + (tag ? 1 : 0);
+        struct item *item = &spec->items[spec->item_count];
         switch (tag) {
         case 'm':
             if (strcmp(value, "shell") != 0 && strcmp(value, "delete") != 0) refuse("unknown mode", value);
@@ -852,13 +1037,29 @@ static void read_spec(const char *file, struct spec *spec) {
         case 'G':
             spec->registry = value;
             break;
+        case 'E':
+            if (value[0] != '/') refuse("not an absolute path in the specification", value);
+            spec->empty = value;
+            break;
+        case 'M':
+        case 'h': {
+            int offset = 0;
+            if (sscanf(value, "%llu %llu %n", &item->device, &item->inode, &offset) != 2 || offset <= 0)
+                refuse("malformed specification", file);
+            value += offset;
+        }
+            /* fall through */
         case 'l':
         case 'w':
         case 'n':
         case 'r':
+        case 'k':
+        case 'b':
             if (value[0] != '/') refuse("not an absolute path in the specification", value);
-            spec->items[spec->item_count].kind = tag;
-            spec->items[spec->item_count].path = value;
+            if (tag == 'k' && previous != 'h') refuse("malformed specification", file);
+            if (tag == 'b' && previous != 'k' && previous != 'b') refuse("malformed specification", file);
+            item->kind = tag;
+            item->path = value;
             spec->item_count++;
             break;
         case 'a':
@@ -867,9 +1068,14 @@ static void read_spec(const char *file, struct spec *spec) {
         default:
             refuse("malformed specification", file);
         }
+        if (tag == 'h' && (record + strlen(record) + 1 >= text + length || record[strlen(record) + 1] != 'k'))
+            refuse("malformed specification", file);
+        previous = tag;
     }
     if (!mode || !spec->lock || spec->lock[0] != '/' || !spec->registry || spec->registry[0] != '/')
         refuse("incomplete specification", file);
+    for (size_t index = 0; index < spec->item_count; index++)
+        if (spec->items[index].kind == 'M' && !spec->empty) refuse("incomplete specification", file);
 }
 
 /* ---- placeholders ------------------------------------------------------- */
@@ -918,12 +1124,20 @@ static int registered(int registry, const char *path, const struct stat *info) {
     return found;
 }
 
+static int is_placeholder(const char *path) {
+    char target[sizeof PLACEHOLDER_TARGET + 1];
+    ssize_t length = readlink(path, target, sizeof target);
+    return length == (ssize_t)strlen(PLACEHOLDER_TARGET) && memcmp(target, PLACEHOLDER_TARGET, (size_t)length) == 0;
+}
+
 /*
  * A missing protected path gets a placeholder on the host, so a pin has an
  * entry to mount on. The placeholder is a symlink to a path that cannot
  * exist, so the command still finds nothing there and cannot create anything
- * through it. Another launcher may already have created it. If the path now
- * exists for another reason, the layout no longer fits it.
+ * through it. Another launcher may already have created it, possibly with
+ * another cache directory or before it was killed; this launcher then
+ * registers it as well, so that it is removed once no launcher needs it. If
+ * the path now exists for another reason, the layout no longer fits it.
  */
 static void create_placeholder(struct item *item, int registry) {
     int created = symlink(PLACEHOLDER_TARGET, item->path);
@@ -935,13 +1149,9 @@ static void create_placeholder(struct item *item, int registry) {
     struct stat info;
     if (created != 0 && errno != EEXIST) fail("cannot create a placeholder", item->path);
     if (lstat(item->path, &info) != 0) fail("cannot inspect a placeholder", item->path);
-    if (!S_ISLNK(info.st_mode))
+    if (!S_ISLNK(info.st_mode) || (created != 0 && !is_placeholder(item->path)))
         refuse("a protected path appeared while the command was prepared; retry", item->path);
-    if (created != 0) {
-        if (!registered(registry, item->path, &info))
-            refuse("a protected path appeared while the command was prepared; retry", item->path);
-        return;
-    }
+    if (created != 0 && registered(registry, item->path, &info)) return;
     char line[PATH_MAX + 80];
     int length = snprintf(line, sizeof line, "%c %llu %llu %s", item->kind, (unsigned long long)info.st_dev,
                           (unsigned long long)info.st_ino, item->path);
@@ -961,17 +1171,21 @@ static void remove_placeholders(int registry) {
         if (lstat(record->path, &info) != 0 || (unsigned long long)info.st_dev != record->device ||
             (unsigned long long)info.st_ino != record->inode)
             continue;
-        if (record->type == 'l' && S_ISLNK(info.st_mode)) {
-            char target[sizeof PLACEHOLDER_TARGET + 1];
-            ssize_t length = readlink(record->path, target, sizeof target);
-            if (length == (ssize_t)strlen(PLACEHOLDER_TARGET) && memcmp(target, PLACEHOLDER_TARGET, (size_t)length) == 0)
-                (void)unlink(record->path);
-        }
+        if (record->type == 'l' && S_ISLNK(info.st_mode) && is_placeholder(record->path)) (void)unlink(record->path);
     }
     free(records);
     free(storage);
     if (ftruncate(registry, 0) != 0)
         fprintf(stderr, "secret-guard: launcher: cannot clear the placeholder registry: %s\n", strerror(errno));
+}
+
+/*
+ * Drops this launcher's shared lock and removes the placeholders if no other
+ * launcher holds it. Unlocking first means that of several launchers ending
+ * together, the last one always gets the exclusive lock.
+ */
+static void release_placeholders(int lock, int registry) {
+    if (flock(lock, LOCK_UN) == 0 && flock(lock, LOCK_EX | LOCK_NB) == 0) remove_placeholders(registry);
 }
 
 /* ---- the child ---------------------------------------------------------- */
@@ -983,11 +1197,19 @@ static void clear_cloexec(int fd) {
 
 static void start_sandbox(const struct spec *spec, char **program) {
     enter_namespace();
+    int empty = -1;
+    if (spec->empty) {
+        empty = open(spec->empty, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        if (empty < 0) fail("cannot open", spec->empty);
+    }
     for (size_t index = 0; index < spec->item_count; index++) {
         const struct item *item = &spec->items[index];
         if (item->skipped || item->kind == 'w') continue;
-        pin(item->path, item->kind == 'r');
+        if (item->kind == 'M') mask(empty, item);
+        else if (item->kind == 'h') index += hide(spec, index);
+        else pin(item->path, item->kind == 'r');
     }
+    if (empty >= 0) close(empty);
 
     int filter = build_filter(spec->deletion);
     int arguments = memfd_create("secret-guard-bwrap-args", 0);
@@ -1035,9 +1257,23 @@ static int quarantine(const struct spec *spec) {
         const struct item *item = &spec->items[index];
         struct stat info;
         if (item->kind != 'w' || lstat(item->path, &info) != 0) continue;
+        /* The command could have created a predictable name first, so the name is random. */
         char target[PATH_MAX];
-        int length = snprintf(target, sizeof target, "%s.secret-guard-quarantine-%lld", item->path, (long long)time(NULL));
-        if (length < 0 || (size_t)length >= sizeof target || renameat2(AT_FDCWD, item->path, AT_FDCWD, target, RENAME_NOREPLACE) != 0) {
+        int length = -1, renamed = -1;
+        for (int attempt = 0; attempt < 8 && renamed != 0; attempt++) {
+            unsigned char random[8];
+            if (getrandom(random, sizeof random, 0) != (ssize_t)sizeof random) break;
+            length = snprintf(target, sizeof target, "%s.secret-guard-quarantine-%lld-%02x%02x%02x%02x%02x%02x%02x%02x",
+                              item->path, (long long)time(NULL), random[0], random[1], random[2], random[3],
+                              random[4], random[5], random[6], random[7]);
+            if (length < 0 || (size_t)length >= sizeof target) {
+                errno = ENAMETOOLONG;
+                break;
+            }
+            renamed = renameat2(AT_FDCWD, item->path, AT_FDCWD, target, RENAME_NOREPLACE);
+            if (renamed != 0 && errno != EEXIST) break;
+        }
+        if (renamed != 0) {
             fprintf(stderr, "secret-guard: the command created %s, which OpenCode loads at its next start, and it "
                             "could not be moved aside: %s. Remove it before you restart OpenCode.\n",
                     item->path, strerror(errno));
@@ -1068,6 +1304,7 @@ static int launch(const char *file, int deletion, char **program) {
         if (errno != EINTR) fail("cannot take the lock", spec.lock);
     int registry = open(spec.registry, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (registry < 0) fail("cannot open the placeholder registry", spec.registry);
+    held_lock = lock, held_registry = registry, lock_owner = getpid();
     for (size_t index = 0; index < spec.item_count; index++)
         if (spec.items[index].kind == 'l') create_placeholder(&spec.items[index], registry);
 
@@ -1093,7 +1330,8 @@ static int launch(const char *file, int deletion, char **program) {
     while (waitpid(child, &status, 0) < 0)
         if (errno != EINTR) fail("cannot wait for the sandbox", NULL);
 
-    if (flock(lock, LOCK_EX | LOCK_NB) == 0) remove_placeholders(registry);
+    held_lock = -1;
+    release_placeholders(lock, registry);
     close(registry);
     close(lock);
     int result = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : SETUP_FAILED;

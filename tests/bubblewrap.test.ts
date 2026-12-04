@@ -12,15 +12,19 @@ import * as path from "node:path";
 import { buildAccessPlan } from "../src/access-plan.ts";
 import type { FileLayout, ScanRequest, ScanResult } from "../src/bubblewrap.ts";
 import {
+  aliasMounts,
   allowedSockets,
   deletionSpecification,
   fileLayout,
   firstMissing,
   HIDDEN_MARKER,
+  hiddenServices,
   LAUNCHER,
-  layoutArguments,
+  layoutMounts,
+  PLACEHOLDER_TARGET,
   scan,
   scanLiterals,
+  serviceArguments,
   windowsDrives,
   writeSpecification,
 } from "../src/bubblewrap.ts";
@@ -76,6 +80,8 @@ describe("scan literals", () => {
     ["a{0,2}bc", [{ kind: "contains", text: "bc" }], true],
     ["x\\x41y", [{ kind: "contains", text: "x" }, { kind: "contains", text: "y" }], true],
     ["a|b", [], true],
+    ["/tokenx+$", [{ kind: "contains", text: "/tokenx" }], false],
+    ["^secret{1,3}$", [{ kind: "starts", text: "secret" }], false],
     ["\\bkey", [{ kind: "contains", text: "key" }], false],
     ["key(?=\\.)", [{ kind: "contains", text: "key" }], false],
     ["[a$]x", [{ kind: "contains", text: "x" }], true],
@@ -191,7 +197,7 @@ describe("layout", () => {
     const plan = buildAccessPlan({ config, home, group, gitignore, tamper });
     return fileLayout({
       config, home, cwd: options.cwd ?? repo, group, gitignore, tamper, plan, temporary: [],
-      drives: options.drives ?? [], scanner: options.scanner ?? referenceScan,
+      drives: options.drives ?? [], mountinfo: "", scanner: options.scanner ?? referenceScan,
     });
   }
   const hiddenPaths = (found: FileLayout) => found.hidden.map((entry) => entry.path);
@@ -317,24 +323,21 @@ describe("layout", () => {
     expect(native.directories).toEqual(expect.arrayContaining(reference.directories));
   });
 
-  test("mounts parents before children and remounts hidden directories read-only last", () => {
+  test("orders the mounts parents first, with each hidden directory's restores after it", () => {
     const found = layout();
-    const args = layoutArguments({
-      layout: found,
-      services: { directories: [], files: [] },
-      sockets: [],
-      empty: "/empty",
-      marker: (reason) => `/marker-${reason}`,
-    });
+    const file = writeSpecification(
+      { mode: "shell", placeholders: [], watches: [], pins: [], empty: "/empty", ...layoutMounts(found, (reason) => `/marker-${reason}`), arguments: [] },
+      path.join(fixture, "order"),
+    );
+    const records = fs.readFileSync(file, "utf8").split("\0");
     const notes = path.join(repo, "private-notes");
-    const at = (value: string) => args.indexOf(value);
-    expect(args.slice(at(notes) - 1, at(notes) + 3)).toEqual(["--tmpfs", notes, "--ro-bind", "/marker-ignored"]);
-    expect(args[at(notes) + 3]).toBe(path.join(notes, HIDDEN_MARKER));
-    expect(at(path.join(notes, "node_modules"))).toBeGreaterThan(at(notes));
-    expect(at(path.join(notes, "node_modules/pkg/.env"))).toBeGreaterThan(at(path.join(notes, "node_modules")));
-    const remounts = args.flatMap((value, index) => value === "--remount-ro" ? [index] : []);
-    expect(remounts.length).toBe(found.hidden.length);
-    expect(Math.min(...remounts)).toBeGreaterThan(args.lastIndexOf("--ro-bind"));
+    const at = (suffix: string) => records.findIndex((record) => /^[hM]/.test(record) && record.endsWith(` ${suffix}`));
+    const hidden = at(notes);
+    expect(records[hidden]).toMatch(/^h\d+ \d+ /);
+    expect(records.slice(hidden + 1, hidden + 3)).toEqual(["k/marker-ignored", `b${path.join(notes, "node_modules")}`]);
+    expect(at(path.join(notes, "node_modules/pkg/.env"))).toBeGreaterThan(hidden);
+    const identity = fs.statSync(path.join(repo, ".env"), { bigint: true });
+    expect(records).toContain(`M${identity.dev} ${identity.ino} ${path.join(repo, ".env")}`);
   });
 
   test("hides host services and restores only a group's own sockets", () => {
@@ -343,8 +346,7 @@ describe("layout", () => {
     write(agent);
     const outside = path.join(fixture, "bus");
     write(outside);
-    const args = layoutArguments({
-      layout: { hidden: [], masks: [], pins: [], placeholders: [], watches: [] },
+    const args = serviceArguments({
       services: { directories: [runtime], files: [agent, outside] },
       sockets: [agent],
       empty: "/empty",
@@ -358,11 +360,19 @@ describe("layout", () => {
     ]);
   });
 
+  test("skips a dangling service symlink, which no mount can cover", () => {
+    const stale = path.join(fixture, "stale-agent");
+    fs.symlinkSync(path.join(fixture, "absent.sock"), stale);
+    expect(hiddenServices({ SSH_AUTH_SOCK: stale }, 4242).files).not.toContain(stale);
+  });
+
   test("expands allowSockets against the command's environment", () => {
     const socket = path.join(fixture, "ssh-agent");
     write(socket);
     write(path.join(home, ".gnupg-sock"));
-    expect(allowedSockets(["$SSH_AUTH_SOCK", "$UNSET_VARIABLE/x", "~/.gnupg-sock", "/missing"], { SSH_AUTH_SOCK: socket }, home))
+    const stale = path.join(fixture, "stale-ssh-agent");
+    fs.symlinkSync(path.join(fixture, "gone.sock"), stale);
+    expect(allowedSockets(["$SSH_AUTH_SOCK", "$UNSET_VARIABLE/x", "~/.gnupg-sock", "/missing", "$STALE"], { SSH_AUTH_SOCK: socket, STALE: stale }, home))
       .toEqual([socket, path.join(home, ".gnupg-sock")]);
   });
 
@@ -370,6 +380,10 @@ describe("layout", () => {
     expect(firstMissing(path.join(home, "missing/deeper/file"))).toBe(path.join(home, "missing"));
     expect(firstMissing(path.join(home, "notes/.env/below"))).toBeNull();
     expect(firstMissing(path.join(home, "notes"))).toBeNull();
+    const placeholder = path.join(home, "placeholder");
+    fs.symlinkSync(PLACEHOLDER_TARGET, placeholder);
+    expect(firstMissing(path.join(placeholder, "below"))).toBe(placeholder);
+    fs.unlinkSync(placeholder);
   });
 
   test("writes a private specification the launcher can parse", () => {
@@ -383,6 +397,9 @@ describe("layout", () => {
         placeholders: ["/p/q"],
         watches: ["/w"],
         pins: [{ kind: "r", path: "/r" }, { kind: "n", path: "/p/q/s" }],
+        empty: "/e",
+        masks: [{ path: "/p/m", identity: "1 2" }],
+        hidden: [{ path: "/h", identity: "3 4", marker: "/k", restore: ["/h/b"] }],
         arguments: ["--bind", "/", "/"],
       },
       directory,
@@ -390,8 +407,8 @@ describe("layout", () => {
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(fs.existsSync(stale)).toBe(false);
     expect(fs.readFileSync(file, "utf8").split("\0")).toEqual([
-      "secret-guard-spec 1", "mshell", `L${directory}/placeholders.lock`, `G${directory}/placeholders`,
-      "w/w", "r/r", "l/p/q", "n/p/q/s", "a--bind", "a/", "a/", "",
+      "secret-guard-spec 2", "mshell", `L${directory}/placeholders.lock`, `G${directory}/placeholders`, "E/e",
+      "w/w", "h3 4 /h", "k/k", "b/h/b", "r/r", "M1 2 /p/m", "l/p/q", "n/p/q/s", "a--bind", "a/", "a/", "",
     ]);
   });
 
@@ -399,17 +416,92 @@ describe("layout", () => {
     const root = path.join(fixture, "scratch");
     write(path.join(root, "job/.env"));
     write(path.join(root, "job/out.txt"));
-    const entries = [path.join(root, "job"), path.join(root, "job/.env"), path.join(root, "job/out.txt")];
+    fs.symlinkSync("absent", path.join(root, "job/id_rsa"));
+    const entries = ["job", "job/.env", "job/id_rsa", "job/out.txt"].map((entry) => path.join(root, entry));
     const specification = deletionSpecification({
       config, home, gitignore: { repoRoot: null, subpaths: [], literals: [], directories: [], helmSecretTemplates: [] },
       tamper, entries, root,
     });
     expect(specification.mode).toBe("delete");
-    expect(specification.arguments).toContain("--ro-bind");
-    const protectedEntries = specification.arguments.flatMap((value, index) =>
-      value === "--ro-bind" && specification.arguments[index + 1] !== "/" ? [specification.arguments[index + 1]] : []);
-    expect(protectedEntries).toEqual([path.join(root, "job/.env")]);
-    expect(specification.arguments.slice(specification.arguments.indexOf("--bind"), specification.arguments.indexOf("--bind") + 3))
-      .toEqual(["--bind", root, root]);
+    expect(specification.masks.map((entry) => entry.path)).toEqual([path.join(root, "job/.env")]);
+    expect(specification.pins).toEqual([{ kind: "r", path: path.join(root, "job/id_rsa") }]);
+    expect(specification.arguments.filter((value) => value.startsWith(root))).toEqual([root, root, root]);
+  });
+
+  test("hides second mounts of protected trees, but not one that holds the working directory", () => {
+    const mountinfo = [
+      "85 1 8:48 / / rw,relatime shared:1 - ext4 /dev/sdd rw",
+      "87 86 8:48 / /mnt/wslg/distro ro,relatime shared:2 - ext4 /dev/sdd rw",
+      "88 85 8:48 /nix/store /nix/store ro,relatime shared:3 - ext4 /dev/sdd rw",
+      "90 85 0:83 / /run/user/1000 rw shared:4 - tmpfs tmpfs rw",
+      "91 86 0:83 / /mnt/wslg/run/user/1000 rw shared:4 - tmpfs tmpfs rw",
+      "92 85 8:48 /home/me/project /srv/project rw shared:5 - ext4 /dev/sdd rw",
+      "93 85 8:48 /data /home/me/data rw shared:6 - ext4 /dev/sdd rw",
+    ].join("\n");
+    expect(aliasMounts(["/home/me", "/tmp", "/run/user/1000"], ["/home/me"], mountinfo)).toEqual([
+      "/mnt/wslg/distro/home/me", "/mnt/wslg/distro/tmp", "/mnt/wslg/run/user/1000", "/srv/project",
+    ]);
+    expect(aliasMounts(["/home/me"], ["/home/me", "/mnt/wslg/distro/home/me/work"], mountinfo)).toEqual(["/srv/project"]);
+  });
+
+  test("refuses a working directory inside a secret directory under home, outside a repository", () => {
+    const gitignore = { repoRoot: null, subpaths: [], literals: [], directories: [], helmSecretTemplates: [] };
+    const plan = buildAccessPlan({ config, home, group: null, gitignore, tamper });
+    expect(() => fileLayout({
+      config, home, cwd: path.join(home, ".ssh"), group: null, gitignore, tamper, plan, temporary: [], drives: [],
+      mountinfo: "", scanner: referenceScan,
+    })).toThrow(/working directory .* lies in .*\.ssh/);
+  });
+
+  test("pins a Git-ignored symlink instead of covering it", () => {
+    fs.symlinkSync("absent-target", path.join(repo, "local.conf.link"));
+    write(path.join(repo, ".gitignore"), "private-notes/\nlocal.conf\nnode_modules/\nlocal.conf.link\n");
+    try {
+      const found = layout();
+      expect(found.masks).not.toContain(path.join(repo, "local.conf.link"));
+      expect(found.pins).toContainEqual({ kind: "r", path: path.join(repo, "local.conf.link") });
+    } finally {
+      fs.unlinkSync(path.join(repo, "local.conf.link"));
+      write(path.join(repo, ".gitignore"), "private-notes/\nlocal.conf\nnode_modules/\n");
+    }
+  });
+
+  test("restores a secret exception inside a hidden secret directory", () => {
+    write(path.join(home, ".ssh/project/.env.example"));
+    try {
+      const ssh = layout().hidden.find((entry) => entry.path === path.join(home, ".ssh"))!;
+      expect(ssh.restore).toContain(path.join(home, ".ssh/project/.env.example"));
+    } finally {
+      fs.rmSync(path.join(home, ".ssh/project"), { recursive: true });
+    }
+  });
+
+  test("prunes no directory for a pattern without literals", () => {
+    const requests: ScanRequest[] = [];
+    config.secretPatterns.push("/secret_a/|/secret_b/");
+    try {
+      layout({ scanner: (request) => (requests.push(request), referenceScan(request)) });
+    } finally {
+      config.secretPatterns.pop();
+    }
+    expect(requests[0]!.pruning).not.toContain("/secret_a/|/secret_b/");
+  });
+
+  test("treats another launcher's placeholder as missing", () => {
+    const target = path.join(home, ".config/opencode/opencode.jsonc");
+    fs.symlinkSync(PLACEHOLDER_TARGET, target);
+    try {
+      const found = layout();
+      expect(found.placeholders).toContain(target);
+      expect(found.pins.map((entry) => entry.path)).not.toContain(target);
+    } finally {
+      fs.unlinkSync(target);
+    }
+  });
+
+  test("leaves the guard's cache directory out of the scan", () => {
+    const requests: ScanRequest[] = [];
+    layout({ scanner: (request) => (requests.push(request), referenceScan(request)) });
+    expect(requests[0]!.excluded).toContain(path.join(home, ".cache/opencode-secret-guard"));
   });
 });

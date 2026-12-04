@@ -213,6 +213,13 @@ test("secret denies survive cleanup confinement and report partial failure", asy
   expect(fs.readFileSync(path.join(root, "job/.env"), "utf8")).toBe("keep secret");
 });
 
+test("a protected symlink survives cleanup without blocking the rest", async () => {
+  fs.symlinkSync("absent", path.join(root, "job/.env"));
+  await expect((await tool()).execute({ paths: ["job"] }, context())).rejects.toThrow("may be partial");
+  expect(fs.readlinkSync(path.join(root, "job/.env"))).toBe("absent");
+  expect(fs.existsSync(path.join(root, "job/output"))).toBe(false);
+});
+
 test("cancellation during approval does not launch deletion", async () => {
   const controller = new AbortController();
   let asked = false;

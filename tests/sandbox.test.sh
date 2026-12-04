@@ -1142,6 +1142,63 @@ if [[ "$platform" == Linux ]]; then
   fi
 fi
 
+if [[ "$platform" == Linux ]]; then
+  echo "== the launcher mounts only what the scan found =="
+  # A directory renamed between the scan and the launch would carry its
+  # secret past every mask, so the launcher checks each entry's identity.
+  mkdir -p "$fixture/race"
+  printf '%s\n' "$SECRET" > "$fixture/race/id_rsa"
+  mapfile -t race_command < <(eval "$(<"$strict")")
+  mv -T "$fixture/race" "$fixture/race-moved"
+  race_output="$(cd "$fixture" && HOME="$fakehome" "${race_command[@]}" 'cat race-moved/id_rsa; echo ran' 2>&1)"
+  race_refused=no
+  if [[ "$race_output" == *"changed while the command was prepared"* && "$race_output" != *"$SECRET"* &&
+    "$race_output" != *ran* ]]; then race_refused=yes; fi
+  expect_true "a secret renamed after the scan makes the launcher refuse" test "$race_refused" = yes
+  expect_true "the refusal leaves nothing at the old path" test ! -e "$fixture/race"
+  rm -rf "$fixture/race-moved"
+
+  # The command cannot claim the quarantine name of a file it creates.
+  (cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" "$GUARD_SHELL" -c \
+    'printf QUARANTINED > opencode.json; now=$(date +%s); for k in 0 1 2 3; do : > "opencode.json.secret-guard-quarantine-$((now + k))"; done' \
+    >/dev/null 2>&1)
+  expect_true "a guessed quarantine name does not keep a created opencode.json in place" test ! -e "$fixture/opencode.json"
+  expect_true "the created opencode.json is kept aside" \
+    grep -qrs --include='opencode.json.secret-guard-quarantine-*' QUARANTINED "$fixture"
+  rm -f "$fixture"/opencode.json.secret-guard-quarantine-*
+
+  # No mount can cover a symlink, so an ignored one stays as it is.
+  ln -s absent "$fixture/.ignored-dangling"
+  printf '.ignored-dangling\n' >> "$fixture/.git/info/exclude"
+  expect_allowed "a dangling ignored symlink leaves commands working" 'test -L .ignored-dangling && cat README.md'
+  rm -f "$fixture/.ignored-dangling"
+  sed -i '/^\.ignored-dangling$/d' "$fixture/.git/info/exclude"
+
+  # WSLg mounts the root file system and the runtime directory a second time.
+  if [[ -d "/mnt/wslg/distro$fixture" ]]; then
+    expect_denied "a secret stays hidden at WSLg's second mount of the root" "cat /mnt/wslg/distro$fixture/.env"
+  else
+    printf '  skip  WSLg root alias: not mounted\n'
+  fi
+  wslg_bus="/mnt/wslg/run/user/$(id -u)/bus"
+  if [[ -S "$wslg_bus" ]]; then
+    expect_denied "the session bus stays hidden at WSLg's second mount" "test -S $wslg_bus && echo $SECRET"
+  else
+    printf '  skip  WSLg runtime alias: no session bus there\n'
+  fi
+
+  # Concurrent commands share the placeholders of missing protected paths.
+  concurrent_output="$scratch/concurrent"
+  for k in 1 2 3 4; do
+    (cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" "$GUARD_SHELL" -c 'sleep 0.5; cat README.md' \
+      > "$concurrent_output.$k" 2>&1) &
+  done
+  wait
+  expect_true "four concurrent commands all run" test "$(cat "$concurrent_output".* | grep -c "$PUBLIC")" -eq 4
+  expect_true "concurrent commands leave no placeholder behind" \
+    test -z "$(find "$fakehome" "$fixture" -lname /proc/secret-guard-placeholder 2>/dev/null)"
+fi
+
 # A command that does nothing changes nothing on the host. Directory
 # modification times are left out: bubblewrap adds and removes placeholders.
 host_snapshot() {

@@ -29,7 +29,7 @@ import { protectedNodes } from "./tamper.ts";
 export const LAUNCHER = fileURLToPath(new URL("../bin/secret-guard-launch", import.meta.url));
 
 /** Keep in sync with native/secret-guard-launch.c. */
-const SPEC_HEADER = "secret-guard-spec 1";
+const SPEC_HEADER = "secret-guard-spec 2";
 const MAX_SPEC_BYTES = 64 * 1024 * 1024;
 /** The file each hidden directory holds, explaining why it looks empty. */
 export const HIDDEN_MARKER = ".secret-guard-hidden";
@@ -152,10 +152,11 @@ export function scanLiterals(source: string): { literals: ScanLiteral[]; prefixC
   const literals: ScanLiteral[] = [];
   let run = "";
   let first = 0;
-  const flush = (last: number) => {
+  const flush = (last: number, repeated = false) => {
     if (run) {
       const starts = startAnchor && first === 0;
-      const ends = endAnchor && last === atoms.length - 1;
+      // A repeated last atom can match more copies of itself before the end.
+      const ends = endAnchor && last === atoms.length - 1 && !repeated;
       if (starts) literals.push({ kind: "starts", text: run });
       if (ends) literals.push({ kind: "ends", text: run });
       if (!starts && !ends) literals.push({ kind: "contains", text: run });
@@ -171,7 +172,7 @@ export function scanLiterals(source: string): { literals: ScanLiteral[]; prefixC
     if (!run) first = index;
     run += atom.text;
     if (atom.quantifier === "repeat") {
-      flush(index);
+      flush(index, true);
       first = index + 1;
     }
   }
@@ -196,6 +197,8 @@ export interface ScanResult {
   unreadable: string[];
   insensitive: string[];
   unknown: { path: string; magic: string }[];
+  /** "<device> <inode>" of each file and pruned directory, as the scan found it. */
+  identities?: Map<string, string>;
 }
 
 function encodeScanRequest(request: ScanRequest): Buffer {
@@ -222,20 +225,27 @@ export function scan(request: ScanRequest, launcher = LAUNCHER): ScanResult {
   if (result.status !== 0) {
     throw new Error(`secret-guard: cannot scan for secret files: ${result.stderr.toString().trim() || `exit status ${result.status}`}`);
   }
-  const found: ScanResult = { files: [], directories: [], pruned: [], unreadable: [], insensitive: [], unknown: [] };
+  const found: ScanResult = {
+    files: [], directories: [], pruned: [], unreadable: [], insensitive: [], unknown: [], identities: new Map(),
+  };
+  const identified = (value: string): string => {
+    const tab = value.indexOf("\t");
+    found.identities!.set(value.slice(tab + 1), value.slice(0, tab));
+    return value.slice(tab + 1);
+  };
   for (const record of result.stdout.toString("utf8").split("\0")) {
     if (!record) continue;
     const value = record.slice(1);
     switch (record[0]) {
       case "F":
       case "O":
-        found.files.push(value);
+        found.files.push(identified(value));
         break;
       case "D":
         found.directories.push(value);
         break;
       case "P":
-        found.pruned.push(value);
+        found.pruned.push(identified(value));
         break;
       case "H":
         found.unreadable.push(value);
@@ -257,7 +267,7 @@ export function scan(request: ScanRequest, launcher = LAUNCHER): ScanResult {
 
 // ---- the file layout -------------------------------------------------------
 
-export type HiddenReason = "ignored" | "secret" | "denied" | "unscanned" | "lookup" | "windows" | "socket";
+export type HiddenReason = "ignored" | "secret" | "denied" | "unscanned" | "lookup" | "windows" | "socket" | "alias";
 
 const MARKER_TEXT: Record<HiddenReason, string> = {
   ignored: "Git ignores this directory. The secret-guard sandbox shows it empty and read-only, so a guarded " +
@@ -273,6 +283,8 @@ const MARKER_TEXT: Record<HiddenReason, string> = {
   windows: "This is a Windows drive. secret-guard cannot scan it for secret files, so the sandbox shows it empty and " +
     "read-only. Copy what a command needs to a Linux file system, or use \"mode\": \"files-only\".",
   socket: "secret-guard hides the services listening here. A relaxation group may name a socket in \"allowSockets\".",
+  alias: "This is a second mount of files that secret-guard protects at their usual path, such as WSLg's " +
+    "/mnt/wslg/distro. The sandbox covers only the usual path, so it shows this one empty and read-only.",
 };
 
 /** An empty read-only directory mounted over `path`, with `restore` mounted back inside it. */
@@ -296,6 +308,8 @@ export interface FileLayout {
    * command created there instead.
    */
   watches: string[];
+  /** "<device> <inode>" of the masks and hidden directories the scan found. */
+  identities: Map<string, string>;
 }
 
 function lstat(target: string): fs.Stats | null {
@@ -340,13 +354,26 @@ export function allowlistedDescendants(root: string, allowed: Set<string>, budge
   return found;
 }
 
+/** Keep in sync with PLACEHOLDER_TARGET in native/secret-guard-launch.c. */
+export const PLACEHOLDER_TARGET = "/proc/secret-guard-placeholder";
+
+/** Whether `target` is a placeholder some launcher created and may remove at any time. */
+function isPlaceholder(target: string, stats: fs.Stats): boolean {
+  if (!stats.isSymbolicLink()) return false;
+  try {
+    return fs.readlinkSync(target) === PLACEHOLDER_TARGET;
+  } catch {
+    return false;
+  }
+}
+
 /** The first component of `target` that does not exist, or null when it exists or cannot be created. */
 export function firstMissing(target: string): string | null {
   let current = "/";
   for (const name of target.split("/").filter(Boolean)) {
     const next = path.join(current, name);
     const stats = lstat(next);
-    if (!stats) return lstat(current)?.isDirectory() ? next : null;
+    if (!stats || isPlaceholder(next, stats)) return lstat(current)?.isDirectory() ? next : null;
     if (!stats.isDirectory()) return null;
     current = next;
   }
@@ -388,6 +415,10 @@ export interface LayoutInput {
   temporary?: string[];
   /** Windows drive mounts; by default those of this host. */
   drives?: string[];
+  /** The mount table that reveals second mounts of protected trees; by default this host's. */
+  mountinfo?: string;
+  /** Directories of host service sockets, hidden at every mount of their file system. */
+  services?: string[];
   scanner?: (request: ScanRequest) => ScanResult;
 }
 
@@ -439,12 +470,15 @@ export function fileLayout(input: LayoutInput): FileLayout {
   for (const file of gitignore.literals) {
     const stats = lstat(file);
     if (stats?.isDirectory()) hideIgnored(file);
+    // A mount cannot cover a symlink; pinned, it keeps pointing where it did.
+    else if (stats?.isSymbolicLink() && !decide(file).read) pin(file, "r");
     else if (stats && !decide(file).read) masks.add(file);
   }
 
   for (const root of config.denyRoots.map(realpath)) {
     const stats = lstat(root);
     if (stats?.isDirectory()) hidden.push({ path: root, reason: "denied", restore: restoredInside(root) });
+    else if (stats?.isSymbolicLink()) pin(root, "r");
     else if (stats) masks.add(root);
   }
   for (const drive of input.drives ?? windowsDrives()) {
@@ -452,39 +486,56 @@ export function fileLayout(input: LayoutInput): FileLayout {
   }
 
   // Scan roots, without duplicates; a root inside another is skipped by the outer walk.
+  const workRoot = repoRoot ?? (isInside(canonicalCwd, canonicalHome) ? null : canonicalCwd);
   const candidates = [
-    repoRoot ?? (isInside(canonicalHome, canonicalCwd) ? null : canonicalCwd),
+    workRoot,
     canonicalHome,
     ...(input.temporary ?? temporaryDirectories(config)),
     ...hidden.flatMap((entry) => entry.restore.filter((restored) => lstat(restored)?.isDirectory())),
   ].filter((root): root is string => root !== null);
   const roots = [...new Set(candidates)].filter((root) => lstat(root)?.isDirectory());
+  // A second mount of a protected tree, such as WSLg's /mnt/wslg/distro, shows its files without the masks.
+  const trees = [...roots, ...config.denyRoots.map(realpath).filter((root) => lstat(root)), ...(input.services ?? [])];
+  for (const alias of aliasMounts(trees, [...roots, canonicalCwd], input.mountinfo ?? readMountinfo())) {
+    const stats = lstat(alias);
+    if (stats?.isDirectory()) hidden.push({ path: alias, reason: "alias", restore: [] });
+    else if (stats && !stats.isSymbolicLink()) masks.add(alias);
+  }
+  const cache = realpath(cacheDirectory());
   const excluded = new Set([
     ...config.scanExcludedRoots.map((root) => realpath(expandHome(root, home))),
+    // Pinned read-only as a whole below; other launchers' specifications come and go there.
+    cache,
     ...hidden.map((entry) => entry.path),
     ...roots.filter((root) => roots.some((outer) => outer !== root && isInside(root, outer))),
   ]);
 
   const nodes = protectedNodes(config, home);
-  const prefixClosed = config.secretPatterns.filter((pattern) => scanLiterals(pattern).prefixClosed);
+  // A pattern without literals would prune every directory the scan meets.
+  const prefixClosed = config.secretPatterns.filter((pattern) => {
+    const parsed = scanLiterals(pattern);
+    return parsed.prefixClosed && parsed.literals.length > 0;
+  });
   const pruning = prefixClosed.map((pattern) => new RegExp(pattern));
   const patterns = [...new Set([...config.secretPatterns, ...nodes.regexes])];
   const scanner = input.scanner ?? scan;
   const found = scanner({ roots, excluded: [...excluded], patterns, pruning: prefixClosed });
+  const identities = new Map(found.identities ?? []);
   // The scan prunes on literals alone. A directory no pruning pattern really
   // matches is scanned on its own; a root's own directory is never pruned.
   for (let pending = found.pruned; pending.length > 0;) {
-    const wrong = pending.filter((directory) => !pruning.some((pattern) => pattern.test(`${directory}/`)));
-    found.pruned = found.pruned.filter((directory) => !wrong.includes(directory));
-    if (wrong.length === 0) break;
+    const wrong = new Set(pending.filter((directory) => !pruning.some((pattern) => pattern.test(`${directory}/`))));
+    found.pruned = found.pruned.filter((directory) => !wrong.has(directory));
+    if (wrong.size === 0) break;
     found.directories.push(...wrong);
-    const more = scanner({ roots: wrong, excluded: [...excluded], patterns, pruning: prefixClosed });
+    const more = scanner({ roots: [...wrong], excluded: [...excluded], patterns, pruning: prefixClosed });
     found.files.push(...more.files);
     found.directories.push(...more.directories);
     found.pruned.push(...more.pruned);
     found.unreadable.push(...more.unreadable);
     found.insensitive.push(...more.insensitive);
     found.unknown.push(...more.unknown);
+    for (const [entry, identity] of more.identities ?? []) identities.set(entry, identity);
     pending = more.pruned;
   }
 
@@ -511,9 +562,18 @@ export function fileLayout(input: LayoutInput): FileLayout {
     if (covers(directory)) throw new Error(`secret-guard: cannot list ${directory}, so the Linux sandbox cannot tell which files in it are secret.`);
     hidden.push({ path: directory, reason: "unscanned", restore: [] });
   }
-  for (const directory of found.pruned) {
-    if (!beneath(directory).read) hidden.push({ path: directory, reason: "secret", restore: restoredInside(directory) });
+  const secretDirectories = found.pruned.filter((directory) => !beneath(directory).read);
+  // A secret exception beneath a hidden directory is bound back, as the policy
+  // order puts exceptions after the patterns.
+  const exceptions = secretDirectories.length > 0 && config.secretExceptions.length > 0
+    ? scanner({ roots: secretDirectories, excluded: [...excluded], patterns: config.secretExceptions, pruning: [] }).files
+      .filter((file) => decide(file).read)
+    : [];
+  for (const directory of secretDirectories) {
+    const restore = [...restoredInside(directory), ...exceptions.filter((file) => isInside(file, directory))];
+    hidden.push({ path: directory, reason: "secret", restore });
   }
+  if (workRoot && !beneath(workRoot).read) hidden.push({ path: workRoot, reason: "secret", restore: restoredInside(workRoot) });
   for (const directory of found.directories) {
     if (!decide(directory).write) pin(directory, "n");
   }
@@ -529,8 +589,8 @@ export function fileLayout(input: LayoutInput): FileLayout {
   const protect = (target: string, tree: boolean) => {
     if (decide(target).write) return;
     const stats = lstat(target);
-    if (!stats) {
-      const missing = firstMissing(target);
+    if (!stats || isPlaceholder(target, stats)) {
+      const missing = stats ? target : firstMissing(target);
       if (missing) placeholders.add(missing);
       return;
     }
@@ -539,7 +599,7 @@ export function fileLayout(input: LayoutInput): FileLayout {
   for (const target of tamper.literals) protect(target, false);
   for (const target of tamper.subpaths) protect(target, true);
   for (const target of nodes.literals) protect(target, false);
-  protect(realpath(cacheDirectory()), true);
+  protect(cache, true);
 
   const effective = effectiveHidden(hidden);
   if (concealed(canonicalCwd, effective)) {
@@ -558,6 +618,7 @@ export function fileLayout(input: LayoutInput): FileLayout {
       .sort(byDepth((entry) => entry.path)),
     placeholders: missing.filter((entry) => !repoRoot || !isInside(entry, repoRoot)),
     watches: missing.filter((entry) => repoRoot !== null && isInside(entry, repoRoot)),
+    identities,
   };
 }
 
@@ -567,25 +628,81 @@ export function temporaryDirectories(config: GuardConfig): string[] {
   return [...new Set(candidates.map(realpath))].filter((directory) => lstat(directory)?.isDirectory());
 }
 
+interface Mount {
+  device: string;
+  /** The directory of the file system that the mount shows. */
+  root: string;
+  mountPoint: string;
+  type: string;
+  source: string;
+  options: string;
+}
+
+function parseMountinfo(mountinfo: string): Mount[] {
+  const unescape = (field: string) => field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+  const mounts: Mount[] = [];
+  for (const line of mountinfo.split("\n")) {
+    const separator = line.indexOf(" - ");
+    if (separator < 0) continue;
+    const [, , device, root, mountPoint] = line.slice(0, separator).split(" ");
+    const [type, source, options] = line.slice(separator + 3).split(" ");
+    if (!device || !root || !mountPoint || !type) continue;
+    mounts.push({
+      device, root: unescape(root), mountPoint: unescape(mountPoint), type, source: unescape(source ?? ""), options: options ?? "",
+    });
+  }
+  return mounts;
+}
+
 /**
  * The Windows drives WSL mounts, such as /mnt/c, from a mountinfo table. The
  * scan cannot rely on their lookup semantics, and walking them on every
  * command would be slow, so they are hidden whole.
  */
 export function windowsDrives(mountinfo = readMountinfo()): string[] {
-  const unescape = (field: string) => field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
   const drives: string[] = [];
-  for (const line of mountinfo.split("\n")) {
-    const separator = line.indexOf(" - ");
-    if (separator < 0) continue;
-    const mountPoint = line.slice(0, separator).split(" ")[4];
-    const [type, source, options] = line.slice(separator + 3).split(" ");
-    if (!mountPoint || !type) continue;
-    const drvfs = type === "drvfs" || /(^|[;,])aname=drvfs([;,]|$)/.test(options ?? "");
-    const driveSource = /^[A-Za-z]:\\/.test(unescape(source ?? ""));
-    if (drvfs || (["9p", "virtiofs"].includes(type) && driveSource)) drives.push(unescape(mountPoint));
+  for (const { mountPoint, type, source, options } of parseMountinfo(mountinfo)) {
+    const drvfs = type === "drvfs" || /(^|[;,])aname=drvfs([;,]|$)/.test(options);
+    const driveSource = /^[A-Za-z]:\\/.test(source);
+    if (drvfs || (["9p", "virtiofs"].includes(type) && driveSource)) drives.push(mountPoint);
   }
   return drives.filter((drive) => !drives.some((outer) => outer !== drive && isInside(drive, outer))).sort();
+}
+
+/**
+ * Where else the mount table shows each of `trees`: another mount of the same
+ * file system that places the tree's files at another path. Masks apply to
+ * paths, so such a second view would show the files unmasked. A location
+ * that holds a path of `keep`, such as the working directory, is left alone.
+ */
+export function aliasMounts(trees: string[], keep: string[], mountinfo = readMountinfo()): string[] {
+  const mounts = parseMountinfo(mountinfo);
+  const aliases = new Set<string>();
+  for (const tree of trees) {
+    let own: Mount | undefined;
+    for (const mount of mounts) {
+      if (isInside(tree, mount.mountPoint) && (!own || depth(mount.mountPoint) >= depth(own.mountPoint))) own = mount;
+    }
+    if (!own) continue;
+    // The tree's directory within its file system.
+    const inner = path.join(own.root, path.relative(own.mountPoint, tree));
+    for (const mount of mounts) {
+      if (mount === own || mount.device !== own.device) continue;
+      let alias: string;
+      let usual: string;
+      if (isInside(inner, mount.root)) {
+        alias = path.join(mount.mountPoint, path.relative(mount.root, inner));
+        usual = tree;
+      } else if (isInside(mount.root, inner)) {
+        alias = mount.mountPoint;
+        usual = path.join(tree, path.relative(inner, mount.root));
+      } else {
+        continue;
+      }
+      if (alias !== usual && !keep.some((entry) => isInside(entry, alias))) aliases.add(alias);
+    }
+  }
+  return [...aliases].sort();
 }
 
 function readMountinfo(): string {
@@ -617,7 +734,8 @@ export function hiddenServices(environment: NodeJS.ProcessEnv, uid: number): { d
     ...new Set(entries.filter((entry): entry is string => !!entry && path.isAbsolute(entry)).map(realpath)),
   ].filter((entry) => {
     const stats = lstat(entry);
-    return stats !== null && stats.isDirectory() === directory;
+    // A dangling symlink, such as a stale $SSH_AUTH_SOCK, reaches no service.
+    return stats !== null && !stats.isSymbolicLink() && stats.isDirectory() === directory;
   });
   return { directories: existing(directories, true), files: existing(files, false) };
 }
@@ -634,7 +752,11 @@ export function allowedSockets(entries: string[], environment: NodeJS.ProcessEnv
       expanded = value + (reference[2] ?? "");
     }
     expanded = expandHome(expanded, home);
-    if (path.isAbsolute(expanded) && lstat(realpath(expanded))) found.push(realpath(expanded));
+    if (!path.isAbsolute(expanded)) continue;
+    const resolved = realpath(expanded);
+    // A symlink left after resolving dangles, and reaches no service.
+    const stats = lstat(resolved);
+    if (stats && !stats.isSymbolicLink()) found.push(resolved);
   }
   return found;
 }
@@ -646,7 +768,43 @@ interface Specification {
   placeholders: string[];
   watches: string[];
   pins: { kind: "n" | "r"; path: string }[];
+  /** The empty file that covers each mask. */
+  empty?: string;
+  /** Files to cover, each with the "<device> <inode>" the launcher expects there. */
+  masks: { path: string; identity: string }[];
+  /** Directories to hide under an empty one that holds `marker` and the `restore` entries. */
+  hidden: { path: string; identity: string; marker: string; restore: string[] }[];
   arguments: string[];
+}
+
+/** "<device> <inode>" of the entry at `target` now, or null when there is none. */
+function currentIdentity(target: string): string | null {
+  try {
+    const stats = fs.lstatSync(target, { bigint: true });
+    return `${stats.dev} ${stats.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+/** The mounts of a layout, with identities from the scan or, for entries it did not find, from now. */
+export function layoutMounts(layout: Pick<FileLayout, "masks" | "hidden" | "identities">, marker: (reason: HiddenReason) => string):
+  Pick<Specification, "masks" | "hidden"> {
+  const identity = (target: string) => layout.identities.get(target) ?? currentIdentity(target);
+  return {
+    masks: layout.masks.flatMap((file) => {
+      const found = identity(file);
+      return found ? [{ path: file, identity: found }] : [];
+    }),
+    hidden: layout.hidden.flatMap((entry) => {
+      const found = identity(entry.path);
+      if (!found) return [];
+      const inside = entry.restore.filter((restored) => restored !== entry.path && isInside(restored, entry.path));
+      // An entry inside another restored one comes back with it.
+      const restore = inside.filter((restored) => !inside.some((outer) => outer !== restored && isInside(restored, outer)));
+      return [{ path: entry.path, identity: found, marker: marker(entry.reason), restore }];
+    }),
+  };
 }
 
 /** Writes `content` to `target` unless it already holds exactly that. */
@@ -702,12 +860,22 @@ export function writeSpecification(specification: Specification, directory = cac
     `m${specification.mode}`,
     `L${path.join(directory, "placeholders.lock")}`,
     `G${path.join(directory, "placeholders")}`,
+    ...(specification.empty ? [`E${specification.empty}`] : []),
     ...specification.watches.map((entry) => `w${entry}`),
-    // The launcher pins in this order. A parent pinned after its child would
-    // copy the child's mount, so every parent comes first.
-    ...[...specification.placeholders.map((entry) => ({ kind: "l", path: entry })), ...specification.pins]
+    // The launcher mounts in this order. A parent pinned after its child would
+    // copy the child's mount, and a mask beneath a hidden directory belongs on
+    // the restored entry, so every parent comes first.
+    ...[
+      ...specification.placeholders.map((entry) => ({ path: entry, records: [`l${entry}`] })),
+      ...specification.pins.map((entry) => ({ path: entry.path, records: [`${entry.kind}${entry.path}`] })),
+      ...specification.masks.map((entry) => ({ path: entry.path, records: [`M${entry.identity} ${entry.path}`] })),
+      ...specification.hidden.map((entry) => ({
+        path: entry.path,
+        records: [`h${entry.identity} ${entry.path}`, `k${entry.marker}`, ...entry.restore.map((restored) => `b${restored}`)],
+      })),
+    ]
       .sort(byDepth((entry) => entry.path))
-      .map((entry) => `${entry.kind}${entry.path}`),
+      .flatMap((entry) => entry.records),
     ...specification.arguments.map((argument) => `a${argument}`),
   ];
   for (const record of records) {
@@ -727,43 +895,30 @@ export function writeSpecification(specification: Specification, directory = cac
 
 const ISOLATION = ["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session"];
 
-/** bubblewrap arguments that mount the layout on top of the host's file system. */
-export function layoutArguments(options: {
-  layout: FileLayout;
+/**
+ * bubblewrap arguments that hide host services. The launcher mounts the file
+ * layout itself, before bubblewrap starts, so each mount lands on the entry
+ * the scan found.
+ */
+export function serviceArguments(options: {
   services: { directories: string[]; files: string[] };
   sockets: string[];
   empty: string;
   marker: (reason: HiddenReason) => string;
 }): string[] {
-  const { layout, services, sockets, empty, marker } = options;
+  const { services, sockets, empty, marker } = options;
   const args: string[] = [];
-  const remount: string[] = [];
-  const restore = (target: string) => {
-    const stats = lstat(target);
-    if (stats?.isSymbolicLink()) args.push("--symlink", fs.readlinkSync(target), target);
-    else if (stats) args.push("--bind", target, target);
-  };
-  const hide = (entry: Hidden) => {
-    args.push("--tmpfs", entry.path, "--ro-bind", marker(entry.reason), path.join(entry.path, HIDDEN_MARKER));
-    for (const restored of entry.restore) restore(restored);
-    remount.push(entry.path);
-  };
-
   for (const directory of services.directories) {
-    hide({ path: directory, reason: "socket", restore: sockets.filter((socket) => isInside(socket, directory) && socket !== directory) });
+    args.push("--tmpfs", directory, "--ro-bind", marker("socket"), path.join(directory, HIDDEN_MARKER));
+    for (const socket of sockets) {
+      if (socket !== directory && isInside(socket, directory)) args.push("--bind", socket, socket);
+    }
   }
   for (const file of services.files) {
     if (sockets.includes(file) || services.directories.some((directory) => isInside(file, directory))) continue;
     args.push("--ro-bind", empty, file);
   }
-
-  type Step = { path: string; apply: () => void };
-  const steps: Step[] = [
-    ...layout.hidden.map((entry): Step => ({ path: entry.path, apply: () => hide(entry) })),
-    ...layout.masks.map((file): Step => ({ path: file, apply: () => args.push("--ro-bind", empty, file) })),
-  ];
-  for (const step of steps.sort(byDepth((entry) => entry.path))) step.apply();
-  for (const directory of remount) args.push("--remount-ro", directory);
+  for (const directory of services.directories) args.push("--remount-ro", directory);
   return args;
 }
 
@@ -795,50 +950,80 @@ export function shellSpecification(confinement: ShellConfinement, environment: N
   const directory = cacheDirectory();
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const plan = buildAccessPlan({ config, home, group, gitignore, tamper });
-  const layout = fileLayout({ config, home, cwd, group, gitignore, tamper, plan });
+  const services = hiddenServices(environment, process.getuid?.() ?? 0);
+  const layout = fileLayout({ config, home, cwd, group, gitignore, tamper, plan, services: services.directories });
   const relaxation = group ? config.relaxationGroups[group] : undefined;
+  const empty = emptyFile(directory);
+  const marker = (reason: HiddenReason) => markerFile(directory, reason);
   const args = [
     ...ISOLATION,
     "--share-net",
     "--bind", "/", "/",
     "--dev", "/dev",
     "--proc", "/proc",
-    ...layoutArguments({
-      layout,
-      services: hiddenServices(environment, process.getuid?.() ?? 0),
+    ...serviceArguments({
+      services,
       sockets: allowedSockets(relaxation?.allowSockets ?? [], environment, home),
-      empty: emptyFile(directory),
-      marker: (reason) => markerFile(directory, reason),
+      empty,
+      marker,
     }),
     "--chdir", realpath(cwd),
   ];
   return {
-    specification: { mode: "shell", placeholders: layout.placeholders, watches: layout.watches, pins: layout.pins, arguments: args },
+    specification: {
+      mode: "shell",
+      placeholders: layout.placeholders,
+      watches: layout.watches,
+      pins: layout.pins,
+      empty,
+      ...layoutMounts(layout, marker),
+      arguments: args,
+    },
     layout,
   };
 }
 
 /**
  * The deletion worker sees the host read-only, except the cleanup root. Each
- * approved entry the strict policy forbids changing, such as a secret file, is
- * mounted on itself, so the worker cannot remove it.
+ * approved entry the strict policy forbids changing becomes a mount, so the
+ * worker cannot remove it: a secret file is masked, a secret directory hidden,
+ * and any other entry, such as a symlink, pinned read-only.
  */
 export function deletionSpecification(confinement: DeletionConfinement): Specification {
   const { config, home, gitignore, tamper, entries, root } = confinement;
   const evaluate = accessEvaluator(buildAccessPlan({ config, home, group: null, gitignore, tamper }));
-  const protectedEntries = entries.filter((entry) => !evaluate(entry).write);
+  const directory = cacheDirectory();
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const hidden: Hidden[] = [];
+  const masks: string[] = [];
+  const pins: { kind: "r"; path: string }[] = [];
+  for (const entry of entries) {
+    const access = evaluate(entry);
+    const stats = lstat(entry);
+    if (!stats || (access.read && access.write)) continue;
+    if (stats.isSymbolicLink() || access.read) pins.push({ kind: "r", path: entry });
+    else if (stats.isDirectory()) hidden.push({ path: entry, reason: "secret", restore: [] });
+    else masks.push(entry);
+  }
+  const visible = (target: string) => !concealed(target, hidden);
+  const layout = {
+    hidden: effectiveHidden(hidden),
+    masks: masks.filter(visible),
+    identities: new Map<string, string>(),
+  };
   return {
     mode: "delete",
     placeholders: [],
     watches: [],
-    pins: [],
+    pins: pins.filter((entry) => visible(entry.path)),
+    empty: emptyFile(directory),
+    ...layoutMounts(layout, (reason) => markerFile(directory, reason)),
     arguments: [
       ...ISOLATION,
       "--ro-bind", "/", "/",
       "--dev", "/dev",
       "--proc", "/proc",
       "--bind", root, root,
-      ...protectedEntries.flatMap((entry) => ["--ro-bind", entry, entry]),
       "--chdir", root,
     ],
   };
