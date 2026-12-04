@@ -35,6 +35,8 @@ const MAX_SPEC_BYTES = 64 * 1024 * 1024;
 export const HIDDEN_MARKER = ".secret-guard-hidden";
 /** A specification the launcher never consumed is removed after this long. */
 const STALE_SPEC_MS = 24 * 60 * 60 * 1000;
+/** How many entries of ignored directories that lead to an allowed file are covered one by one. */
+const PARTIAL_COVER_LIMIT = 4096;
 
 // ---- the scan prefilter ----------------------------------------------------
 
@@ -459,12 +461,12 @@ export function fileLayout(input: LayoutInput): FileLayout {
   };
 
   const allowed = new Set(config.artifactAllowlist);
-  const budget = { directories: IGNORED_DIRECTORY_LIMIT };
+  const budget = { directories: IGNORED_DIRECTORY_LIMIT, covered: PARTIAL_COVER_LIMIT };
   /**
    * Hides an ignored directory with `restore` brought back inside it. A
    * restored file must stay replaceable by a rename, which needs its real
-   * parent, so each directory that leads to one stays in place, and only its
-   * other entries are covered.
+   * parent, so each directory that leads to one stays in place, pinned, and
+   * only its other entries are covered, as far as the budget allows.
    */
   const coverIgnored = (directory: string, restore: string[]) => {
     const leadsToFile = restore.some((entry) => isInside(entry, directory) && !lstat(entry)?.isDirectory());
@@ -474,10 +476,12 @@ export function fileLayout(input: LayoutInput): FileLayout {
     } catch {
       names = null;
     }
-    if (!names) {
+    if (!names || names.length > budget.covered) {
       hidden.push({ path: directory, reason: "ignored", restore });
       return;
     }
+    budget.covered -= names.length;
+    pin(directory, "n");
     const restored = new Set(restore);
     for (const name of names) {
       const child = path.join(directory, name);
@@ -531,9 +535,16 @@ export function fileLayout(input: LayoutInput): FileLayout {
   // A second mount of a protected tree, such as WSLg's /mnt/wslg/distro, shows its files without the masks.
   const trees = [...roots, ...config.denyRoots.map(realpath).filter((root) => lstat(root)), ...(input.services ?? [])];
   for (const alias of aliasMounts(trees, input.mountinfo ?? readMountinfo())) {
-    const stats = lstat(alias);
-    // A scan root reached through the alias, such as the working directory, is scanned at that path and stays.
+    // The repository's ignore list and protected paths would apply only at the alias, not at its usual path.
+    if (isInside(canonicalCwd, alias)) {
+      throw new Error(
+        `secret-guard: the working directory ${canonicalCwd} lies in ${alias}, a second mount of a tree the ` +
+          "Linux sandbox protects. Run the command from the path where that tree is usually mounted.",
+      );
+    }
+    // Another scan root, such as a temporary directory, is scanned at that path itself.
     if (roots.includes(alias)) continue;
+    const stats = lstat(alias);
     if (stats?.isDirectory()) hidden.push({ path: alias, reason: "alias", restore: roots.filter((root) => isInside(root, alias)) });
     else if (stats && !stats.isSymbolicLink()) masks.add(alias);
   }
@@ -653,6 +664,10 @@ export function fileLayout(input: LayoutInput): FileLayout {
   for (const target of nodes.literals) protect(target, false);
   protect(cache, true);
 
+  // The launcher reads its markers from the cache while it mounts.
+  for (const entry of hidden) {
+    if (entry.path !== cache && isInside(cache, entry.path)) entry.restore.push(cache);
+  }
   const effective = effectiveHidden(hidden);
   if (concealed(canonicalCwd, effective)) {
     const cover = effective.find((entry) => isInside(canonicalCwd, entry.path))!;
@@ -732,8 +747,9 @@ export function windowsDrives(mountinfo = readMountinfo()): string[] {
 /**
  * Where else the mount table shows each of `trees`: another mount of the same
  * file system that places the tree's files, or those of a mount beneath it,
- * at another path. Masks apply to paths, so such a second view would show the
- * files unmasked. A location inside a tree is covered by its own scan.
+ * at another path. Masks and the policy's path rules apply to paths, so such a
+ * second view would show the files unprotected, even inside a scanned tree. The
+ * source of a mount beneath a tree is left alone when a tree holds it.
  */
 export function aliasMounts(trees: string[], mountinfo = readMountinfo()): string[] {
   const mounts = parseMountinfo(mountinfo);
@@ -746,10 +762,10 @@ export function aliasMounts(trees: string[], mountinfo = readMountinfo()): strin
     if (!own) continue;
     // Each file system directory the tree shows, and where it shows it.
     const views = [
-      { mount: own, inner: path.join(own.root, path.relative(own.mountPoint, tree)), at: tree },
+      { mount: own, inner: path.join(own.root, path.relative(own.mountPoint, tree)), at: tree, beneath: false },
       ...mounts
         .filter((mount) => mount !== own && mount.mountPoint !== tree && isInside(mount.mountPoint, tree))
-        .map((mount) => ({ mount, inner: mount.root, at: mount.mountPoint })),
+        .map((mount) => ({ mount, inner: mount.root, at: mount.mountPoint, beneath: true })),
     ];
     for (const view of views) {
       for (const mount of mounts) {
@@ -759,13 +775,15 @@ export function aliasMounts(trees: string[], mountinfo = readMountinfo()): strin
         if (isInside(view.inner, mount.root)) {
           alias = path.join(mount.mountPoint, path.relative(mount.root, view.inner));
           usual = view.at;
+          // The source of a mount beneath the tree: within a tree, the rules apply at that path too.
+          if (view.beneath && trees.some((other) => isInside(alias, other))) continue;
         } else if (isInside(mount.root, view.inner)) {
           alias = mount.mountPoint;
           usual = path.join(view.at, path.relative(view.inner, mount.root));
         } else {
           continue;
         }
-        if (alias !== usual && !trees.some((other) => isInside(alias, other))) aliases.add(alias);
+        if (alias !== usual) aliases.add(alias);
       }
     }
   }
@@ -857,15 +875,16 @@ function currentIdentity(target: string): string | null {
 /** The mounts of a layout, with identities from the scan or, for entries it did not find, from now. */
 export function layoutMounts(layout: Pick<FileLayout, "masks" | "hidden" | "identities">, marker: (reason: HiddenReason) => string):
   Pick<Specification, "masks" | "hidden"> {
-  const identity = (target: string) => layout.identities.get(target) ?? currentIdentity(target);
+  // An entry gone since the layout found it may have moved to a name nothing covers.
+  const identity = (target: string) => {
+    const found = layout.identities.get(target) ?? currentIdentity(target);
+    if (!found) throw new Error(`secret-guard: a protected path changed while the command was prepared; retry: ${target}`);
+    return found;
+  };
   return {
-    masks: layout.masks.flatMap((file) => {
-      const found = identity(file);
-      return found ? [{ path: file, identity: found }] : [];
-    }),
-    hidden: layout.hidden.flatMap((entry) => {
+    masks: layout.masks.map((file) => ({ path: file, identity: identity(file) })),
+    hidden: layout.hidden.map((entry) => {
       const found = identity(entry.path);
-      if (!found) return [];
       const inside = new Set(entry.restore.filter((restored) => restored !== entry.path && isInside(restored, entry.path)));
       // An entry inside another restored one comes back with it.
       const outermost = (restored: string) => {
@@ -875,7 +894,7 @@ export function layoutMounts(layout: Pick<FileLayout, "masks" | "hidden" | "iden
         return true;
       };
       const restore = [...inside].filter(outermost).sort();
-      return [{ path: entry.path, identity: found, marker: marker(entry.reason), restore }];
+      return { path: entry.path, identity: found, marker: marker(entry.reason), restore };
     }),
   };
 }

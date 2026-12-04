@@ -285,10 +285,48 @@ describe("layout", () => {
       expect(found.masks).toEqual(expect.arrayContaining([path.join(notes, "a.md"), path.join(notes, "deep/other.md")]));
       expect(found.masks).not.toContain(path.join(notes, "deep/coverage.out"));
       expect(found.masks).toContain(path.join(notes, "node_modules/pkg/.env"));
+      // Pinned, so that no command can rename them to a name Git does not ignore.
+      expect(found.pins).toContainEqual({ kind: "n", path: notes });
+      expect(found.pins).toContainEqual({ kind: "n", path: path.join(notes, "deep") });
     } finally {
       fs.rmSync(path.join(repo, "private-notes/deep"), { recursive: true });
       fs.rmSync(path.join(repo, "private-notes/drafts"), { recursive: true });
     }
+  });
+
+  test("hides an ignored directory whole when it has more entries than the budget covers one by one", () => {
+    const many = path.join(repo, "private-notes/many");
+    fs.mkdirSync(many, { recursive: true });
+    for (let index = 0; index <= 4096; index++) fs.writeFileSync(path.join(many, `f${index}`), "");
+    write(path.join(many, "coverage.out"));
+    try {
+      const found = layout();
+      expect(found.hidden).toContainEqual({ path: many, reason: "ignored", restore: [path.join(many, "coverage.out")] });
+      expect(found.masks.filter((entry) => entry.startsWith(`${many}/`))).toEqual([]);
+    } finally {
+      fs.rmSync(many, { recursive: true });
+    }
+  });
+
+  test("keeps the guard's cache visible inside a hidden directory", () => {
+    // The resolver creates the cache before it computes the layout.
+    fs.mkdirSync(path.join(home, ".cache/opencode-secret-guard"), { recursive: true });
+    const denied = validateConfig({ ...rawPolicy, denyRoots: ["~/.cache"], writeProtectedRoots: [] }, "test", home);
+    const gitignore = gitignoreRules(denied.tools.git, repo, denied.artifactAllowlist, 0);
+    const plan = buildAccessPlan({ config: denied, home, group: null, gitignore, tamper });
+    const found = fileLayout({
+      config: denied, home, cwd: repo, group: null, gitignore, tamper, plan, temporary: [], drives: [], mountinfo: "",
+      scanner: referenceScan,
+    });
+    const cache = path.join(home, ".cache/opencode-secret-guard");
+    expect(found.hidden.find((entry) => entry.path === path.join(home, ".cache"))?.restore).toContain(cache);
+    expect(found.pins).toContainEqual({ kind: "r", path: cache });
+  });
+
+  test("refuses a layout whose entry has gone since it was found", () => {
+    const gone = path.join(fixture, "gone.txt");
+    expect(() => layoutMounts({ masks: [gone], hidden: [], identities: new Map() }, () => "/marker"))
+      .toThrow(/changed while the command was prepared; retry/);
   });
 
   test("refuses a working directory the layout hides", () => {
@@ -489,14 +527,15 @@ describe("layout", () => {
       "93 85 8:48 /data /home/me/data rw shared:6 - ext4 /dev/sdd rw",
       "94 85 0:90 /persist/ssh /home/me/.ssh rw shared:7 - tmpfs none rw",
       "95 85 0:90 / /mnt rw shared:8 - tmpfs none rw",
+      "96 85 8:48 /home/me/.config/opencode /home/me/config-view rw shared:9 - ext4 /dev/sdd rw",
     ].join("\n");
     expect(aliasMounts(["/home/me", "/tmp", "/run/user/1000"], mountinfo)).toEqual([
-      "/data", "/mnt/persist/ssh", "/mnt/wslg/distro/data", "/mnt/wslg/distro/home/me", "/mnt/wslg/distro/tmp",
-      "/mnt/wslg/run/user/1000", "/srv/project",
+      "/data", "/home/me/config-view", "/mnt/persist/ssh", "/mnt/wslg/distro/data", "/mnt/wslg/distro/home/me",
+      "/mnt/wslg/distro/home/me/.config/opencode", "/mnt/wslg/distro/tmp", "/mnt/wslg/run/user/1000", "/srv/project",
     ]);
   });
 
-  test("hides a second mount that holds the working directory, except the working directory", () => {
+  test("refuses a working directory reached through a second mount of a protected tree", () => {
     const alias = path.join(fixture, "alias");
     const cwd = path.join(alias, home, "work");
     fs.mkdirSync(cwd, { recursive: true });
@@ -507,10 +546,9 @@ describe("layout", () => {
     const gitignore = { repoRoot: null, subpaths: [], literals: [], directories: [], helmSecretTemplates: [] };
     const plan = buildAccessPlan({ config, home, group: null, gitignore, tamper });
     try {
-      const found = fileLayout({
+      expect(() => fileLayout({
         config, home, cwd, group: null, gitignore, tamper, plan, temporary: [], drives: [], mountinfo, scanner: referenceScan,
-      });
-      expect(found.hidden).toContainEqual({ path: path.join(alias, home), reason: "alias", restore: [cwd] });
+      })).toThrow(/lies in .*, a second mount of a tree the Linux sandbox protects/);
     } finally {
       fs.rmSync(alias, { recursive: true });
     }
