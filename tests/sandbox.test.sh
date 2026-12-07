@@ -60,6 +60,14 @@ recipe() {
   eval "$(<"$recipe_file")" > /dev/null
 }
 
+# Sets the array `sandbox` to the words of a freshly generated sandbox
+# command. $1 the recipe file. macOS's /bin/bash 3.2 has no mapfile.
+resolve_sandbox() {
+  local word
+  sandbox=()
+  while IFS= read -r word; do sandbox+=("$word"); done < <(eval "$(<"$1")")
+}
+
 # Runs a command string under a freshly generated sandbox command, as the
 # guarded shell does. $1 the recipe file, $2 the command; the remaining
 # arguments become its positional parameters.
@@ -67,7 +75,7 @@ confine() {
   local recipe_file="$1" command="$2"
   local -a sandbox=()
   shift 2
-  mapfile -t sandbox < <(eval "$(<"$recipe_file")")
+  resolve_sandbox "$recipe_file"
   if ((${#sandbox[@]} == 0)); then
     echo "FATAL: $recipe_file printed no sandbox command" >&2
     return 125
@@ -1143,7 +1151,8 @@ if [[ "$platform" == Linux ]]; then
   # secret past every mask, so the launcher checks each entry's identity.
   mkdir -p "$fixture/race"
   printf '%s\n' "$SECRET" > "$fixture/race/id_rsa"
-  mapfile -t race_command < <(eval "$(<"$strict")")
+  resolve_sandbox "$strict"
+  race_command=("${sandbox[@]}")
   mv -T "$fixture/race" "$fixture/race-moved"
   race_output="$(cd "$fixture" && HOME="$fakehome" "${race_command[@]}" 'cat race-moved/id_rsa; echo ran' 2>&1)"
   race_refused=no
@@ -1154,7 +1163,8 @@ if [[ "$platform" == Linux ]]; then
   rm -rf "$fixture/race-moved"
 
   # A watched path that exists at launch is the user's, so the launch refuses and moves nothing.
-  mapfile -t watch_command < <(eval "$(<"$strict")")
+  resolve_sandbox "$strict"
+  watch_command=("${sandbox[@]}")
   printf user > "$fixture/opencode.json"
   watch_output="$(cd "$fixture" && HOME="$fakehome" "${watch_command[@]}" 'echo ran' 2>&1)"
   watch_refused=no
