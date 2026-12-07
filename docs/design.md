@@ -536,6 +536,9 @@ the probe fails there until `kernel.apparmor_restrict_unprivileged_userns` is
 - A checkout on a case-insensitive, unknown or unlistable file system is
   refused.
 - A setuid binary runs without gaining privilege. macOS refuses to run it.
+- `cleanup_temp` deletes the ordinary contents of a directory whose own name
+  matches a secret pattern, such as `.env/`, and keeps the directory. macOS
+  keeps the directory and its contents.
 
 ### Measurements
 
@@ -1056,7 +1059,9 @@ mounts the host read-only and binds only the cleanup root writable. Each
 approved entry the strict policy forbids changing becomes a mount, so the
 worker cannot remove it: a secret file is masked, a directory keeps its own
 node in place while its approved contents go, and any other entry, such as a
-symlink, is pinned read-only. A delete-only
+symlink, is pinned read-only. On macOS, the profile denies reading a directory
+whose own name matches a secret pattern, such as `.env/`, so the worker cannot
+open it, and its contents stay too. A delete-only
 seccomp filter blocks everything but deletion, as described in
 [Isolation beyond files](#isolation-beyond-files).
 
