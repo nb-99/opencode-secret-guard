@@ -52,6 +52,7 @@ pkgs.writeShellApplication {
     fi
 
     bun test "$REPO_ROOT"/tests/*.test.ts "$REPO_ROOT/tests/cleanup.integration.ts"
-    bash "$REPO_ROOT/tests/sandbox.test.sh"
+    # The host's bash may be too old, such as macOS's 3.2.
+    ${pkgs.lib.getExe pkgs.bash} "$REPO_ROOT/tests/sandbox.test.sh"
   '';
 }
