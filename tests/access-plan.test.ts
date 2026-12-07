@@ -5,11 +5,13 @@
 import { describe, expect, test } from "bun:test";
 import { accessEvaluator, buildAccessPlan, evaluateAccess } from "../src/access-plan.ts";
 import type { GitignoreRules } from "../src/gitignore.ts";
+import { realpath } from "../src/paths.ts";
 import { validateConfig } from "../src/policy.ts";
 import defaultPolicy from "../policy/default.json";
 
-const home = "/home/example";
-const repo = "/home/example/repo";
+// The plan canonicalizes its roots, and macOS resolves /home to /System/Volumes/Data/home.
+const home = realpath("/home/example");
+const repo = `${home}/repo`;
 const config = validateConfig(
   { ...defaultPolicy, denyRoots: ["~/.config/secrets"], exemptRoots: ["~/repo/vault"], writeProtectedRoots: [] },
   "test",
