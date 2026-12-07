@@ -1,0 +1,21 @@
+nix/integration.nix
+  s_135539e2813889::t_27ced3a4255587 55-56
+tests/sandbox.test.sh
+  s_135539e2813889::t_27ced3a4255587 63-70,78,1154-1155,1166-1167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "26de1c2d0447579c5321b29b12d1f029b12fbaaf",
+  "prompts": {},
+  "sessions": {
+    "s_135539e2813889": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dbf340976ffegIlGQ4gj8mlR2d",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
