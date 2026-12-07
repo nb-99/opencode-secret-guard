@@ -214,13 +214,14 @@ test("secret denies survive cleanup confinement and report partial failure", asy
   expect(fs.readFileSync(path.join(root, "job/.env"), "utf8")).toBe("keep secret");
 });
 
-test("a directory only its own name protects keeps its node, and its ordinary files go", async () => {
+test("a directory only its own name protects keeps its node; its ordinary files go on Linux only", async () => {
   fs.mkdirSync(path.join(root, "job/.env"));
   fs.writeFileSync(path.join(root, "job/.env/output"), "ordinary");
   await expect((await tool()).execute({ paths: ["job"] }, context())).rejects
     .toThrow(process.platform === "linux" ? /may be partial[\s\S]*\.env: protected by the policy/ : /may be partial/);
   expect(fs.existsSync(path.join(root, "job/.env"))).toBe(true);
-  expect(fs.existsSync(path.join(root, "job/.env/output"))).toBe(false);
+  // macOS denies reading the directory itself, so the worker cannot open it to delete its contents.
+  expect(fs.existsSync(path.join(root, "job/.env/output"))).toBe(process.platform !== "linux");
 });
 
 test("a protected symlink survives cleanup without blocking the rest", async () => {
