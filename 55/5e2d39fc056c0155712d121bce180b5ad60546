@@ -1,0 +1,22 @@
+tests/cleanup.integration.ts
+  s_135539e2813889::t_67ae9645602e22 217,223-224
+docs/design.md
+  s_135539e2813889::t_f097f62d4c0fbd 1062-1064
+  s_135539e2813889::t_8a302f6d73ed5f 539-541
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "555e2d39fc056c0155712d121bce180b5ad60546",
+  "prompts": {},
+  "sessions": {
+    "s_135539e2813889": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dbf340976ffegIlGQ4gj8mlR2d",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
