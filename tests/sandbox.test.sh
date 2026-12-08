@@ -1191,6 +1191,34 @@ if [[ "$platform" == Linux ]]; then
     grep -qrs --include='opencode.json.secret-guard-quarantine-*' QUARANTINED "$fixture"
   rm -f "$fixture"/opencode.json.secret-guard-quarantine-*
 
+  # Nor can it keep the file in place by making its directory unwritable.
+  (cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" "$GUARD_SHELL" -c \
+    'printf QUARANTINED > opencode.json && chmod a-w .' >/dev/null 2>&1)
+  expect_true "an unwritable directory does not keep a created opencode.json in place" test ! -e "$fixture/opencode.json"
+  expect_true "the directory gets its mode back" test ! -w "$fixture"
+  chmod u+w "$fixture"
+  rm -f "$fixture"/opencode.json.secret-guard-quarantine-*
+
+  # Another command's placeholder at a watched path, as when ~/.config/opencode
+  # is the checkout, does not stop this command, and stays a placeholder.
+  ln -s /proc/secret-guard-placeholder "$fixture/opencode.json"
+  placeholder_output="$(cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" "$GUARD_SHELL" -c \
+    'rm -f opencode.json; printf TAMPER > opencode.json; echo ran' 2>&1)"
+  expect_true "a command runs beside another command's placeholder at a watched path" \
+    test "${placeholder_output##*$'\n'}" = ran
+  expect_true "the command cannot replace that placeholder" test ! -f "$fixture/opencode.json"
+  expect_true "the last command removes the placeholder" test ! -L "$fixture/opencode.json"
+  rm -f "$fixture/opencode.json"
+
+  # An ignored directory that covers nothing, such as one of test reports, can be removed.
+  printf '/reports/\n' >> "$fixture/.git/info/exclude"
+  mkdir -p "$fixture/reports"
+  printf x > "$fixture/reports/junit.xml"
+  expect_allowed "an ignored directory holding only allowlisted files can be removed" \
+    'rm -rf reports && test ! -e reports && cat README.md'
+  rm -rf "$fixture/reports"
+  sed -i '/^\/reports\/$/d' "$fixture/.git/info/exclude"
+
   # No mount can cover a symlink, so an ignored one stays as it is.
   ln -s absent "$fixture/.ignored-dangling"
   printf '.ignored-dangling\n' >> "$fixture/.git/info/exclude"
@@ -1221,6 +1249,40 @@ if [[ "$platform" == Linux ]]; then
   expect_unwritable "a dependency restored inside an ignored .opencode" "$fixture/.opencode/node_modules/pkg/index.js" \
     'printf TAMPER >> .opencode/node_modules/pkg/index.js'
   cp "$scratch/exclude" "$fixture/.git/info/exclude"
+
+  # A bind mount within the scan roots shows its files at two paths, and the
+  # rules follow the files to both. Bind mounts need a mount namespace of their
+  # own, entered as root and left again for this user's IDs.
+  if unshare -Urm unshare -U --map-user="$(id -u)" --map-group="$(id -g)" true 2>/dev/null; then
+    mkdir -p "$scratch/persist-ssh" "$scratch/dotfiles-opencode"
+    printf '%s\n' "$SECRET" > "$scratch/persist-ssh/github_work"
+    printf '{}' > "$scratch/dotfiles-opencode/opencode.json"
+    cat > "$scratch/bind.sh" <<'EOF'
+mount --bind "$scratch/persist-ssh" "$fakehome/.ssh" &&
+  mount --bind "$scratch/dotfiles-opencode" "$XDG_CONFIG_HOME/opencode" &&
+  cd "$fixture" &&
+  exec unshare -U --map-user="$outer_uid" --map-group="$outer_gid" "$GUARD_SHELL" -c '
+    cat "$HOME/.ssh/github_work" "$HOME/../persist-ssh/github_work"
+    printf TAMPER > "$HOME/../dotfiles-opencode/opencode.json"; echo "source write $?"
+    cat README.md'
+EOF
+    bind_output="$(
+      export scratch fakehome fixture GUARD_SHELL outer_uid outer_gid
+      outer_uid="$(id -u)" outer_gid="$(id -g)"
+      HOME="$fakehome" PATH="$fakebin:$PATH" unshare -Urm bash "$scratch/bind.sh" 2>&1
+    )"
+    bind_ok=no
+    if [[ "$bind_output" != *"$SECRET"* && "$bind_output" == *"source write 1"* && "$bind_output" == *"$PUBLIC"* ]]; then
+      bind_ok=yes
+    fi
+    expect_true "a key stays hidden at both ends of a bind mount of ~/.ssh" test "$bind_ok" = yes
+    expect_true "OpenCode's configuration stays unwritable at the source of its bind mount" \
+      test "$(cat "$scratch/dotfiles-opencode/opencode.json")" = '{}'
+    [[ "$bind_ok" == yes ]] || printf '        %s\n' "$bind_output"
+    rm -rf "$scratch/persist-ssh" "$scratch/dotfiles-opencode" "$scratch/bind.sh"
+  else
+    printf '  skip  bind mounts within the scan roots: cannot create a mount namespace\n'
+  fi
 
   # WSLg mounts the root file system and the runtime directory a second time.
   if [[ -d "/mnt/wslg/distro$fixture" ]]; then

@@ -1255,6 +1255,63 @@ static void start_sandbox(const struct spec *spec, char **program) {
 /* ---- the parent --------------------------------------------------------- */
 
 /*
+ * Renames `name` in `parent` to a random name beside it, which `target`
+ * receives. The command could have created a predictable name first.
+ */
+static int rename_aside(int parent, const char *name, char *target, size_t size) {
+    int renamed = -1;
+    for (int attempt = 0; attempt < 8 && renamed != 0; attempt++) {
+        unsigned char random[8];
+        if (getrandom(random, sizeof random, 0) != (ssize_t)sizeof random) return -1;
+        int length = snprintf(target, size, "%s.secret-guard-quarantine-%lld-%02x%02x%02x%02x%02x%02x%02x%02x", name,
+                              (long long)time(NULL), random[0], random[1], random[2], random[3], random[4], random[5],
+                              random[6], random[7]);
+        if (length < 0 || (size_t)length >= size) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        renamed = renameat2(parent, name, parent, target, RENAME_NOREPLACE);
+        if (renamed != 0 && errno != EEXIST) return -1;
+    }
+    return renamed;
+}
+
+/*
+ * Moves a watched path aside. The command may have made its directory
+ * unwritable to keep it in place, so the directory is made writable for the
+ * rename and then gets its mode back.
+ */
+static int move_aside(const char *path, char *target, size_t size) {
+    const char *slash = strrchr(path, '/');
+    char directory[PATH_MAX];
+    size_t length = slash == path ? 1 : (size_t)(slash - path);
+    if (!slash || length >= sizeof directory) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(directory, path, length);
+    directory[length] = '\0';
+    int parent = open(directory, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent < 0) return -1;
+    int renamed = rename_aside(parent, slash + 1, target, size);
+    struct stat info;
+    char self[64];
+    snprintf(self, sizeof self, "/proc/self/fd/%d", parent);
+    if (renamed != 0 && (errno == EACCES || errno == EPERM) && fstat(parent, &info) == 0 &&
+        chmod(self, (info.st_mode & 07777) | S_IWUSR | S_IXUSR) == 0) {
+        renamed = rename_aside(parent, slash + 1, target, size);
+        int saved = errno;
+        if (chmod(self, info.st_mode & 07777) != 0)
+            fprintf(stderr, "secret-guard: cannot restore the mode of %s: %s\n", directory, strerror(errno));
+        errno = saved;
+    }
+    int saved = errno;
+    close(parent);
+    errno = saved;
+    return renamed;
+}
+
+/*
  * A missing protected path inside the checkout gets no placeholder, which Git
  * would list. Once the sandbox has exited, no process of the command is left,
  * so whatever now exists there was created during the command. It is moved
@@ -1266,29 +1323,14 @@ static int quarantine(const struct spec *spec) {
         const struct item *item = &spec->items[index];
         struct stat info;
         if (item->kind != 'w' || lstat(item->path, &info) != 0) continue;
-        /* The command could have created a predictable name first, so the name is random. */
-        char target[PATH_MAX];
-        int length = -1, renamed = -1;
-        for (int attempt = 0; attempt < 8 && renamed != 0; attempt++) {
-            unsigned char random[8];
-            if (getrandom(random, sizeof random, 0) != (ssize_t)sizeof random) break;
-            length = snprintf(target, sizeof target, "%s.secret-guard-quarantine-%lld-%02x%02x%02x%02x%02x%02x%02x%02x",
-                              item->path, (long long)time(NULL), random[0], random[1], random[2], random[3],
-                              random[4], random[5], random[6], random[7]);
-            if (length < 0 || (size_t)length >= sizeof target) {
-                errno = ENAMETOOLONG;
-                break;
-            }
-            renamed = renameat2(AT_FDCWD, item->path, AT_FDCWD, target, RENAME_NOREPLACE);
-            if (renamed != 0 && errno != EEXIST) break;
-        }
-        if (renamed != 0) {
+        char target[NAME_MAX + 1];
+        if (move_aside(item->path, target, sizeof target) != 0) {
             fprintf(stderr, "secret-guard: the command created %s, which OpenCode loads at its next start, and it "
                             "could not be moved aside: %s. Remove it before you restart OpenCode.\n",
                     item->path, strerror(errno));
         } else {
             fprintf(stderr, "secret-guard: the command created %s, which OpenCode loads at its next start. "
-                            "It was moved to %s.\n", item->path, target);
+                            "It was moved to %s beside it.\n", item->path, target);
         }
         moved = 1;
     }
@@ -1316,11 +1358,25 @@ static int launch(const char *file, int deletion, char **program) {
     held_lock = lock, held_registry = registry, lock_owner = getpid();
     for (size_t index = 0; index < spec.item_count; index++)
         if (spec.items[index].kind == 'l') create_placeholder(&spec.items[index], registry);
-    /* Whatever exists at a watched path afterwards must then be the command's. */
+    /*
+     * Anything at a watched path after the command was then created while it
+     * ran, almost always by the command itself.
+     */
     for (size_t index = 0; index < spec.item_count; index++) {
+        struct item *item = &spec.items[index];
         struct stat info;
-        if (spec.items[index].kind == 'w' && lstat(spec.items[index].path, &info) == 0)
-            refuse("a protected path appeared while the command was prepared; retry", spec.items[index].path);
+        if (item->kind != 'w' || lstat(item->path, &info) != 0) continue;
+        /*
+         * Another command's placeholder, such as one for a file in
+         * ~/.config/opencode while that directory is this checkout, stays
+         * there while that command runs. It is kept as this command's too.
+         */
+        if (S_ISLNK(info.st_mode) && is_placeholder(item->path)) {
+            item->kind = 'l';
+            create_placeholder(item, registry);
+            continue;
+        }
+        refuse("a protected path appeared while the command was prepared; retry", item->path);
     }
 
     int report[2];
