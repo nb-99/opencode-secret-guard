@@ -410,16 +410,37 @@ hosts.
 
 **Placeholders.** A missing protected path, such as `~/.aws/credentials` or
 `~/.config/opencode/opencode.json`, must stay missing, so the mount layout
-needs an entry to mount on. Outside the repository, the launcher creates a
-placeholder at the first missing component. The placeholder is a symlink to
+needs an entry to mount on. Protected paths are the tamper targets and the
+fixed credential paths in the home directory. A secret pattern names such a
+path when it starts with `/`, contains only literal characters and at most
+one group of literal alternatives, ends with `$` or `/`, and names a dot-file
+or dot-directory: `/\.docker/config\.json$` names `~/.docker/config.json`, and
+`/\.(aws|azure)/` names `~/.aws` and `~/.azure`. Tools outside the sandbox
+write credentials there, so a command must not plant a symlink there that
+leads them elsewhere. A pattern such as `/id_rsa$` or `\.pem$` names no fixed
+path, and a command may create such a file wherever its directory is
+writable. A relaxation group's `allowPaths` entry gets no placeholder for its
+own commands. Outside the repository, the launcher creates a placeholder at
+the first missing component. The placeholder is a symlink to
 `/proc/secret-guard-placeholder`, a target that never exists, and is pinned
-read-only. Other programs on the host can see it while the command runs. The
-launcher records every placeholder in a registry in the cache directory,
+read-only. Other programs on the host can see it while the command runs, and
+a tool that tries to create the path then fails. The launcher records every
+placeholder in a registry in the cache directory,
 guarded by a file lock. The last launcher to finish removes them. If a
 launcher is killed before its cleanup, the next one that finishes removes its
 placeholders. The ADR proposed mounting `/dev/null` on the missing path
 instead. bubblewrap would then create that path on the host and leave it there
 after the command, so the placeholder exists only for the command's duration.
+
+A command could take search or write permission away from a directory it may
+change, such as `~/.config/opencode` or `~/.docker`. The resolver could then
+not check the protected path beneath it, or the launcher could not create the
+placeholder, and the next command could restore the permission and create the
+path. So when a directory the user owns keeps a protected path from being
+checked or protected, the command is refused. The refusal names the directory
+and the remedy, such as `chmod u+rx ~/.config/opencode`, to run from the
+user's own terminal. A directory another user owns is skipped, because no
+command can change it either.
 
 **Watches.** Inside the repository, a placeholder would show up in
 `git status`. A missing protected path there, such as `<repo>/.opencode`, is
@@ -445,6 +466,11 @@ placeholder for one command and a watch for another, for example when
 placeholder as its own and pins it. If the launcher itself is killed with
 `SIGKILL`, nothing is quarantined: the created path stays, and the next
 command still treats it as protected.
+
+A zsh startup file, `~/.zshenv` or `$ZDOTDIR/.zshenv`, gets a placeholder even
+inside the repository. A shell the user starts outside the sandbox while the
+command runs would read a startup file the command created before the
+launcher could move it aside.
 
 ### Scan
 
@@ -481,6 +507,10 @@ the sandbox through `systemd-run --user`. The resolver reads
 `/proc/self/mountinfo` and finds, for each scan root, `denyRoots` entry and
 hidden service directory, every other mount of the same device that shows
 it or a mount beneath it. The two paths are the usual path and the alias.
+It also looks up the tamper targets and the service sockets that lie outside
+the hidden service directories. An alias of a tamper target, such as a tool
+directory on `PATH` bound from `/srv/tools`, is pinned read-only. An alias of
+a service socket is masked.
 
 - **Both paths inside the scan roots,** such as `~/.ssh` bind-mounted from
   `~/persist/ssh`, or `~/work` from `~/data/work`. The policy's path rules
@@ -528,13 +558,20 @@ either, since they live on the hidden drive.
   extended attributes.
 - **Host services.** Unix sockets on the file system reach services outside
   the sandbox. The layout hides `/run/user/$UID` (the user's systemd, D-Bus
-  session bus, keyring, GnuPG agent and Wayland), the system bus, the Docker,
-  Podman, containerd and snapd sockets, `$DOCKER_HOST` and the SSH agent. A
-  relaxation group's `allowSockets` binds a socket back for its own commands.
+  session bus, keyring, GnuPG agent, Wayland, and the sockets of Rex and
+  zellij), the system bus, the Docker, Podman, containerd and snapd sockets,
+  `$DOCKER_HOST` and the SSH agent. It also hides the terminal multiplexers'
+  sockets, whose servers run any command they are sent outside the sandbox:
+  `${TMUX_TMPDIR:-/tmp}/tmux-$UID`, the socket `$TMUX` names, and screen's
+  `$SCREENDIR`, `/run/screen/S-$USER`, `/tmp/screens/S-$USER` and `~/.screen`.
+  A relaxation group's `allowSockets` binds a socket back for its own commands.
   The default `ssh` group keeps `$SSH_AUTH_SOCK` and
-  `$XDG_RUNTIME_DIR/gnupg`. Landlock ABI 6 (Linux 6.12) also scopes abstract
-  Unix sockets to the sandbox. On older kernels, abstract sockets in the
-  shared network namespace stay reachable.
+  `$XDG_RUNTIME_DIR/gnupg`. No default group opens a multiplexer: access to
+  its socket equals running unsandboxed. The README shows a group for tmux and
+  Rex that OpenCode's `ask` permission guards. A socket elsewhere, such as one
+  a program creates under `/tmp`, stays reachable. Landlock ABI 6 (Linux 6.12)
+  also scopes abstract Unix sockets to the sandbox. On older kernels, abstract
+  sockets in the shared network namespace stay reachable.
 - **WSL2.** Windows interop runs a Windows program through a socket under
   `/run/WSL` or the one `WSL_INTEROP` names. The layout hides `/run/WSL`, the
   launcher unsets `WSL_INTEROP`, and the filter denies `AF_VSOCK`. Each of the
@@ -561,8 +598,9 @@ the probe fails there until `kernel.apparmor_restrict_unprivileged_userns` is
 - A masked file reads as empty with exit status 0, and `stat` shows the empty
   file's size, mode and times.
 - A new file matching an unanchored secret pattern, such as `x.env`, can be
-  created and read until the command ends. A literal secret path, such as
-  `~/.aws/credentials`, cannot be created.
+  created and read until the command ends. A fixed credential path in the
+  home directory, such as `~/.aws/credentials` or `~/.docker/config.json`,
+  cannot be created.
 - A new ignored file in a visible directory stays visible for the rest of the
   command.
 - Git-ignored paths are read-only: an ignored directory is empty and read-only,
@@ -581,9 +619,11 @@ the probe fails there until `kernel.apparmor_restrict_unprivileged_userns` is
   `rename` fails with `EXDEV`, and `mv` falls back to copying and deleting.
 - Placeholders for missing protected paths appear on the host while a command
   runs. A protected path a command creates inside the repository is renamed
-  afterwards, and the command fails.
+  afterwards, and the command fails. A command is refused when a directory
+  the user owns keeps a protected path from being checked or protected.
 - Windows drives, the user runtime directory, container and system bus
-  sockets and the SSH agent are hidden. macOS allows Unix sockets. Second
+  sockets, terminal multiplexer sockets and the SSH agent are hidden. macOS
+  allows Unix sockets. Second
   mounts of protected trees, such as WSLg's `/mnt/wslg/distro`, are hidden
   too. A bind mount within the scan roots stays visible at both paths, with
   the stricter rules of the two applied at each.

@@ -24,7 +24,7 @@ import { isInside, realpath } from "./paths.ts";
 import type { GuardConfig } from "./policy.ts";
 import { cacheDirectory, expandHome } from "./policy.ts";
 import type { Availability, DeletionConfinement, SandboxBackend, ShellConfinement, ShellLaunch } from "./sandbox.ts";
-import { protectedNodes } from "./tamper.ts";
+import { protectedNodes, zshStartupFiles } from "./tamper.ts";
 
 export const LAUNCHER = fileURLToPath(new URL("../bin/secret-guard-launch", import.meta.url));
 
@@ -63,11 +63,10 @@ export function scanLiterals(source: string): { literals: ScanLiteral[]; prefixC
   let prefixClosed = true;
   let alternation = false;
 
-  /** The index after the character class starting at `start`. */
+  /** The index after the character class starting at `start`; in JavaScript, `[]` and `[^]` are complete classes. */
   const skipClass = (start: number): number => {
     let index = start + 1;
     if (source[index] === "^") index++;
-    if (source[index] === "]") index++;
     while (index < source.length && source[index] !== "]") index += source[index] === "\\" ? 2 : 1;
     return index + 1;
   };
@@ -77,27 +76,15 @@ export function scanLiterals(source: string): { literals: ScanLiteral[]; prefixC
     if (character === "\\") {
       const next = source[index + 1];
       index += 2;
-      if (next === undefined) {
-        atoms.push({ text: null, quantifier: "one" });
-      } else if (next === "b" || next === "B") {
+      if (next === "b" || next === "B") {
         prefixClosed = false;
         atoms.push({ text: null, quantifier: "one" });
-      } else if (next === "x") {
-        index += 2;
+      } else if (next !== undefined && "dDwWsS".includes(next)) {
         atoms.push({ text: null, quantifier: "one" });
-      } else if (next === "u") {
-        if (source[index] === "{") index = source.indexOf("}", index) + 1 || source.length;
-        else index += 4;
-        atoms.push({ text: null, quantifier: "one" });
-      } else if (next === "c") {
-        index += 1;
-        atoms.push({ text: null, quantifier: "one" });
-      } else if (next === "p" || next === "P" || next === "k") {
-        const close = source[index] === "{" ? "}" : source[index] === "<" ? ">" : null;
-        if (close) index = source.indexOf(close, index) + 1 || source.length;
-        atoms.push({ text: null, quantifier: "one" });
-      } else if (/[A-Za-z0-9]/.test(next)) {
-        atoms.push({ text: null, quantifier: "one" });
+      } else if (next === undefined || /[A-Za-z0-9]/.test(next)) {
+        // Backreferences, octal, hex, Unicode and control escapes span a length
+        // that depends on what follows them, so the regex alone decides.
+        return { literals: [], prefixClosed: false };
       } else {
         atoms.push({ text: next, quantifier: "one" });
       }
@@ -376,6 +363,61 @@ function isPlaceholder(target: string, stats: fs.Stats): boolean {
   }
 }
 
+/**
+ * The directory that hides `target` from this user, when the user owns it:
+ * a command running as the user could give it back its search permission
+ * and change what lies beneath, so that what the resolver cannot see would
+ * stay unprotected. Null when nothing hides the target or another user owns
+ * the directory, which no command can change either.
+ */
+export function ownedBlocker(target: string): string | null {
+  let current = "/";
+  for (const name of target.split("/").filter(Boolean)) {
+    const next = path.join(current, name);
+    try {
+      const stats = fs.lstatSync(next);
+      if (!stats.isDirectory()) return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EACCES") return null;
+      return fs.statSync(current).uid === process.getuid?.() ? current : null;
+    }
+    current = next;
+  }
+  return null;
+}
+
+/**
+ * The paths beneath `home` that a secret pattern names literally: a pattern
+ * that starts with a slash, holds only literal characters and at most one
+ * group of literal alternatives, and ends with `$` for a file or `/` for a
+ * directory. `/\.docker/config\.json$` names `~/.docker/config.json`. Tools
+ * outside the sandbox write credentials to such fixed places, so a command
+ * must not plant anything there. Only paths that start with a dot-file or
+ * dot-directory of the home directory count: there tools keep their
+ * configuration, while a name such as `/id_rsa$` marks a secret wherever it
+ * lies.
+ */
+export function literalSecretPaths(patterns: string[], home: string): string[] {
+  const found = new Set<string>();
+  for (const pattern of patterns) {
+    const shape = LITERAL_PATH.exec(pattern);
+    if (!shape) continue;
+    const [, before = "", choices, after = ""] = shape;
+    for (const choice of choices === undefined ? [""] : choices.split("|")) {
+      const relative = `${before}${choice}${after}`.replace(/\\(.)/g, "$1");
+      if (!relative.startsWith(".") || relative.split("/").some((part) => part === "" || part === "." || part === "..")) {
+        continue;
+      }
+      found.add(path.join(home, relative));
+    }
+  }
+  return [...found].sort();
+}
+
+/** A character a regex matches only literally, escaped or not. */
+const LITERAL = String.raw`(?:\\[^A-Za-z0-9]|[^\\.*+?^$()[\]{}|])`;
+const LITERAL_PATH = new RegExp(String.raw`^/(${LITERAL}*)(?:\((${LITERAL}+(?:\|${LITERAL}+)*)\)(${LITERAL}*))?[$/]$`);
+
 /** The first component of `target` that does not exist, or null when it exists or cannot be created. */
 export function firstMissing(target: string): string | null {
   let current = "/";
@@ -412,6 +454,43 @@ function effectiveHidden(candidates: Hidden[]): Hidden[] {
   return kept;
 }
 
+/**
+ * The access a plan gives everything beneath a directory, as far as rules on
+ * whole trees decide it: a tree target at the directory or above it, or a
+ * pattern that matches the directory with a trailing slash and every
+ * extension of that. Any other pattern can decide single entries only, which
+ * the scan finds one by one.
+ */
+function treeEvaluator(plan: AccessPlan): (directory: string) => Access {
+  const trimmed = (target: string) => target.length > 1 ? target.replace(/\/$/, "") : "/";
+  const rules = plan.map((rule) => ({
+    rule,
+    trees: new Set(rule.targets.flatMap((target) =>
+      target.kind === "subpath" || target.kind === "beneath" ? [trimmed(target.path)] : [])),
+    patterns: rule.targets.flatMap((target) =>
+      target.kind === "pattern" && scanLiterals(target.regex).prefixClosed ? [new RegExp(target.regex)] : []),
+  }));
+  const found = new Map<string, Access>();
+  return (directory) => {
+    let access = found.get(directory);
+    if (access) return access;
+    const ancestors: string[] = [];
+    for (let current = directory; ; current = path.dirname(current)) {
+      ancestors.push(current);
+      if (current === path.dirname(current)) break;
+    }
+    access = { read: true, write: true };
+    for (const { rule, trees, patterns } of rules) {
+      const matches = ancestors.some((ancestor) => trees.has(ancestor)) ||
+        patterns.some((pattern) => pattern.test(`${trimmed(directory)}/`));
+      if (!matches) continue;
+      for (const operation of rule.operations) access[operation] = rule.effect === "allow";
+    }
+    found.set(directory, access);
+    return access;
+  };
+}
+
 export interface LayoutInput {
   config: GuardConfig;
   home: string;
@@ -428,6 +507,8 @@ export interface LayoutInput {
   mountinfo?: string;
   /** Directories of host service sockets, hidden at every mount of their file system. */
   services?: string[];
+  /** Host service sockets outside those directories that the command may not reach, masked at every other path too. */
+  serviceSockets?: string[];
   /** The kernel's fs.mount-max; by default this host's. */
   mountMax?: number;
   scanner?: (request: ScanRequest) => ScanResult;
@@ -448,7 +529,7 @@ export function fileLayout(input: LayoutInput): FileLayout {
     return found;
   };
   /** Everything beneath a directory, as far as rules on whole trees decide it. */
-  const beneath = (directory: string): Access => decide(`${directory}/\0`);
+  const beneath = treeEvaluator(plan);
 
   const canonicalHome = realpath(home);
   const canonicalCwd = realpath(cwd);
@@ -571,6 +652,19 @@ export function fileLayout(input: LayoutInput): FileLayout {
     if (stats?.isDirectory()) hidden.push({ path: alias, reason: "alias", restore: roots.filter((root) => isInside(root, alias)) });
     else if (stats && !stats.isSymbolicLink()) masks.add(alias);
   }
+  // A second mount of what no command may change, or of a service socket,
+  // would leave it open at the other path, wherever that lies.
+  const unchangeable = [
+    ...tamper.subpaths,
+    ...tamper.literals.filter((target) => lstat(target)?.isDirectory() === false),
+  ].filter((target) => lstat(target));
+  for (const { alias } of aliasMounts(unchangeable, mountinfo)) {
+    if (lstat(alias)) pin(alias, "r");
+  }
+  for (const { alias } of aliasMounts((input.serviceSockets ?? []).filter((socket) => lstat(socket)), mountinfo)) {
+    const stats = lstat(alias);
+    if (stats && !stats.isDirectory() && !stats.isSymbolicLink()) masks.add(alias);
+  }
   const cache = realpath(cacheDirectory());
   const excluded = new Set([
     ...config.scanExcludedRoots.map((root) => realpath(expandHome(root, home))),
@@ -676,6 +770,14 @@ export function fileLayout(input: LayoutInput): FileLayout {
     if (decide(target).write) return;
     const stats = lstat(target);
     if (!stats || isPlaceholder(target, stats)) {
+      const blocker = stats ? null : ownedBlocker(target);
+      if (blocker) {
+        throw new Error(
+          `secret-guard: cannot check ${target}, which no command may change, because ${blocker} is not ` +
+            "searchable. A command may have changed its permissions. Restore them from your own terminal, for " +
+            `example with: chmod u+rx ${blocker}`,
+        );
+      }
       const missing = stats ? target : firstMissing(target);
       if (missing) placeholders.add(missing);
       return;
@@ -685,6 +787,11 @@ export function fileLayout(input: LayoutInput): FileLayout {
   for (const target of tamper.literals) protect(target, false);
   for (const target of tamper.subpaths) protect(target, true);
   for (const target of nodes.literals) protect(target, false);
+  // An existing one the scan found and covered already.
+  for (const target of literalSecretPaths(config.secretPatterns, canonicalHome)) {
+    const stats = lstat(target);
+    if (!stats || isPlaceholder(target, stats)) protect(target, false);
+  }
   protect(cache, true);
   const mirrors = mirrorIndex(mirrored);
   // Without bind mounts nothing needs copying, and every restore passed the rules when it was chosen.
@@ -713,9 +820,13 @@ export function fileLayout(input: LayoutInput): FileLayout {
   }
   const visible = (target: string) => !concealed(target, effective);
   const missing = [...placeholders].filter((entry) => visible(entry) && !pins.has(entry)).sort(byDepth((entry) => entry));
-  // A placeholder would show up in `git status`, also through another path of its directory.
+  // A placeholder would show up in `git status`, also through another path of
+  // its directory. A shell outside the sandbox would read a startup file the
+  // command creates before the launcher could move it aside, so those paths
+  // get a placeholder even there.
+  const startup = new Set(zshStartupFiles(home).map((file) => firstMissing(file)));
   const inRepository = (entry: string) =>
-    repoRoot !== null && (isInside(entry, repoRoot) ||
+    !startup.has(entry) && repoRoot !== null && (isInside(entry, repoRoot) ||
       mirrors.otherPaths(path.dirname(entry)).some((other) => isInside(path.join(other.at, path.basename(entry)), repoRoot)));
   const result = {
     hidden: effective,
@@ -1018,10 +1129,25 @@ function readMountinfo(): string {
 
 // ---- host services ---------------------------------------------------------
 
-/** Sockets, and directories of them, that reach host services no command needs by default. */
+/**
+ * Sockets, and directories of them, that reach host services no command needs
+ * by default. A terminal multiplexer's server runs any command it is sent
+ * outside the sandbox, so its sockets count too.
+ */
 export function hiddenServices(environment: NodeJS.ProcessEnv, uid: number): { directories: string[]; files: string[] } {
   const docker = /^unix:\/\/(\/.+)$/.exec(environment.DOCKER_HOST ?? "")?.[1];
-  const directories = [`/run/user/${uid}`, environment.XDG_RUNTIME_DIR, "/run/WSL"];
+  const user = environment.USER || os.userInfo().username;
+  const home = environment.HOME || os.homedir();
+  const directories = [
+    `/run/user/${uid}`,
+    environment.XDG_RUNTIME_DIR,
+    "/run/WSL",
+    path.join(environment.TMUX_TMPDIR || "/tmp", `tmux-${uid}`),
+    environment.SCREENDIR,
+    `/run/screen/S-${user}`,
+    `/tmp/screens/S-${user}`,
+    path.join(home, ".screen"),
+  ];
   const files = [
     "/run/docker.sock",
     "/var/run/docker.sock",
@@ -1032,6 +1158,8 @@ export function hiddenServices(environment: NodeJS.ProcessEnv, uid: number): { d
     "/run/snapd.socket",
     docker,
     environment.SSH_AUTH_SOCK,
+    // `$TMUX` holds the socket, the server's process ID and the session, separated by commas.
+    environment.TMUX?.split(",")[0],
   ];
   const existing = (entries: (string | undefined)[], directory: boolean) => [
     ...new Set(entries.filter((entry): entry is string => !!entry && path.isAbsolute(entry)).map(realpath)),
@@ -1050,7 +1178,9 @@ export function allowedSockets(entries: string[], environment: NodeJS.ProcessEnv
     let expanded = entry;
     const reference = /^\$([A-Za-z_][A-Za-z0-9_]*)(\/.*)?$/.exec(entry);
     if (reference) {
-      const value = environment[reference[1]!];
+      let value = environment[reference[1]!];
+      // `$TMUX` holds the socket, the server's process ID and the session, separated by commas.
+      if (reference[1] === "TMUX") value = value?.split(",")[0];
       if (!value || !path.isAbsolute(value)) continue;
       expanded = value + (reference[2] ?? "");
     }
@@ -1227,7 +1357,8 @@ export function serviceArguments(options: {
   };
   const args: string[] = [];
   for (const directory of services.directories) {
-    args.push("--tmpfs", directory, "--ro-bind", marker("socket"), path.join(directory, HIDDEN_MARKER));
+    // Programs such as Rex refuse a runtime directory that others may list.
+    args.push("--perms", "0700", "--tmpfs", directory, "--ro-bind", marker("socket"), path.join(directory, HIDDEN_MARKER));
     for (const socket of sockets) {
       if (socket !== directory && isInside(socket, directory)) args.push("--bind", socket, socket);
     }
@@ -1269,8 +1400,13 @@ export function shellSpecification(confinement: ShellConfinement, environment: N
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const plan = buildAccessPlan({ config, home, group, gitignore, tamper });
   const services = hiddenServices(environment, process.getuid?.() ?? 0);
-  const layout = fileLayout({ config, home, cwd, group, gitignore, tamper, plan, services: services.directories });
   const relaxation = group ? config.relaxationGroups[group] : undefined;
+  const sockets = allowedSockets(relaxation?.allowSockets ?? [], environment, home);
+  const serviceSockets = services.files.filter((file) =>
+    !sockets.includes(file) && !services.directories.some((service) => isInside(file, service)));
+  const layout = fileLayout({
+    config, home, cwd, group, gitignore, tamper, plan, services: services.directories, serviceSockets,
+  });
   const empty = emptyFile(directory);
   const marker = (reason: HiddenReason) => markerFile(directory, reason);
   const args = [
@@ -1281,7 +1417,7 @@ export function shellSpecification(confinement: ShellConfinement, environment: N
     "--proc", "/proc",
     ...serviceArguments({
       services,
-      sockets: allowedSockets(relaxation?.allowSockets ?? [], environment, home),
+      sockets,
       hidden: layout.hidden,
       empty,
       marker,

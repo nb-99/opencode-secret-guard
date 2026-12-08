@@ -1148,15 +1148,54 @@ static int is_placeholder(const char *path) {
  * registers it as well, so that it is removed once no launcher needs it. If
  * the path now exists for another reason, the layout no longer fits it.
  */
+/*
+ * Whether the user owns the directory that kept a placeholder from being
+ * created at `path`: the first one whose entries the user cannot look up, or
+ * else the parent. A command running as the user could change its mode and
+ * create the path after all.
+ */
+static int owned_blocker(const char *path, char *blocker, size_t size) {
+    size_t length = strlen(path);
+    if (length >= PATH_MAX || size < 2) return 0;
+    char prefix[PATH_MAX];
+    strcpy(blocker, "/");
+    for (size_t index = 1; index < length; index++) {
+        if (path[index] != '/') continue;
+        memcpy(prefix, path, index);
+        prefix[index] = '\0';
+        struct stat info;
+        if (lstat(prefix, &info) != 0) break;
+        if (index >= size) return 0;
+        memcpy(blocker, prefix, index + 1);
+    }
+    struct stat info;
+    return lstat(blocker, &info) == 0 && info.st_uid == geteuid();
+}
+
 static void create_placeholder(struct item *item, int registry) {
     int created = symlink(PLACEHOLDER_TARGET, item->path);
-    if (created != 0 && (errno == EACCES || errno == EPERM || errno == EROFS)) {
-        /* The command runs as this user and cannot create the path either. */
+    int error = errno;
+    if (created != 0 && (error == EACCES || error == EPERM)) {
+        char blocker[PATH_MAX];
+        if (owned_blocker(item->path, blocker, sizeof blocker)) {
+            fprintf(stderr, "secret-guard: cannot protect %s, which no command may create, because %s does not let "
+                            "you create or look up entries in it. A command may have changed its permissions. Restore "
+                            "them from your own terminal, for example with: chmod u+rwx %s\n",
+                    item->path, blocker, blocker);
+            abandon();
+            _exit(SETUP_FAILED);
+        }
+    }
+    if (created != 0 && (error == EACCES || error == EPERM || error == EROFS)) {
+        /* Another user's directory, or a read-only file system: the command cannot create the path either. */
         item->skipped = 1;
         return;
     }
     struct stat info;
-    if (created != 0 && errno != EEXIST) fail("cannot create a placeholder", item->path);
+    if (created != 0 && error != EEXIST) {
+        errno = error;
+        fail("cannot create a placeholder", item->path);
+    }
     if (lstat(item->path, &info) != 0) fail("cannot inspect a placeholder", item->path);
     if (!S_ISLNK(info.st_mode) || (created != 0 && !is_placeholder(item->path)))
         refuse("a protected path appeared while the command was prepared; retry", item->path);

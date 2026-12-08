@@ -154,6 +154,35 @@ Set `cleanupRoot` (for example `"$TMPDIR/opencode"`) to expose `cleanup_temp`. T
 
 To skip interactive confirmation for that scratch root, add an OpenCode `permission.edit` rule for the expanded path (OpenCode does not expand `$TMPDIR`): `/var/folders/*/*/T/opencode/**` on macOS, or `/tmp/opencode/**` for a `/tmp` root.
 
+### Terminal multiplexers on Linux
+
+The Linux sandbox hides the sockets of tmux, screen, zellij, and Rex. A multiplexer's server runs any command it is sent outside the sandbox, so a command that reaches its socket runs unsandboxed. To let the agent drive tmux or Rex anyway, add a relaxation group that binds the socket back, and make OpenCode ask before each such command:
+
+```json
+{
+  "relaxationGroups": {
+    "terminal": {
+      "binaries": ["tmux", "rex"],
+      "allowPaths": [],
+      "allowSockets": ["$TMUX", "$XDG_RUNTIME_DIR/rex"]
+    }
+  }
+}
+```
+
+```json
+{
+  "permission": {
+    "bash": {
+      "tmux *": "ask",
+      "rex *": "ask"
+    }
+  }
+}
+```
+
+The first snippet belongs in the guard's policy, next to the other groups. `$TMUX` names the socket of the tmux session OpenCode runs in; for a server outside that session, use its socket path, such as `/tmp/tmux-1000/default`. The second snippet belongs in `opencode.json`. Approve only commands whose effect you have read: the guard no longer confines what they start.
+
 ### Optional permission review
 
 Permission review is off by default. It never denies requests, never saves persistent "always" rules, and never relaxes the sandbox. It only evaluates eligible shell `ask` prompts:
@@ -197,7 +226,7 @@ Example policy snippet using an OpenCode-configured decision model:
 - **No secret-printing invocations:** Commands like `gh auth token`, `kubectl get secret -o yaml`, and `aws eks get-token` are refused even behind `sudo`, `env`, `sh -c`, or `$(...)`. Value-free listings like `kubectl get secrets -o name` work normally.
 - **No global installs from the agent shell:** Because user-writable `PATH` directories and OpenCode's runtime files are write-protected, `brew install` and `npm i -g` fail in the agent shell. Run those from your own terminal. Prompts, skills, commands, and `~/.zshrc` remain editable.
 - **No setuid binaries under `sandbox-exec`:** `ps`, `top`, `sudo`, `su`, `crontab`, `at`, and `traceroute` fail with `operation not permitted`. Use `pgrep -fl` and `lsof -i` instead of `ps`, and run privileged commands from your own terminal. On Linux, setuid programs run without gaining privilege, so `sudo` fails, and `ps` sees only the command's own processes.
-- **Linux: hidden and read-only paths:** A secret file reads as empty. A Git-ignored directory looks empty apart from a `.secret-guard-hidden` file that explains why, and commands cannot write it; add build output to `artifactAllowlist` to keep it writable. Windows drives on WSL, the user runtime directory (`/run/user/$UID`), the system bus, Docker, the SSH agent and second mounts of protected trees, such as WSLg's `/mnt/wslg/distro`, are hidden. A bind mount within your home or the temporary directories stays usable at both paths, with each protection applied at both. A checkout on a Windows drive or another case-insensitive file system is refused, and so is a working directory reached through a hidden second mount; the message names the path to use instead. A command whose mounts would exceed the kernel's `fs.mount-max`, such as one in a repository with tens of thousands of ignored files that Git lists one by one, is refused, naming the directory that needs the most mounts and, inside the repository, suggesting to ignore it as a whole. See [docs/design.md](docs/design.md#differences-from-macos) for every difference from macOS.
+- **Linux: hidden and read-only paths:** A secret file reads as empty. A Git-ignored directory looks empty apart from a `.secret-guard-hidden` file that explains why, and commands cannot write it; add build output to `artifactAllowlist` to keep it writable. Windows drives on WSL, the user runtime directory (`/run/user/$UID`), the system bus, Docker, the SSH agent, tmux and screen sockets, and second mounts of protected trees, such as WSLg's `/mnt/wslg/distro`, are hidden. A bind mount within your home or the temporary directories stays usable at both paths, with each protection applied at both. A checkout on a Windows drive or another case-insensitive file system is refused, and so is a working directory reached through a hidden second mount; the message names the path to use instead. Commands cannot create fixed credential paths in your home that a secret pattern names, such as `~/.docker/config.json`. If a command removes the permissions of a directory that leads to a protected path, the next command is refused with the `chmod` to run from your own terminal. A command whose mounts would exceed the kernel's `fs.mount-max`, such as one in a repository with tens of thousands of ignored files that Git lists one by one, is refused, naming the directory that needs the most mounts and, inside the repository, suggesting to ignore it as a whole. See [docs/design.md](docs/design.md#differences-from-macos) for every difference from macOS.
 
 ## Limitations
 
