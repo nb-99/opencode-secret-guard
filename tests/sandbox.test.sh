@@ -1255,6 +1255,50 @@ if [[ "$platform" == Linux ]]; then
     'cat README.md'
   rm -f "$fakehome/.ssh/agent.sock"
 
+  # A terminal multiplexer's server runs what it is sent outside the sandbox.
+  tmux_directory="$scratch/tmux-$(id -u)"
+  mkdir -p "$tmux_directory"
+  printf server > "$tmux_directory/default"
+  TMUX_TMPDIR="$scratch" expect_allowed "a tmux server socket is unreachable" \
+    "test ! -e '$tmux_directory/default' && cat README.md"
+  rm -rf "$tmux_directory"
+
+  # Tools outside the sandbox write credentials to fixed paths, which must stay missing.
+  mkdir -p "$fakehome/.docker"
+  (cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" \
+    "$GUARD_SHELL" -c "ln -s '$scratch/planted' '$fakehome/.docker/config.json'" >/dev/null 2>&1)
+  expect_true "a command cannot plant a symlink at ~/.docker/config.json" \
+    test ! -e "$fakehome/.docker/config.json" -a ! -L "$fakehome/.docker/config.json"
+  # A directory the user owns but cannot write keeps the launcher from creating
+  # the placeholder. A command could make it writable again, so it is refused.
+  chmod 0555 "$fakehome/.docker"
+  chmod_output="$(cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" "$GUARD_SHELL" -c \
+    "chmod 0755 '$fakehome/.docker'; printf TAMPER > '$fakehome/.docker/config.json'" 2>&1)"
+  chmod 0755 "$fakehome/.docker"
+  chmod_ok=no
+  if [[ ! -e "$fakehome/.docker/config.json" && "$chmod_output" == *"chmod u+rwx $fakehome/.docker"* ]]; then
+    chmod_ok=yes
+  fi
+  expect_true "a command is refused when an unwritable directory of the user keeps a placeholder out" \
+    test "$chmod_ok" = yes
+  [[ "$chmod_ok" == yes ]] || printf '        %s\n' "$chmod_output"
+  rm -rf "$fakehome/.docker"
+
+  # A command can take away search permission on a directory that leads to a
+  # protected path, so the next one could not check that path. It is refused.
+  (cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" \
+    "$GUARD_SHELL" -c "chmod 0444 '$opencode_config'" >/dev/null 2>&1)
+  chmod_output="$(cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" "$GUARD_SHELL" -c \
+    "chmod 0755 '$opencode_config'; printf TAMPER > '$opencode_config/opencode.json'" 2>&1)"
+  chmod 0755 "$opencode_config"
+  chmod_ok=no
+  if [[ "$(cat "$opencode_config/opencode.json" 2>/dev/null)" != TAMPER && "$chmod_output" == *"chmod u+rx $opencode_config"* ]]; then
+    chmod_ok=yes
+  fi
+  expect_true "a command after one that made OpenCode's configuration directory unsearchable is refused" \
+    test "$chmod_ok" = yes
+  [[ "$chmod_ok" == yes ]] || printf '        %s\n' "$chmod_output"
+
   # An ignored .opencode is hidden, but its restored dependencies stay read-only.
   cp "$fixture/.git/info/exclude" "$scratch/exclude"
   printf '.opencode/\n' >> "$fixture/.git/info/exclude"

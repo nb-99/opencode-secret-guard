@@ -156,10 +156,12 @@ export function buildAccessPlan(options: {
       comment: "2. artefact allowlist — overrides collapsed ignored parents",
       effect: "allow",
       operations: ["read"],
-      targets: config.artifactAllowlist.map((part) => ({
-        kind: "pattern",
-        regex: `^${root}/(.*/)?${regexEscape(part)}(/|$)`,
-      })),
+      // The second form is the subtree, written so that a match on a directory
+      // with a trailing slash shows it covers everything beneath it.
+      targets: config.artifactAllowlist.flatMap((part): Target[] => [
+        { kind: "pattern", regex: `^${root}/(.*/)?${regexEscape(part)}$` },
+        { kind: "pattern", regex: `^${root}/(.*/)?${regexEscape(part)}/` },
+      ]),
     });
   }
 

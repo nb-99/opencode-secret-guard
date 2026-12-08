@@ -21,6 +21,7 @@ import {
   hiddenServices,
   LAUNCHER,
   layoutMounts,
+  literalSecretPaths,
   PLACEHOLDER_TARGET,
   scan,
   scanLiterals,
@@ -79,7 +80,9 @@ describe("scan literals", () => {
     ["ab?c", [{ kind: "contains", text: "a" }, { kind: "contains", text: "c" }], true],
     ["ab+c", [{ kind: "contains", text: "ab" }, { kind: "contains", text: "c" }], true],
     ["a{0,2}bc", [{ kind: "contains", text: "bc" }], true],
-    ["x\\x41y", [{ kind: "contains", text: "x" }, { kind: "contains", text: "y" }], true],
+    ["x\\x41y", [], false],
+    ["\\d+\\.pem$", [{ kind: "ends", text: ".pem" }], false],
+    ["[]x|y", [], true],
     ["a|b", [], true],
     ["/tokenx+$", [{ kind: "contains", text: "/tokenx" }], false],
     ["^secret{1,3}$", [{ kind: "starts", text: "secret" }], false],
@@ -122,6 +125,24 @@ describe("scan literals", () => {
       }
     }
     expect(checked).toBeGreaterThan(1000);
+  });
+
+  test.each([
+    ["/token\\141$", "/repo/tokena"],
+    ["/token\\061$", "/repo/token1"],
+    ["/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\\10$", "/abcdefghijj"],
+    ["/foo\\x[a]b$", "/repo/fooxab"],
+    ["/foo\\x|bar$", "/repo/bar"],
+    ["/foo\\u|bar$", "/repo/bar"],
+    ["foo\\c|bar$", "/repo/bar"],
+    ["foo\\p{a|bar$", "/repo/bar"],
+    ["foo[]|bar$", "/repo/bar"],
+    ["/token\\x/$", "/repo/tokenx/"],
+  ])("a path %s matches holds its literals: %s", (source, sample) => {
+    expect(new RegExp(source).test(sample)).toBe(true);
+    const { literals, prefixClosed } = scanLiterals(source);
+    for (const literal of literals) expect([literal, literalHolds(literal, sample)]).toEqual([literal, true]);
+    if (prefixClosed) expect(new RegExp(source).test(`${sample}/sub`)).toBe(true);
   });
 });
 
@@ -196,15 +217,18 @@ describe("layout", () => {
     tamper?: TamperTargets;
     mountinfo?: string;
     mountMax?: number;
+    config?: GuardConfig;
+    serviceSockets?: string[];
   } = {}): FileLayout {
     const group = options.group ?? null;
     const targets = options.tamper ?? tamper;
-    const gitignore = gitignoreRules(config.tools.git, repo, config.artifactAllowlist, 0);
-    const plan = buildAccessPlan({ config, home, group, gitignore, tamper: targets });
+    const policy = options.config ?? config;
+    const gitignore = gitignoreRules(policy.tools.git, repo, policy.artifactAllowlist, 0);
+    const plan = buildAccessPlan({ config: policy, home, group, gitignore, tamper: targets });
     return fileLayout({
-      config, home, cwd: options.cwd ?? repo, group, gitignore, tamper: targets, plan, temporary: [],
+      config: policy, home, cwd: options.cwd ?? repo, group, gitignore, tamper: targets, plan, temporary: [],
       drives: options.drives ?? [], mountinfo: options.mountinfo ?? "", mountMax: options.mountMax,
-      scanner: options.scanner ?? referenceScan,
+      scanner: options.scanner ?? referenceScan, serviceSockets: options.serviceSockets,
     });
   }
   const hiddenPaths = (found: FileLayout) => found.hidden.map((entry) => entry.path);
@@ -267,6 +291,44 @@ describe("layout", () => {
     expect(found.placeholders).toContain(path.join(home, ".npmrc"));
     expect(found.watches).toEqual([path.join(repo, ".opencode")]);
     expect(found.placeholders.some((entry) => entry.startsWith(`${repo}/`))).toBe(false);
+  });
+
+  test("puts a placeholder on a missing zsh startup file inside the repository", () => {
+    const zdotdir = path.join(repo, "zdot");
+    fs.mkdirSync(zdotdir);
+    const previous = process.env.ZDOTDIR;
+    process.env.ZDOTDIR = zdotdir;
+    try {
+      const startup = path.join(zdotdir, ".zshenv");
+      const found = layout({ tamper: { literals: [...tamper.literals, startup], subpaths: tamper.subpaths } });
+      expect(found.placeholders).toContain(startup);
+      expect(found.watches).not.toContain(startup);
+    } finally {
+      if (previous === undefined) delete process.env.ZDOTDIR;
+      else process.env.ZDOTDIR = previous;
+      fs.rmSync(zdotdir, { recursive: true });
+    }
+  });
+
+  test("keeps fixed credential paths in the home directory missing", () => {
+    fs.mkdirSync(path.join(home, ".docker"), { recursive: true });
+    try {
+      const found = layout();
+      expect(found.placeholders).toContain(path.join(home, ".docker/config.json"));
+      expect(found.placeholders).toContain(path.join(home, ".vault-token"));
+      expect(found.placeholders).not.toContain(path.join(home, "id_rsa"));
+      expect(found.placeholders).toContain(path.join(home, ".aws"));
+      expect(layout({ group: "aws" }).placeholders).not.toContain(path.join(home, ".aws"));
+    } finally {
+      fs.rmSync(path.join(home, ".docker"), { recursive: true });
+    }
+  });
+
+  test("names the fixed paths that literal secret patterns describe", () => {
+    expect(literalSecretPaths(
+      ["/\\.docker/config\\.json$", "/\\.(aws|azure)/", "/id_rsa$", "/\\.ssh/.*$", "\\.pem$", "/\\.config/(gh|hub)/x$"],
+      "/h",
+    )).toEqual(["/h/.aws", "/h/.azure", "/h/.config/gh/x", "/h/.config/hub/x", "/h/.docker/config.json"]);
   });
 
   test("lists parents before children", () => {
@@ -558,7 +620,7 @@ describe("layout", () => {
       marker: (reason) => `/marker-${reason}`,
     });
     expect(args).toEqual([
-      "--tmpfs", runtime, "--ro-bind", "/marker-socket", path.join(runtime, HIDDEN_MARKER),
+      "--perms", "0700", "--tmpfs", runtime, "--ro-bind", "/marker-socket", path.join(runtime, HIDDEN_MARKER),
       "--bind", agent, agent,
       "--ro-bind", "/empty", outside,
       "--remount-ro", runtime,
@@ -583,6 +645,25 @@ describe("layout", () => {
     expect(hiddenServices({ SSH_AUTH_SOCK: stale }, 4242).files).not.toContain(stale);
   });
 
+  test("hides the sockets of terminal multiplexers", () => {
+    const tmux = path.join(fixture, "tmux-4242");
+    const custom = path.join(fixture, "custom-tmux");
+    const screen = path.join(fixture, "screens");
+    const dotScreen = path.join(home, ".screen");
+    for (const directory of [tmux, screen, dotScreen]) fs.mkdirSync(directory);
+    write(custom);
+    try {
+      const found = hiddenServices(
+        { TMUX_TMPDIR: fixture, TMUX: `${custom},1234,0`, SCREENDIR: screen, HOME: home, USER: "someone" },
+        4242,
+      );
+      expect(found.directories).toEqual(expect.arrayContaining([tmux, screen, dotScreen]));
+      expect(found.files).toContain(custom);
+    } finally {
+      for (const entry of [tmux, custom, screen, dotScreen]) fs.rmSync(entry, { recursive: true });
+    }
+  });
+
   test("expands allowSockets against the command's environment", () => {
     const socket = path.join(fixture, "ssh-agent");
     write(socket);
@@ -591,6 +672,7 @@ describe("layout", () => {
     fs.symlinkSync(path.join(fixture, "gone.sock"), stale);
     expect(allowedSockets(["$SSH_AUTH_SOCK", "$UNSET_VARIABLE/x", "~/.gnupg-sock", "/missing", "$STALE"], { SSH_AUTH_SOCK: socket, STALE: stale }, home))
       .toEqual([socket, path.join(home, ".gnupg-sock")]);
+    expect(allowedSockets(["$TMUX"], { TMUX: `${socket},1234,0` }, home)).toEqual([socket]);
   });
 
   test("names the first missing component", () => {
@@ -678,6 +760,28 @@ describe("layout", () => {
     ]);
   });
 
+  test("protects a second mount of a protected tree or a service socket outside the scan roots", () => {
+    const tools = path.join(fixture, "opt/tools");
+    const source = path.join(fixture, "srv/tools");
+    const socket = path.join(fixture, "run/docker.sock");
+    const view = path.join(fixture, "alt-run/docker.sock");
+    for (const file of [path.join(tools, "git"), path.join(source, "git"), socket, view]) write(file);
+    const mountinfo = [
+      "85 1 8:48 / / rw shared:1 - ext4 /dev/sdd rw",
+      `97 85 8:48 ${source} ${tools} rw shared:2 - ext4 /dev/sdd rw`,
+      `98 85 8:48 ${path.dirname(socket)} ${path.dirname(view)} rw shared:3 - ext4 /dev/sdd rw`,
+    ].join("\n");
+    try {
+      const found = layout({
+        mountinfo, serviceSockets: [socket], tamper: { literals: tamper.literals, subpaths: [...tamper.subpaths, tools] },
+      });
+      expect(found.pins).toContainEqual({ kind: "r", path: source });
+      expect(found.masks).toContain(view);
+    } finally {
+      for (const entry of ["opt", "srv", "run", "alt-run"]) fs.rmSync(path.join(fixture, entry), { recursive: true });
+    }
+  });
+
   test("refuses a working directory reached through a second mount of a protected tree, naming the usual path", () => {
     const alias = path.join(fixture, "alias");
     const cwd = path.join(alias, home, "work");
@@ -726,6 +830,35 @@ describe("layout", () => {
       expect(ssh.restore).toContain(path.join(home, ".ssh/project/.env.example"));
     } finally {
       fs.rmSync(path.join(home, ".ssh/project"), { recursive: true });
+    }
+  });
+
+  test("keeps a secret directory hidden when an exception allows only some entries in it", () => {
+    const excepted = validateConfig(
+      { ...rawPolicy, denyRoots: ["~/vault"], exemptRoots: [], writeProtectedRoots: [],
+        secretExceptions: [...rawPolicy.secretExceptions, "/secrets/[^/]+$"] },
+      "test",
+      home,
+    );
+    write(path.join(repo, "secrets/nested/token"));
+    try {
+      const secrets = layout({ config: excepted }).hidden.find((entry) => entry.path === path.join(repo, "secrets"));
+      expect(secrets?.restore).toContain(path.join(repo, "secrets/token"));
+      expect(secrets?.restore).not.toContain(path.join(repo, "secrets/nested"));
+      expect(secrets?.restore).not.toContain(path.join(repo, "secrets/nested/token"));
+    } finally {
+      fs.rmSync(path.join(repo, "secrets/nested"), { recursive: true });
+    }
+  });
+
+  test("refuses when a directory the user owns hides a protected path", () => {
+    if (process.getuid?.() === 0) return;
+    const directory = path.join(home, ".config/opencode");
+    fs.chmodSync(directory, 0o644);
+    try {
+      expect(() => layout()).toThrow(`because ${directory} is not searchable`);
+    } finally {
+      fs.chmodSync(directory, 0o755);
     }
   });
 

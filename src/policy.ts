@@ -34,7 +34,7 @@ export interface RelaxationGroup {
    * default but this group's binaries may reach: absolute paths, paths starting
    * with "~/", or paths starting with one environment variable such as
    * "$SSH_AUTH_SOCK", read when the command starts. An unset variable skips the
-   * entry.
+   * entry. "$TMUX" stands for the tmux socket that variable names.
    */
   allowSockets: string[];
 }
