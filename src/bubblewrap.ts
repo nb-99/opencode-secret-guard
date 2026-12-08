@@ -37,6 +37,12 @@ export const HIDDEN_MARKER = ".secret-guard-hidden";
 const STALE_SPEC_MS = 24 * 60 * 60 * 1000;
 /** How many entries of ignored directories that lead to an allowed file are covered one by one. */
 const PARTIAL_COVER_LIMIT = 4096;
+/** How often a path is followed through nested bind mounts before the layout gives up. */
+const MIRROR_ROUNDS = 4;
+/** The kernel's default fs.mount-max. */
+const DEFAULT_MOUNT_MAX = 100_000;
+/** Mounts left for bubblewrap's own, such as /dev, /proc and the service sockets. */
+const MOUNT_MARGIN = 1000;
 
 // ---- the scan prefilter ----------------------------------------------------
 
@@ -422,6 +428,8 @@ export interface LayoutInput {
   mountinfo?: string;
   /** Directories of host service sockets, hidden at every mount of their file system. */
   services?: string[];
+  /** The kernel's fs.mount-max; by default this host's. */
+  mountMax?: number;
   scanner?: (request: ScanRequest) => ScanResult;
 }
 
@@ -465,10 +473,12 @@ export function fileLayout(input: LayoutInput): FileLayout {
   /**
    * Hides an ignored directory with `restore` brought back inside it. A
    * restored file must stay replaceable by a rename, which needs its real
-   * parent, so each directory that leads to one stays in place, pinned, and
-   * only its other entries are covered, as far as the budget allows.
+   * parent, so each directory that leads to one stays in place, and only its
+   * other entries are covered, as far as the budget allows. A directory that
+   * covers something is pinned, so that no rename can unignore what it covers.
+   * Returns whether `directory` covers or hides anything.
    */
-  const coverIgnored = (directory: string, restore: string[]) => {
+  const coverIgnored = (directory: string, restore: string[]): boolean => {
     const leadsToFile = restore.some((entry) => isInside(entry, directory) && !lstat(entry)?.isDirectory());
     let names: string[] | null = null;
     try {
@@ -478,22 +488,27 @@ export function fileLayout(input: LayoutInput): FileLayout {
     }
     if (!names || names.length > budget.covered) {
       hidden.push({ path: directory, reason: "ignored", restore });
-      return;
+      return true;
     }
     budget.covered -= names.length;
-    pin(directory, "n");
     const restored = new Set(restore);
+    let covering = false;
     for (const name of names) {
       const child = path.join(directory, name);
       const stats = lstat(child);
       if (!stats || restored.has(child)) continue;
       if (stats.isDirectory()) {
-        if (!beneath(child).read) coverIgnored(child, restore.filter((entry) => entry !== child && isInside(entry, child)));
+        if (!beneath(child).read && coverIgnored(child, restore.filter((entry) => entry !== child && isInside(entry, child)))) {
+          covering = true;
+        }
       } else if (!decide(child).read) {
         if (stats.isSymbolicLink()) pin(child, "r");
         else masks.add(child);
+        covering = true;
       }
     }
+    if (covering) pin(directory, "n");
+    return covering;
   };
   const hideIgnored = (directory: string) => {
     if (beneath(directory).read) return;
@@ -533,17 +548,24 @@ export function fileLayout(input: LayoutInput): FileLayout {
   ].filter((root): root is string => root !== null);
   const roots = [...new Set(candidates)].filter((root) => lstat(root)?.isDirectory());
   // A second mount of a protected tree, such as WSLg's /mnt/wslg/distro, shows its files without the masks.
-  const trees = [...roots, ...config.denyRoots.map(realpath).filter((root) => lstat(root)), ...(input.services ?? [])];
-  for (const alias of aliasMounts(trees, input.mountinfo ?? readMountinfo())) {
-    // The repository's ignore list and protected paths would apply only at the alias, not at its usual path.
+  const services = input.services ?? [];
+  const trees = [...roots, ...config.denyRoots.map(realpath).filter((root) => lstat(root)), ...services];
+  const scanned = (target: string) =>
+    roots.some((root) => isInside(target, root)) && !services.some((service) => isInside(target, service));
+  /** Both ends of a bind mount within the scan roots, in each direction; every decision applies at both. */
+  const mirrors: [string, string][] = [];
+  for (const { alias, usual } of aliasMounts(trees, input.mountinfo ?? readMountinfo())) {
+    if (scanned(alias) && scanned(usual)) {
+      mirrors.push([alias, usual], [usual, alias]);
+      continue;
+    }
+    // The repository's ignore list and protected paths would apply only at the usual path, not at the alias.
     if (isInside(canonicalCwd, alias)) {
       throw new Error(
         `secret-guard: the working directory ${canonicalCwd} lies in ${alias}, a second mount of a tree the ` +
-          "Linux sandbox protects. Run the command from the path where that tree is usually mounted.",
+          `Linux sandbox protects. Run the command from ${path.join(usual, path.relative(alias, canonicalCwd))}.`,
       );
     }
-    // Another scan root, such as a temporary directory, is scanned at that path itself.
-    if (roots.includes(alias)) continue;
     const stats = lstat(alias);
     if (stats?.isDirectory()) hidden.push({ path: alias, reason: "alias", restore: roots.filter((root) => isInside(root, alias)) });
     else if (stats && !stats.isSymbolicLink()) masks.add(alias);
@@ -664,6 +686,97 @@ export function fileLayout(input: LayoutInput): FileLayout {
   for (const target of nodes.literals) protect(target, false);
   protect(cache, true);
 
+  /**
+   * The other paths that show `target` through the mirrored bind mounts,
+   * each with the translation that leads there. Only paths that exist count:
+   * a mount beneath one end hides what lies under it at that end.
+   */
+  const views = (target: string): { at: string; translate: (inner: string) => string }[] => {
+    const found = new Map<string, (inner: string) => string>([[target, (inner) => inner]]);
+    let frontier = [target];
+    for (let round = 0; frontier.length > 0; round++) {
+      if (round === MIRROR_ROUNDS) {
+        throw new Error(
+          `secret-guard: ${target} is reached through more nested bind mounts than the Linux sandbox follows, ` +
+            "so it cannot protect every path that shows it.",
+        );
+      }
+      const next: string[] = [];
+      for (const current of frontier) {
+        for (const [from, to] of mirrors) {
+          if (!isInside(current, from)) continue;
+          const image = path.join(to, path.relative(from, current));
+          if (found.has(image) || !lstat(image)) continue;
+          const earlier = found.get(current)!;
+          found.set(image, (inner) => path.join(to, path.relative(from, earlier(inner))));
+          next.push(image);
+        }
+      }
+      frontier = next;
+    }
+    found.delete(target);
+    return [...found].map(([at, translate]) => ({ at, translate }));
+  };
+  /** Whether `test` holds at `target` and at every other path that shows it. */
+  const everywhere = (target: string, test: (at: string) => boolean) =>
+    test(target) && (mirrors.length === 0 || views(target).every((view) => test(view.at)));
+  if (mirrors.length > 0) {
+    // Every mask, hidden directory and read-only pin also applies at each
+    // other path of its entry. A hidden directory or read-only pin that holds
+    // one end of a bind mount also covers the other end. A plain pin needs no
+    // copy: it blocks renames of the entry through every path.
+    const hiddenAt = new Map(hidden.map((entry) => [entry.path, entry]));
+    const addHidden = (entry: Hidden): Hidden | null => {
+      const existing = hiddenAt.get(entry.path);
+      if (existing) {
+        existing.restore.push(...entry.restore);
+        return null;
+      }
+      hiddenAt.set(entry.path, entry);
+      hidden.push(entry);
+      return entry;
+    };
+    const pending = [...hidden];
+    while (pending.length > 0) {
+      const entry = pending.pop()!;
+      const copies: Hidden[] = views(entry.path).map(({ at, translate }) =>
+        ({ path: at, reason: entry.reason, restore: entry.restore.map(translate) }));
+      for (const [from, to] of mirrors) {
+        if (from !== entry.path && isInside(from, entry.path) && concealed(from, [entry]) && lstat(to)) {
+          const restore = entry.restore.filter((restored) => isInside(restored, from))
+            .map((restored) => path.join(to, path.relative(from, restored)));
+          copies.push({ path: to, reason: entry.reason, restore });
+        }
+      }
+      for (const copy of copies) {
+        const added = addHidden(copy);
+        if (added) pending.push(added);
+      }
+    }
+    for (const mask of [...masks]) {
+      for (const { at } of views(mask)) masks.add(at);
+    }
+    const readOnly = [...pins].filter(([, kind]) => kind === "r").map(([target]) => target);
+    for (const seen = new Set(readOnly); readOnly.length > 0;) {
+      const target = readOnly.pop()!;
+      const copies = views(target).map((view) => view.at);
+      for (const [from, to] of mirrors) {
+        if (from !== target && isInside(from, target) && lstat(to)) copies.push(to);
+      }
+      for (const copy of copies) {
+        pin(copy, "r");
+        if (!seen.has(copy)) seen.add(copy), readOnly.push(copy);
+      }
+    }
+    // An entry restored at one path stays hidden unless every path that shows it may be read.
+    for (const entry of hidden) {
+      entry.restore = entry.restore.filter((restored) => {
+        const others = views(restored);
+        return others.length === 0 || [restored, ...others.map((view) => view.at)].every((at) => decide(at).read);
+      });
+    }
+  }
+
   // The launcher reads its markers from the cache while it mounts.
   for (const entry of hidden) {
     if (entry.path !== cache && isInside(cache, entry.path)) entry.restore.push(cache);
@@ -681,20 +794,59 @@ export function fileLayout(input: LayoutInput): FileLayout {
   for (const restored of effective.flatMap((entry) => entry.restore)) {
     const stats = lstat(restored);
     if (!stats) continue;
-    if (stats.isDirectory() ? !beneath(restored).write : !decide(restored).write) pin(restored, "r");
-    else if (stats.isDirectory() && !decide(restored).write) pin(restored, "n");
+    const writable = (at: string) => stats.isDirectory() ? beneath(at).write : decide(at).write;
+    if (!everywhere(restored, writable)) pin(restored, "r");
+    else if (stats.isDirectory() && !everywhere(restored, (at) => decide(at).write)) pin(restored, "n");
   }
   const visible = (target: string) => !concealed(target, effective);
   const missing = [...placeholders].filter((entry) => visible(entry) && !pins.has(entry)).sort(byDepth((entry) => entry));
-  return {
+  // A placeholder would show up in `git status`, also through another path of its directory.
+  const inRepository = (entry: string) =>
+    repoRoot !== null && (isInside(entry, repoRoot) ||
+      (mirrors.length > 0 && views(path.dirname(entry)).some((view) => isInside(path.join(view.at, path.basename(entry)), repoRoot))));
+  const result = {
     hidden: effective,
     masks: [...masks].filter(visible).sort(byDepth((entry) => entry)),
     pins: [...pins].map(([target, kind]) => ({ kind, path: target })).filter((entry) => visible(entry.path))
       .sort(byDepth((entry) => entry.path)),
-    placeholders: missing.filter((entry) => !repoRoot || !isInside(entry, repoRoot)),
-    watches: missing.filter((entry) => repoRoot !== null && isInside(entry, repoRoot)),
+    placeholders: missing.filter((entry) => !inRepository(entry)),
+    watches: missing.filter(inRepository),
     identities,
   };
+  checkMountBudget(result, input.mountinfo ?? readMountinfo(), input.mountMax ?? readMountMax());
+  return result;
+}
+
+/**
+ * Refuses a layout with more mounts than the kernel allows in one mount
+ * namespace. Bubblewrap copies the launcher's namespace, mounts included, and
+ * binds / recursively inside the copy, so each mount counts twice there.
+ */
+function checkMountBudget(layout: Omit<FileLayout, "identities">, mountinfo: string, mountMax: number): void {
+  const host = mountinfo.split("\n").filter((line) => line.includes(" - ")).length;
+  const needed = layout.masks.length + layout.pins.length + layout.placeholders.length + layout.watches.length +
+    layout.hidden.reduce((sum, entry) => sum + 1 + entry.restore.length, 0);
+  const allowed = Math.floor((mountMax - MOUNT_MARGIN) / 2) - host;
+  if (needed <= allowed) return;
+  const perDirectory = new Map<string, number>();
+  for (const mask of layout.masks) perDirectory.set(path.dirname(mask), (perDirectory.get(path.dirname(mask)) ?? 0) + 1);
+  const [largest, count] = [...perDirectory].reduce((best, entry) => entry[1] > best[1] ? entry : best, ["", 0]);
+  throw new Error(
+    `secret-guard: the Linux sandbox needs ${needed} mounts for this command, more than the ${Math.max(allowed, 0)} ` +
+      `this host's fs.mount-max of ${mountMax} leaves.` +
+      (count > 0 ? ` ${largest} alone holds ${count} files that are covered one by one.` : "") +
+      ' Ignore such a directory as a whole in .gitignore, for example "logs/" instead of "*.log", or raise ' +
+      "fs.mount-max.",
+  );
+}
+
+function readMountMax(): number {
+  try {
+    const value = Number.parseInt(fs.readFileSync("/proc/sys/fs/mount-max", "utf8"), 10);
+    return Number.isFinite(value) && value > 0 ? value : DEFAULT_MOUNT_MAX;
+  } catch {
+    return DEFAULT_MOUNT_MAX;
+  }
 }
 
 /** The supported temporary directories that exist, canonical and without duplicates. */
@@ -744,16 +896,21 @@ export function windowsDrives(mountinfo = readMountinfo()): string[] {
   return drives.filter((drive) => !drives.some((outer) => outer !== drive && isInside(drive, outer))).sort();
 }
 
+/** A second view of a tree: `alias` shows the directory usually seen at `usual`. */
+export interface Alias {
+  alias: string;
+  usual: string;
+}
+
 /**
  * Where else the mount table shows each of `trees`: another mount of the same
  * file system that places the tree's files, or those of a mount beneath it,
- * at another path. Masks and the policy's path rules apply to paths, so such a
- * second view would show the files unprotected, even inside a scanned tree. The
- * source of a mount beneath a tree is left alone when a tree holds it.
+ * at another path. Masks and the policy's path rules apply to paths, so the
+ * layout must protect such a second view too.
  */
-export function aliasMounts(trees: string[], mountinfo = readMountinfo()): string[] {
+export function aliasMounts(trees: string[], mountinfo = readMountinfo()): Alias[] {
   const mounts = parseMountinfo(mountinfo);
-  const aliases = new Set<string>();
+  const aliases = new Map<string, Alias>();
   for (const tree of trees) {
     let own: Mount | undefined;
     for (const mount of mounts) {
@@ -762,10 +919,10 @@ export function aliasMounts(trees: string[], mountinfo = readMountinfo()): strin
     if (!own) continue;
     // Each file system directory the tree shows, and where it shows it.
     const views = [
-      { mount: own, inner: path.join(own.root, path.relative(own.mountPoint, tree)), at: tree, beneath: false },
+      { mount: own, inner: path.join(own.root, path.relative(own.mountPoint, tree)), at: tree },
       ...mounts
         .filter((mount) => mount !== own && mount.mountPoint !== tree && isInside(mount.mountPoint, tree))
-        .map((mount) => ({ mount, inner: mount.root, at: mount.mountPoint, beneath: true })),
+        .map((mount) => ({ mount, inner: mount.root, at: mount.mountPoint })),
     ];
     for (const view of views) {
       for (const mount of mounts) {
@@ -775,19 +932,18 @@ export function aliasMounts(trees: string[], mountinfo = readMountinfo()): strin
         if (isInside(view.inner, mount.root)) {
           alias = path.join(mount.mountPoint, path.relative(mount.root, view.inner));
           usual = view.at;
-          // The source of a mount beneath the tree: within a tree, the rules apply at that path too.
-          if (view.beneath && trees.some((other) => isInside(alias, other))) continue;
         } else if (isInside(mount.root, view.inner)) {
           alias = mount.mountPoint;
           usual = path.join(view.at, path.relative(view.inner, mount.root));
         } else {
           continue;
         }
-        if (alias !== usual) aliases.add(alias);
+        if (alias !== usual) aliases.set(`${alias}\0${usual}`, { alias, usual });
       }
     }
   }
-  return [...aliases].sort();
+  return [...aliases.values()].sort((left, right) =>
+    left.alias < right.alias ? -1 : left.alias > right.alias ? 1 : left.usual < right.usual ? -1 : left.usual > right.usual ? 1 : 0);
 }
 
 function readMountinfo(): string {
@@ -953,12 +1109,13 @@ export function writeSpecification(specification: Specification, directory = cac
     `L${path.join(directory, "placeholders.lock")}`,
     `G${path.join(directory, "placeholders")}`,
     ...(specification.empty ? [`E${specification.empty}`] : []),
-    ...specification.watches.map((entry) => `w${entry}`),
     // The launcher mounts in this order. A parent pinned after its child would
     // copy the child's mount, and a mask beneath a hidden directory belongs on
-    // the restored entry, so every parent comes first.
+    // the restored entry, so every parent comes first. A watch becomes a
+    // placeholder when another command's placeholder is already there.
     ...[
       ...specification.placeholders.map((entry) => ({ path: entry, records: [`l${entry}`] })),
+      ...specification.watches.map((entry) => ({ path: entry, records: [`w${entry}`] })),
       ...specification.pins.map((entry) => ({ path: entry.path, records: [`${entry.kind}${entry.path}`] })),
       ...specification.masks.map((entry) => ({ path: entry.path, records: [`M${entry.identity} ${entry.path}`] })),
       ...specification.hidden.map((entry) => ({
