@@ -1335,13 +1335,17 @@ static void undo(struct repairs *repairs) {
  */
 static int move_aside(const char *path, char *target, size_t size) {
     struct repairs repairs = {0};
+    if (path[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
     int directory = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
     int result = -1;
     for (const char *name = path + 1; directory >= 0;) {
         const char *slash = strchr(name, '/');
         size_t length = slash ? (size_t)(slash - name) : strlen(name);
         char component[NAME_MAX + 1];
-        if (path[0] != '/' || length == 0 || length > NAME_MAX) {
+        if (length == 0 || length > NAME_MAX) {
             errno = EINVAL;
             break;
         }

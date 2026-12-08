@@ -398,13 +398,15 @@ keeps pointing where it did, and the rules for its target apply.
 namespace and binds `/` recursively inside the copy, so the layout and the
 host's own mounts count twice there. The resolver counts the layout's mounts
 and refuses a command that would exceed the limit. The refusal names the
-directory whose entries need the most mounts. Ignored files that Git lists one by
-one, such as 50,000 `*.log` files beside a tracked `logs/.gitkeep`, reach the
-limit first. Ignoring the directory as a whole, as `logs/`, avoids it, so the
-refusal suggests that when the directory lies in the repository, and only a
-higher `fs.mount-max` otherwise. The count leaves out host mounts beneath a
-pinned tree, which the pin copies too. The margin of 1,000 mounts that the
-resolver keeps free covers them on ordinary hosts.
+directory whose entries need the most mounts. Ignored files that Git lists
+one by one, such as 50,000 `*.log` files beside a tracked `logs/.gitkeep`,
+reach the limit first. Ignoring the directory as a whole, as `logs/`, avoids
+it, so the refusal suggests that when the directory lies in the repository,
+and only a higher `fs.mount-max` otherwise. For the repository root itself,
+it suggests moving such files into one directory and ignoring that. The count
+leaves out host mounts beneath a pinned tree, which the pin copies too. The
+margin of 1,000 mounts that the resolver keeps free covers them on ordinary
+hosts.
 
 **Placeholders.** A missing protected path, such as `~/.aws/credentials` or
 `~/.config/opencode/opencode.json`, must stay missing, so the mount layout

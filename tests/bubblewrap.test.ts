@@ -331,11 +331,23 @@ describe("layout", () => {
     for (let index = 0; index < 30; index++) write(path.join(certs, `k${index}.pem`));
     try {
       expect(() => layout({ mountMax: 1010 })).toThrow(
-        new RegExp(`needs \\d+ mounts for this command, more than the 5 .*fs.mount-max of 1010 leaves. ${certs} alone needs 30, .* Ignore it as a whole in .gitignore`),
+        new RegExp(`needs \\d+ mounts for this command, more than the 5 .*fs.mount-max of 1010 leaves. ${certs} alone needs 30 of them. Ignore it as a whole in .gitignore`),
       );
       expect(() => layout({ mountMax: 100_000 })).not.toThrow();
     } finally {
       fs.rmSync(certs, { recursive: true });
+    }
+  });
+
+  test("advises collecting files at the repository root into one ignored directory", () => {
+    const files = Array.from({ length: 30 }, (_, index) => path.join(repo, `k${index}.pem`));
+    for (const file of files) write(file);
+    try {
+      expect(() => layout({ mountMax: 1010 })).toThrow(
+        new RegExp(`${repo} alone needs \\d+ of them. Move such files into one directory and ignore it as a whole in .gitignore`),
+      );
+    } finally {
+      for (const file of files) fs.rmSync(file);
     }
   });
 
@@ -345,7 +357,7 @@ describe("layout", () => {
     for (const file of files) write(file);
     try {
       expect(() => layout({ mountMax: 1010, tamper: { ...tamper, literals: [...tamper.literals, ...files] } })).toThrow(
-        new RegExp(`${settings} alone needs 30, one for each entry in it that the sandbox covers or protects. Raise fs.mount-max.$`),
+        new RegExp(`${settings} alone needs 30 of them. Raise fs.mount-max.$`),
       );
     } finally {
       fs.rmSync(settings, { recursive: true });

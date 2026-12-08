@@ -38,7 +38,7 @@ const STALE_SPEC_MS = 24 * 60 * 60 * 1000;
 /** How many entries of ignored directories that lead to an allowed file are covered one by one. */
 const PARTIAL_COVER_LIMIT = 4096;
 /** How many bind mounts in a chain the layout follows from a path before it gives up. */
-const MIRROR_ROUNDS = 4;
+const MAX_BIND_CHAIN = 4;
 /** The kernel's default fs.mount-max. */
 const DEFAULT_MOUNT_MAX = 100_000;
 /** Mounts left for bubblewrap's own, such as /dev, /proc and the service sockets. */
@@ -687,6 +687,7 @@ export function fileLayout(input: LayoutInput): FileLayout {
   for (const target of nodes.literals) protect(target, false);
   protect(cache, true);
   const mirrors = mirrorIndex(mirrored);
+  // Without bind mounts nothing needs copying, and every restore passed the rules when it was chosen.
   if (mirrored.length > 0) applyMirrors({ hidden, masks, pins }, mirrors, (target) => decide(target).read);
 
   // The launcher reads its markers from the cache while it mounts.
@@ -740,7 +741,7 @@ interface Mirrors {
    * the entry, the path there shows another entry, which gets the same cover.
    */
   otherPaths(target: string): { at: string; translate: Translate }[];
-  /** The bind mounts with one end strictly inside `directory` and an existing other end, that end first. */
+  /** The bind mounts with one end strictly inside `directory` and an existing other end, the inside end first. */
   endsInside(directory: string): [string, string][];
   /** Whether `test` holds at `target` and at every other path that shows it. */
   everywhere(target: string, test: (at: string) => boolean): boolean;
@@ -749,10 +750,15 @@ interface Mirrors {
 function mirrorIndex(pairs: Alias[]): Mirrors {
   const targets = new Map<string, string[]>();
   const within = new Map<string, [string, string][]>();
+  const append = <T>(map: Map<string, T[]>, key: string, value: T) => {
+    const list = map.get(key);
+    if (list) list.push(value);
+    else map.set(key, [value]);
+  };
   const add = (from: string, to: string) => {
-    targets.set(from, [...(targets.get(from) ?? []), to]);
+    append(targets, from, to);
     for (let at = path.dirname(from); ; at = path.dirname(at)) {
-      within.set(at, [...(within.get(at) ?? []), [from, to]]);
+      append(within, at, [from, to]);
       if (at === path.dirname(at)) break;
     }
   };
@@ -760,6 +766,18 @@ function mirrorIndex(pairs: Alias[]): Mirrors {
     add(alias, usual);
     add(usual, alias);
   }
+  /** The bind mounts with an end at `directory` or above it, that end first; the entries of a directory share it. */
+  const endsAbove = new Map<string, [string, string][]>();
+  const endsAt = (directory: string): [string, string][] => {
+    let found = endsAbove.get(directory);
+    if (!found) {
+      const parent = path.dirname(directory);
+      const own = (targets.get(directory) ?? []).map((to): [string, string] => [directory, to]);
+      found = parent === directory ? own : [...own, ...endsAt(parent)];
+      endsAbove.set(directory, found);
+    }
+    return found;
+  };
   const otherPaths = (target: string) => {
     if (targets.size === 0) return [];
     const found = new Map<string, Translate>([[target, (inner) => inner]]);
@@ -767,20 +785,22 @@ function mirrorIndex(pairs: Alias[]): Mirrors {
     for (let round = 0; frontier.length > 0; round++) {
       const next: string[] = [];
       for (const current of frontier) {
-        for (let from = current; ; from = path.dirname(from)) {
-          for (const to of targets.get(from) ?? []) {
-            const image = path.join(to, path.relative(from, current));
-            if (found.has(image) || !lstat(image)) continue;
-            const earlier = found.get(current)!;
-            found.set(image, (inner) => path.join(to, path.relative(from, earlier(inner))));
-            next.push(image);
-          }
-          if (from === path.dirname(from)) break;
+        const parent = path.dirname(current);
+        const own = targets.get(current);
+        const ends = parent === current ? endsAt(current)
+          : own ? [...own.map((to): [string, string] => [current, to]), ...endsAt(parent)]
+          : endsAt(parent);
+        for (const [from, to] of ends) {
+          const image = path.join(to, path.relative(from, current));
+          if (found.has(image) || !lstat(image)) continue;
+          const earlier = found.get(current)!;
+          found.set(image, (inner) => path.join(to, path.relative(from, earlier(inner))));
+          next.push(image);
         }
       }
-      if (next.length > 0 && round === MIRROR_ROUNDS) {
+      if (next.length > 0 && round === MAX_BIND_CHAIN) {
         throw new Error(
-          `secret-guard: ${target} is shown through a chain of more than ${MIRROR_ROUNDS} bind mounts, which the ` +
+          `secret-guard: ${target} is shown through a chain of more than ${MAX_BIND_CHAIN} bind mounts, which the ` +
             "Linux sandbox does not follow, so it cannot protect every path that shows it. Remove a bind mount " +
             'from the chain, or use "mode": "files-only".',
         );
@@ -870,13 +890,14 @@ function checkMountBudget(layout: Omit<FileLayout, "identities">, mountinfo: str
   for (const entry of layout.pins) count(entry.path);
   for (const entry of layout.hidden) count(entry.path, 1 + entry.restore.length);
   const [largest, most] = [...perDirectory].reduce((best, entry) => entry[1] > best[1] ? entry : best, ["", 0]);
-  const advice = repoRoot !== null && most > 0 && isInside(largest, repoRoot)
-    ? ' Ignore it as a whole in .gitignore, for example "logs/" instead of "*.log", or raise fs.mount-max.'
-    : " Raise fs.mount-max.";
+  const example = 'for example "logs/" instead of "*.log", or raise fs.mount-max.';
+  const advice = repoRoot === null || most === 0 || !isInside(largest, repoRoot) ? " Raise fs.mount-max."
+    : largest === repoRoot ? ` Move such files into one directory and ignore it as a whole in .gitignore, ${example}`
+    : ` Ignore it as a whole in .gitignore, ${example}`;
   throw new Error(
     `secret-guard: the Linux sandbox needs ${needed} mounts for this command, more than the ${Math.max(allowed, 0)} ` +
       `this host's fs.mount-max of ${mountMax} leaves.` +
-      (most > 0 ? ` ${largest} alone needs ${most}, one for each entry in it that the sandbox covers or protects.` : "") +
+      (most > 0 ? ` ${largest} alone needs ${most} of them.` : "") +
       advice,
   );
 }
