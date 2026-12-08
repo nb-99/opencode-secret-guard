@@ -37,7 +37,7 @@ export const HIDDEN_MARKER = ".secret-guard-hidden";
 const STALE_SPEC_MS = 24 * 60 * 60 * 1000;
 /** How many entries of ignored directories that lead to an allowed file are covered one by one. */
 const PARTIAL_COVER_LIMIT = 4096;
-/** How often a path is followed through nested bind mounts before the layout gives up. */
+/** How many bind mounts in a chain the layout follows from a path before it gives up. */
 const MIRROR_ROUNDS = 4;
 /** The kernel's default fs.mount-max. */
 const DEFAULT_MOUNT_MAX = 100_000;
@@ -439,6 +439,7 @@ export interface LayoutInput {
  */
 export function fileLayout(input: LayoutInput): FileLayout {
   const { config, home, cwd, group, gitignore, tamper, plan } = input;
+  const mountinfo = input.mountinfo ?? readMountinfo();
   const evaluate = accessEvaluator(plan);
   const access = new Map<string, Access>();
   const decide = (target: string): Access => {
@@ -534,7 +535,7 @@ export function fileLayout(input: LayoutInput): FileLayout {
     else if (stats.isSymbolicLink()) pin(root, "r");
     else masks.add(root);
   }
-  for (const drive of input.drives ?? windowsDrives()) {
+  for (const drive of input.drives ?? windowsDrives(mountinfo)) {
     hidden.push({ path: drive, reason: "windows", restore: restoredInside(drive) });
   }
 
@@ -550,13 +551,13 @@ export function fileLayout(input: LayoutInput): FileLayout {
   // A second mount of a protected tree, such as WSLg's /mnt/wslg/distro, shows its files without the masks.
   const services = input.services ?? [];
   const trees = [...roots, ...config.denyRoots.map(realpath).filter((root) => lstat(root)), ...services];
-  const scanned = (target: string) =>
+  const inScanRoots = (target: string) =>
     roots.some((root) => isInside(target, root)) && !services.some((service) => isInside(target, service));
-  /** Both ends of a bind mount within the scan roots, in each direction; every decision applies at both. */
-  const mirrors: [string, string][] = [];
-  for (const { alias, usual } of aliasMounts(trees, input.mountinfo ?? readMountinfo())) {
-    if (scanned(alias) && scanned(usual)) {
-      mirrors.push([alias, usual], [usual, alias]);
+  /** Bind mounts with both ends within the scan roots; every decision applies at both ends. */
+  const mirrored: Alias[] = [];
+  for (const { alias, usual } of aliasMounts(trees, mountinfo)) {
+    if (inScanRoots(alias) && inScanRoots(usual)) {
+      mirrored.push({ alias, usual });
       continue;
     }
     // The repository's ignore list and protected paths would apply only at the usual path, not at the alias.
@@ -685,97 +686,8 @@ export function fileLayout(input: LayoutInput): FileLayout {
   for (const target of tamper.subpaths) protect(target, true);
   for (const target of nodes.literals) protect(target, false);
   protect(cache, true);
-
-  /**
-   * The other paths that show `target` through the mirrored bind mounts,
-   * each with the translation that leads there. Only paths that exist count:
-   * a mount beneath one end hides what lies under it at that end.
-   */
-  const views = (target: string): { at: string; translate: (inner: string) => string }[] => {
-    const found = new Map<string, (inner: string) => string>([[target, (inner) => inner]]);
-    let frontier = [target];
-    for (let round = 0; frontier.length > 0; round++) {
-      if (round === MIRROR_ROUNDS) {
-        throw new Error(
-          `secret-guard: ${target} is reached through more nested bind mounts than the Linux sandbox follows, ` +
-            "so it cannot protect every path that shows it.",
-        );
-      }
-      const next: string[] = [];
-      for (const current of frontier) {
-        for (const [from, to] of mirrors) {
-          if (!isInside(current, from)) continue;
-          const image = path.join(to, path.relative(from, current));
-          if (found.has(image) || !lstat(image)) continue;
-          const earlier = found.get(current)!;
-          found.set(image, (inner) => path.join(to, path.relative(from, earlier(inner))));
-          next.push(image);
-        }
-      }
-      frontier = next;
-    }
-    found.delete(target);
-    return [...found].map(([at, translate]) => ({ at, translate }));
-  };
-  /** Whether `test` holds at `target` and at every other path that shows it. */
-  const everywhere = (target: string, test: (at: string) => boolean) =>
-    test(target) && (mirrors.length === 0 || views(target).every((view) => test(view.at)));
-  if (mirrors.length > 0) {
-    // Every mask, hidden directory and read-only pin also applies at each
-    // other path of its entry. A hidden directory or read-only pin that holds
-    // one end of a bind mount also covers the other end. A plain pin needs no
-    // copy: it blocks renames of the entry through every path.
-    const hiddenAt = new Map(hidden.map((entry) => [entry.path, entry]));
-    const addHidden = (entry: Hidden): Hidden | null => {
-      const existing = hiddenAt.get(entry.path);
-      if (existing) {
-        existing.restore.push(...entry.restore);
-        return null;
-      }
-      hiddenAt.set(entry.path, entry);
-      hidden.push(entry);
-      return entry;
-    };
-    const pending = [...hidden];
-    while (pending.length > 0) {
-      const entry = pending.pop()!;
-      const copies: Hidden[] = views(entry.path).map(({ at, translate }) =>
-        ({ path: at, reason: entry.reason, restore: entry.restore.map(translate) }));
-      for (const [from, to] of mirrors) {
-        if (from !== entry.path && isInside(from, entry.path) && concealed(from, [entry]) && lstat(to)) {
-          const restore = entry.restore.filter((restored) => isInside(restored, from))
-            .map((restored) => path.join(to, path.relative(from, restored)));
-          copies.push({ path: to, reason: entry.reason, restore });
-        }
-      }
-      for (const copy of copies) {
-        const added = addHidden(copy);
-        if (added) pending.push(added);
-      }
-    }
-    for (const mask of [...masks]) {
-      for (const { at } of views(mask)) masks.add(at);
-    }
-    const readOnly = [...pins].filter(([, kind]) => kind === "r").map(([target]) => target);
-    for (const seen = new Set(readOnly); readOnly.length > 0;) {
-      const target = readOnly.pop()!;
-      const copies = views(target).map((view) => view.at);
-      for (const [from, to] of mirrors) {
-        if (from !== target && isInside(from, target) && lstat(to)) copies.push(to);
-      }
-      for (const copy of copies) {
-        pin(copy, "r");
-        if (!seen.has(copy)) seen.add(copy), readOnly.push(copy);
-      }
-    }
-    // An entry restored at one path stays hidden unless every path that shows it may be read.
-    for (const entry of hidden) {
-      entry.restore = entry.restore.filter((restored) => {
-        const others = views(restored);
-        return others.length === 0 || [restored, ...others.map((view) => view.at)].every((at) => decide(at).read);
-      });
-    }
-  }
+  const mirrors = mirrorIndex(mirrored);
+  if (mirrored.length > 0) applyMirrors({ hidden, masks, pins }, mirrors, (target) => decide(target).read);
 
   // The launcher reads its markers from the cache while it mounts.
   for (const entry of hidden) {
@@ -795,15 +707,15 @@ export function fileLayout(input: LayoutInput): FileLayout {
     const stats = lstat(restored);
     if (!stats) continue;
     const writable = (at: string) => stats.isDirectory() ? beneath(at).write : decide(at).write;
-    if (!everywhere(restored, writable)) pin(restored, "r");
-    else if (stats.isDirectory() && !everywhere(restored, (at) => decide(at).write)) pin(restored, "n");
+    if (!mirrors.everywhere(restored, writable)) pin(restored, "r");
+    else if (stats.isDirectory() && !mirrors.everywhere(restored, (at) => decide(at).write)) pin(restored, "n");
   }
   const visible = (target: string) => !concealed(target, effective);
   const missing = [...placeholders].filter((entry) => visible(entry) && !pins.has(entry)).sort(byDepth((entry) => entry));
   // A placeholder would show up in `git status`, also through another path of its directory.
   const inRepository = (entry: string) =>
     repoRoot !== null && (isInside(entry, repoRoot) ||
-      (mirrors.length > 0 && views(path.dirname(entry)).some((view) => isInside(path.join(view.at, path.basename(entry)), repoRoot))));
+      mirrors.otherPaths(path.dirname(entry)).some((other) => isInside(path.join(other.at, path.basename(entry)), repoRoot)));
   const result = {
     hidden: effective,
     masks: [...masks].filter(visible).sort(byDepth((entry) => entry)),
@@ -813,8 +725,131 @@ export function fileLayout(input: LayoutInput): FileLayout {
     watches: missing.filter(inRepository),
     identities,
   };
-  checkMountBudget(result, input.mountinfo ?? readMountinfo(), input.mountMax ?? readMountMax());
+  checkMountBudget(result, mountinfo, input.mountMax ?? readMountMax(), repoRoot);
   return result;
+}
+
+/** Leads from a path beneath an entry to the same path beneath another path that shows the entry. */
+type Translate = (inner: string) => string;
+
+/** The bind mounts whose ends the layout covers alike, indexed by end. */
+interface Mirrors {
+  /**
+   * The other paths that show `target`, each with the translation that leads
+   * there. Only paths that exist count. Where a mount beneath one end shadows
+   * the entry, the path there shows another entry, which gets the same cover.
+   */
+  otherPaths(target: string): { at: string; translate: Translate }[];
+  /** The bind mounts with one end strictly inside `directory` and an existing other end, that end first. */
+  endsInside(directory: string): [string, string][];
+  /** Whether `test` holds at `target` and at every other path that shows it. */
+  everywhere(target: string, test: (at: string) => boolean): boolean;
+}
+
+function mirrorIndex(pairs: Alias[]): Mirrors {
+  const targets = new Map<string, string[]>();
+  const within = new Map<string, [string, string][]>();
+  const add = (from: string, to: string) => {
+    targets.set(from, [...(targets.get(from) ?? []), to]);
+    for (let at = path.dirname(from); ; at = path.dirname(at)) {
+      within.set(at, [...(within.get(at) ?? []), [from, to]]);
+      if (at === path.dirname(at)) break;
+    }
+  };
+  for (const { alias, usual } of pairs) {
+    add(alias, usual);
+    add(usual, alias);
+  }
+  const otherPaths = (target: string) => {
+    if (targets.size === 0) return [];
+    const found = new Map<string, Translate>([[target, (inner) => inner]]);
+    let frontier = [target];
+    for (let round = 0; frontier.length > 0; round++) {
+      const next: string[] = [];
+      for (const current of frontier) {
+        for (let from = current; ; from = path.dirname(from)) {
+          for (const to of targets.get(from) ?? []) {
+            const image = path.join(to, path.relative(from, current));
+            if (found.has(image) || !lstat(image)) continue;
+            const earlier = found.get(current)!;
+            found.set(image, (inner) => path.join(to, path.relative(from, earlier(inner))));
+            next.push(image);
+          }
+          if (from === path.dirname(from)) break;
+        }
+      }
+      if (next.length > 0 && round === MIRROR_ROUNDS) {
+        throw new Error(
+          `secret-guard: ${target} is shown through a chain of more than ${MIRROR_ROUNDS} bind mounts, which the ` +
+            "Linux sandbox does not follow, so it cannot protect every path that shows it. Remove a bind mount " +
+            'from the chain, or use "mode": "files-only".',
+        );
+      }
+      frontier = next;
+    }
+    found.delete(target);
+    return [...found].map(([at, translate]) => ({ at, translate }));
+  };
+  return {
+    otherPaths,
+    endsInside: (directory) => (within.get(directory) ?? []).filter(([, to]) => lstat(to)),
+    everywhere: (target, test) => test(target) && otherPaths(target).every((other) => test(other.at)),
+  };
+}
+
+/**
+ * Applies every mask, hidden directory and read-only pin at each other path
+ * of its entry. A hidden directory or read-only pin that holds one end of a
+ * bind mount also covers the other end, with the cover that suits the entry
+ * there. A plain pin needs no copy: it blocks renames of the entry through
+ * every path. An entry restored at one path stays hidden unless every path
+ * that shows it may be read.
+ */
+function applyMirrors(
+  layout: { hidden: Hidden[]; masks: Set<string>; pins: Map<string, "n" | "r"> },
+  mirrors: Mirrors,
+  readable: (target: string) => boolean,
+): void {
+  const { hidden, masks, pins } = layout;
+  const hiddenAt = new Map(hidden.map((entry) => [entry.path, entry]));
+  const pending = [...hidden];
+  const cover = (target: string, reason: HiddenReason, restore: string[]) => {
+    const stats = lstat(target);
+    if (!stats) return;
+    // A mount cannot cover a symlink; pinned, it keeps pointing where it did.
+    if (stats.isSymbolicLink()) pins.set(target, "r");
+    else if (!stats.isDirectory()) masks.add(target);
+    else if (hiddenAt.has(target)) hiddenAt.get(target)!.restore.push(...restore);
+    else {
+      const entry = { path: target, reason, restore };
+      hiddenAt.set(target, entry);
+      hidden.push(entry);
+      pending.push(entry);
+    }
+  };
+  while (pending.length > 0) {
+    const entry = pending.pop()!;
+    for (const { at, translate } of mirrors.otherPaths(entry.path)) cover(at, entry.reason, entry.restore.map(translate));
+    for (const [from, to] of mirrors.endsInside(entry.path)) {
+      if (!concealed(from, [entry])) continue;
+      const restore = entry.restore.filter((restored) => isInside(restored, from))
+        .map((restored) => path.join(to, path.relative(from, restored)));
+      cover(to, entry.reason, restore);
+    }
+  }
+  for (const mask of [...masks]) {
+    for (const { at } of mirrors.otherPaths(mask)) masks.add(at);
+  }
+  const readOnly = [...pins].filter(([, kind]) => kind === "r").map(([target]) => target);
+  for (const seen = new Set(readOnly); readOnly.length > 0;) {
+    const target = readOnly.pop()!;
+    const copies = [...mirrors.otherPaths(target).map((other) => other.at), ...mirrors.endsInside(target).map(([, to]) => to)];
+    for (const copy of copies) {
+      pins.set(copy, "r");
+      if (!seen.has(copy)) seen.add(copy), readOnly.push(copy);
+    }
+  }
+  for (const entry of hidden) entry.restore = entry.restore.filter((restored) => mirrors.everywhere(restored, readable));
 }
 
 /**
@@ -822,21 +857,27 @@ export function fileLayout(input: LayoutInput): FileLayout {
  * namespace. Bubblewrap copies the launcher's namespace, mounts included, and
  * binds / recursively inside the copy, so each mount counts twice there.
  */
-function checkMountBudget(layout: Omit<FileLayout, "identities">, mountinfo: string, mountMax: number): void {
+function checkMountBudget(layout: Omit<FileLayout, "identities">, mountinfo: string, mountMax: number, repoRoot: string | null): void {
   const host = mountinfo.split("\n").filter((line) => line.includes(" - ")).length;
   const needed = layout.masks.length + layout.pins.length + layout.placeholders.length + layout.watches.length +
     layout.hidden.reduce((sum, entry) => sum + 1 + entry.restore.length, 0);
   const allowed = Math.floor((mountMax - MOUNT_MARGIN) / 2) - host;
   if (needed <= allowed) return;
   const perDirectory = new Map<string, number>();
-  for (const mask of layout.masks) perDirectory.set(path.dirname(mask), (perDirectory.get(path.dirname(mask)) ?? 0) + 1);
-  const [largest, count] = [...perDirectory].reduce((best, entry) => entry[1] > best[1] ? entry : best, ["", 0]);
+  const count = (entry: string, mounts = 1) =>
+    perDirectory.set(path.dirname(entry), (perDirectory.get(path.dirname(entry)) ?? 0) + mounts);
+  for (const entry of [...layout.masks, ...layout.placeholders, ...layout.watches]) count(entry);
+  for (const entry of layout.pins) count(entry.path);
+  for (const entry of layout.hidden) count(entry.path, 1 + entry.restore.length);
+  const [largest, most] = [...perDirectory].reduce((best, entry) => entry[1] > best[1] ? entry : best, ["", 0]);
+  const advice = repoRoot !== null && most > 0 && isInside(largest, repoRoot)
+    ? ' Ignore it as a whole in .gitignore, for example "logs/" instead of "*.log", or raise fs.mount-max.'
+    : " Raise fs.mount-max.";
   throw new Error(
     `secret-guard: the Linux sandbox needs ${needed} mounts for this command, more than the ${Math.max(allowed, 0)} ` +
       `this host's fs.mount-max of ${mountMax} leaves.` +
-      (count > 0 ? ` ${largest} alone holds ${count} files that are covered one by one.` : "") +
-      ' Ignore such a directory as a whole in .gitignore, for example "logs/" instead of "*.log", or raise ' +
-      "fs.mount-max.",
+      (most > 0 ? ` ${largest} alone needs ${most}, one for each entry in it that the sandbox covers or protects.` : "") +
+      advice,
   );
 }
 

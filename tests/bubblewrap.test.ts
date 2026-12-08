@@ -327,16 +327,39 @@ describe("layout", () => {
   });
 
   test("refuses a layout with more mounts than fs.mount-max leaves, naming the largest directory", () => {
-    expect(() => layout({ mountMax: 1010 })).toThrow(/needs \d+ mounts for this command, more than the 5 .*fs.mount-max of 1010/);
-    expect(() => layout({ mountMax: 100_000 })).not.toThrow();
+    const certs = path.join(repo, "certs");
+    for (let index = 0; index < 30; index++) write(path.join(certs, `k${index}.pem`));
+    try {
+      expect(() => layout({ mountMax: 1010 })).toThrow(
+        new RegExp(`needs \\d+ mounts for this command, more than the 5 .*fs.mount-max of 1010 leaves. ${certs} alone needs 30, .* Ignore it as a whole in .gitignore`),
+      );
+      expect(() => layout({ mountMax: 100_000 })).not.toThrow();
+    } finally {
+      fs.rmSync(certs, { recursive: true });
+    }
+  });
+
+  test("advises only a higher fs.mount-max when the largest directory lies outside the repository", () => {
+    const settings = path.join(home, "settings");
+    const files = Array.from({ length: 30 }, (_, index) => path.join(settings, `f${index}`));
+    for (const file of files) write(file);
+    try {
+      expect(() => layout({ mountMax: 1010, tamper: { ...tamper, literals: [...tamper.literals, ...files] } })).toThrow(
+        new RegExp(`${settings} alone needs 30, one for each entry in it that the sandbox covers or protects. Raise fs.mount-max.$`),
+      );
+    } finally {
+      fs.rmSync(settings, { recursive: true });
+    }
   });
 
   describe("bind mounts within the scan roots", () => {
     // A unit test cannot mount, so each bind is a copy of its source plus a mountinfo line.
-    const binds = [["persist/ssh", ".ssh"], ["dotfiles/opencode", ".config/opencode"], ["repo", "repo-view"], ["vault/sub", "vault-view"]];
+    const binds = [["persist/ssh", ".ssh"], ["dotfiles/opencode", ".config/opencode"], ["repo", "repo-view"], ["vault/sub", "vault-view"],
+      ["vault/token", "token-view"]];
     let mountinfo: string;
     beforeAll(() => {
       write(path.join(home, "vault/sub/diary.md"));
+      write(path.join(home, "vault/token"));
       for (const [source, target] of binds) {
         const [from, to] = fs.existsSync(path.join(home, source!)) ? [source!, target!] : [target!, source!];
         fs.cpSync(path.join(home, from), path.join(home, to), { recursive: true });
@@ -347,7 +370,9 @@ describe("layout", () => {
       ].join("\n");
     });
     afterAll(() => {
-      for (const directory of ["persist", "dotfiles", "repo-view", "vault-view", "vault/sub"]) fs.rmSync(path.join(home, directory), { recursive: true });
+      for (const entry of ["persist", "dotfiles", "repo-view", "vault-view", "vault/sub", "vault/token", "token-view"]) {
+        fs.rmSync(path.join(home, entry), { recursive: true });
+      }
     });
 
     test("apply every decision at both ends, so neither end is hidden whole", () => {
@@ -362,6 +387,29 @@ describe("layout", () => {
     test("hide the other end of a bind whose source a hidden directory holds", () => {
       const found = layout({ mountinfo });
       expect(found.hidden).toContainEqual(expect.objectContaining({ path: path.join(home, "vault-view"), reason: "denied" }));
+    });
+
+    test("mask the other end of a file bind whose source a hidden directory holds", () => {
+      const found = layout({ mountinfo });
+      expect(found.masks).toContain(path.join(home, "token-view"));
+      expect(hiddenPaths(found)).not.toContain(path.join(home, "token-view"));
+    });
+
+    test("follow a chain of four bind mounts and refuse a fifth", () => {
+      const chain = path.join(home, "chain");
+      const copies = ["a/x/y/z/.env", "b/x/y/z/.env", "c/x/y/z/.env", "d/x/y/z/.env", "e/x/y/z/.env", "f/.env"];
+      for (const entry of copies) write(path.join(chain, entry));
+      const line = (index: number, source: string, target: string) =>
+        `${200 + index} 85 8:48 ${chain}/${source} ${chain}/${target} rw shared:9 - ext4 /dev/sdd rw`;
+      const links = [line(0, "a", "b"), line(1, "b/x", "c/x"), line(2, "c/x/y", "d/x/y"), line(3, "d/x/y/z", "e/x/y/z")];
+      const four = [mountinfo, ...links].join("\n");
+      try {
+        expect(layout({ mountinfo: four }).masks).toEqual(expect.arrayContaining(copies.slice(0, 5).map((entry) => path.join(chain, entry))));
+        expect(() => layout({ mountinfo: [four, line(4, "e/x/y/z", "f")].join("\n") }))
+          .toThrow(/through a chain of more than 4 bind mounts.*Remove a bind mount from the chain/);
+      } finally {
+        fs.rmSync(chain, { recursive: true });
+      }
     });
 
     test("restore an entry only where every path that shows it may be read", () => {

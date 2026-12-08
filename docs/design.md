@@ -398,9 +398,13 @@ keeps pointing where it did, and the rules for its target apply.
 namespace and binds `/` recursively inside the copy, so the layout and the
 host's own mounts count twice there. The resolver counts the layout's mounts
 and refuses a command that would exceed the limit. The refusal names the
-directory with the most masked files. Ignored files that Git lists one by
+directory whose entries need the most mounts. Ignored files that Git lists one by
 one, such as 50,000 `*.log` files beside a tracked `logs/.gitkeep`, reach the
-limit first. Ignoring the directory as a whole, as `logs/`, avoids it.
+limit first. Ignoring the directory as a whole, as `logs/`, avoids it, so the
+refusal suggests that when the directory lies in the repository, and only a
+higher `fs.mount-max` otherwise. The count leaves out host mounts beneath a
+pinned tree, which the pin copies too. The margin of 1,000 mounts that the
+resolver keeps free covers them on ordinary hosts.
 
 **Placeholders.** A missing protected path, such as `~/.aws/credentials` or
 `~/.config/opencode/opencode.json`, must stay missing, so the mount layout
@@ -421,9 +425,13 @@ watched instead. This also holds for a path the repository shows through a
 bind mount. After the command, the launcher renames anything created there to
 `<path>.secret-guard-quarantine-<time>-<random>`, prints a warning, and turns
 exit status 0 into 1. The 16 random hexadecimal digits keep the command from
-claiming the name in advance. If the command made the directory unwritable,
-the launcher makes it writable through its descriptor for the rename and then
-restores its mode. OpenCode therefore never loads a plugin a command created,
+claiming the name in advance. The launcher walks to the path without following
+symlinks. If the command removed search or write permission from a directory
+on the way, the launcher grants it back through the directory's descriptor
+for the check and the rename, and then restores the mode. If the path still
+cannot be checked or moved, for example because an ancestor is now a symlink,
+the launcher warns, names the path, and also turns exit status 0 into 1.
+OpenCode therefore never loads a plugin a command created without a warning,
 but the command could create it while it ran. A program outside the sandbox
 that creates the path while the command runs has its file moved aside too. A
 watched path that exists already when the launcher starts was created by
@@ -480,13 +488,17 @@ it or a mount beneath it. The two paths are the usual path and the alias.
   follows the file to the other path: each mask, hidden directory and
   read-only pin applies at both. A hidden directory or read-only pin that
   holds one end of the bind mount, such as a `denyRoots` entry, covers the
-  other end whole. An entry restored inside a hidden directory stays hidden
+  other end whole: a directory is hidden, a file is masked, and a symlink is
+  pinned read-only. An entry restored inside a hidden directory stays hidden
   unless the rules let both paths read it, so an `exemptRoots` entry named by
-  one path only is not restored. A plain pin needs no copy, since a mount
-  point cannot be renamed through any path that shows it. Neither path is
-  hidden, and a command may run at either. Both are scanned. The resolver
-  follows bind mounts of bind mounts four levels deep and refuses deeper
-  nesting.
+  one path only is not restored. A relaxation group's `allowPaths` entry
+  likewise opens a file only if the rules open it at both paths. With `~/.ssh`
+  bound from `~/persist/ssh`, for example, the `ssh` group reads a key as
+  empty, because the key's name matches a secret pattern at `~/persist/ssh`.
+  A plain pin needs no copy, since a mount point cannot be renamed through any
+  path that shows it. Neither path is hidden as an alias, and a command may
+  run at either. Both are scanned. The resolver follows a chain of up to four
+  bind mounts from a path and refuses a longer one.
 - **Otherwise,** the alias is hidden as a whole, with the scan roots inside it
   restored. This covers WSLg's second mounts, the source of a bind mount
   outside the scan roots, such as `/persist/ssh` for `~/.ssh`, and a second
