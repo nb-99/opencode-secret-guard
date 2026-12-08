@@ -263,8 +263,9 @@ such as `.opencode/` into one entry. Other files under that parent remain
 denied, and secret patterns are then re-applied, so `node_modules/pkg/.env`
 remains denied. Canonical targets of tracked files are removed from this layer,
 so an ignored symlink cannot make tracked project data unreadable. The list
-is read for each command, and a command may edit `.gitignore`, so one command
-can unignore a path for the next. Only the secret patterns then protect the
+is read for each command, and a command may edit `.gitignore` or rename a
+parent of an anchored pattern such as `/pkg/build/`, so one command can
+unignore a path for the next. Only the secret patterns then protect the
 files there.
 
 Helm templates named `secret.yaml` or `secret.yml` are source files, even
@@ -375,17 +376,31 @@ launcher reads its markers there while it mounts.
 A file bound back could not be replaced by a rename, because it would be a
 mount point in a directory the command cannot write. So when an ignored
 directory holds an allowed file, such as `coverage.out`, it is not hidden.
-The directories that lead to the file stay in place and writable, and each
-is pinned, so no command can rename it to a name Git does not ignore. Each of
+The directories that lead to the file stay in place and writable. Each of
 their other entries is covered: a directory is hidden, a file masked and a
-symlink pinned read-only. These covers count against a budget of 4,096
-entries. An ignored directory beyond the budget is hidden whole, and its
+symlink pinned read-only. Each such directory that covers at least one entry
+is pinned, so no command can rename it to a name Git does not ignore. One that
+covers nothing, such as `reports/` holding only `junit.xml`, stays removable,
+because its rename exposes nothing. Renaming an unignored parent can still
+take a directory out of an anchored pattern such as `/pkg/build/`, as editing
+`.gitignore` can (see [Profile structure](#profile-structure)). The
+directories read this way share one budget of 4,096 listed entries per
+command. An ignored directory beyond the budget is hidden whole, and its
 allowed file is bound back, so a rename cannot replace that file.
 
 A mount point cannot be renamed or removed, so a pinned entry fails with
 `EBUSY` where macOS reports `EPERM`. No mount can cover a symlink, so a
 Git-ignored or `denyRoots` symlink is pinned read-only instead of masked. It
 keeps pointing where it did, and the rules for its target apply.
+
+**Mount limit.** The kernel limits the mounts in one mount namespace to
+`fs.mount-max`, 100,000 by default. bubblewrap copies the launcher's
+namespace and binds `/` recursively inside the copy, so the layout and the
+host's own mounts count twice there. The resolver counts the layout's mounts
+and refuses a command that would exceed the limit. The refusal names the
+directory with the most masked files. Ignored files that Git lists one by
+one, such as 50,000 `*.log` files beside a tracked `logs/.gitkeep`, reach the
+limit first. Ignoring the directory as a whole, as `logs/`, avoids it.
 
 **Placeholders.** A missing protected path, such as `~/.aws/credentials` or
 `~/.config/opencode/opencode.json`, must stay missing, so the mount layout
@@ -402,16 +417,24 @@ after the command, so the placeholder exists only for the command's duration.
 
 **Watches.** Inside the repository, a placeholder would show up in
 `git status`. A missing protected path there, such as `<repo>/.opencode`, is
-watched instead. After the command, the launcher renames anything the command
-created there to `<path>.secret-guard-quarantine-<time>-<random>`, prints a
-warning, and turns exit status 0 into 1. The 16 random hexadecimal digits keep
-the command from claiming the name in advance. OpenCode therefore never loads
-a plugin a command created, but the command could create it while it ran. A
+watched instead. This also holds for a path the repository shows through a
+bind mount. After the command, the launcher renames anything created there to
+`<path>.secret-guard-quarantine-<time>-<random>`, prints a warning, and turns
+exit status 0 into 1. The 16 random hexadecimal digits keep the command from
+claiming the name in advance. If the command made the directory unwritable,
+the launcher makes it writable through its descriptor for the rename and then
+restores its mode. OpenCode therefore never loads a plugin a command created,
+but the command could create it while it ran. A program outside the sandbox
+that creates the path while the command runs has its file moved aside too. A
 watched path that exists already when the launcher starts was created by
 someone else after the scan, so the launcher refuses with "a protected path
-appeared while the command was prepared; retry" and moves nothing. If
-the launcher itself is killed with `SIGKILL`, nothing is quarantined: the
-created path stays, and the next command still treats it as protected.
+appeared while the command was prepared; retry" and moves nothing. The
+exception is another running command's placeholder. One path can be a
+placeholder for one command and a watch for another, for example when
+`~/.config/opencode` is itself a repository. The launcher then keeps that
+placeholder as its own and pins it. If the launcher itself is killed with
+`SIGKILL`, nothing is quarantined: the created path stays, and the next
+command still treats it as protected.
 
 ### Scan
 
@@ -447,14 +470,30 @@ system again at `/mnt/wslg/distro` and the runtime directory at
 the sandbox through `systemd-run --user`. The resolver reads
 `/proc/self/mountinfo` and finds, for each scan root, `denyRoots` entry and
 hidden service directory, every other mount of the same device that shows
-it or a mount beneath it. Each such alias is hidden as a whole, even inside
-a scan root, because the policy's path rules, such as tamper protection, do
-not apply at the alias path. A directory bind-mounted into home, such as
-`~/.ssh` from `/persist/ssh`, is also hidden at its source, unless a scan root
-holds the source, where the rules apply. A working directory inside an alias,
-such as one reached through `/mnt/wslg/distro`, is refused: the repository's
-ignore list and protected paths would apply only there, not at the usual path
-the command could also reach.
+it or a mount beneath it. The two paths are the usual path and the alias.
+
+- **Both paths inside the scan roots,** such as `~/.ssh` bind-mounted from
+  `~/persist/ssh`, or `~/work` from `~/data/work`. The policy's path rules
+  match only one of the paths. A key in `~/persist/ssh` matches no `.ssh`
+  pattern there, and OpenCode's configuration bound from
+  `~/dotfiles/opencode` matches no tamper target there. So every decision
+  follows the file to the other path: each mask, hidden directory and
+  read-only pin applies at both. A hidden directory or read-only pin that
+  holds one end of the bind mount, such as a `denyRoots` entry, covers the
+  other end whole. An entry restored inside a hidden directory stays hidden
+  unless the rules let both paths read it, so an `exemptRoots` entry named by
+  one path only is not restored. A plain pin needs no copy, since a mount
+  point cannot be renamed through any path that shows it. Neither path is
+  hidden, and a command may run at either. Both are scanned. The resolver
+  follows bind mounts of bind mounts four levels deep and refuses deeper
+  nesting.
+- **Otherwise,** the alias is hidden as a whole, with the scan roots inside it
+  restored. This covers WSLg's second mounts, the source of a bind mount
+  outside the scan roots, such as `/persist/ssh` for `~/.ssh`, and a second
+  mount of a `denyRoots` entry or a service directory. A working directory
+  inside such an alias is refused, and the refusal names the same directory
+  at the usual path: the repository's ignore list and protected paths would
+  apply only there, not at the alias the command could also reach.
 
 **Windows drives.** WSL mounts Windows drives such as `/mnt/c` outside every
 scan root, so a secret on them, such as `/mnt/c/Users/<you>/.ssh/id_rsa`,
@@ -532,9 +571,10 @@ the probe fails there until `kernel.apparmor_restrict_unprivileged_userns` is
 - Windows drives, the user runtime directory, container and system bus
   sockets and the SSH agent are hidden. macOS allows Unix sockets. Second
   mounts of protected trees, such as WSLg's `/mnt/wslg/distro`, are hidden
-  too.
+  too. A bind mount within the scan roots stays visible at both paths, with
+  the stricter rules of the two applied at each.
 - A checkout on a case-insensitive, unknown or unlistable file system is
-  refused.
+  refused. So is a command whose layout would exceed `fs.mount-max`.
 - A setuid binary runs without gaining privilege. macOS refuses to run it.
 - `cleanup_temp` deletes the ordinary contents of a directory whose own name
   matches a secret pattern, such as `.env/`, and keeps the directory. macOS
