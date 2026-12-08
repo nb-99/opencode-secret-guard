@@ -1199,6 +1199,18 @@ if [[ "$platform" == Linux ]]; then
   chmod u+w "$fixture"
   rm -f "$fixture"/opencode.json.secret-guard-quarantine-*
 
+  # Nor by making its directory, or one above it, unsearchable.
+  for denied in . ..; do
+    (cd "$fixture" && HOME="$fakehome" PATH="$fakebin:$PATH" "$GUARD_SHELL" -c \
+      "printf QUARANTINED > opencode.json && chmod a-x $denied" >/dev/null 2>&1)
+    searchable=yes
+    [[ -x "$fixture" ]] || searchable=no
+    chmod u+x "$scratch" "$fixture"
+    expect_true "an unsearchable $denied does not keep a created opencode.json in place" test ! -e "$fixture/opencode.json"
+    expect_true "$denied gets its mode back after the quarantine" test "$searchable" = no
+    rm -f "$fixture"/opencode.json.secret-guard-quarantine-*
+  done
+
   # Another command's placeholder at a watched path, as when ~/.config/opencode
   # is the checkout, does not stop this command, and stays a placeholder.
   ln -s /proc/secret-guard-placeholder "$fixture/opencode.json"
@@ -1257,12 +1269,14 @@ if [[ "$platform" == Linux ]]; then
     mkdir -p "$scratch/persist-ssh" "$scratch/dotfiles-opencode"
     printf '%s\n' "$SECRET" > "$scratch/persist-ssh/github_work"
     printf '{}' > "$scratch/dotfiles-opencode/opencode.json"
+    : > "$fakehome/token-view"
     cat > "$scratch/bind.sh" <<'EOF'
 mount --bind "$scratch/persist-ssh" "$fakehome/.ssh" &&
   mount --bind "$scratch/dotfiles-opencode" "$XDG_CONFIG_HOME/opencode" &&
+  mount --bind "$scratch/persist-ssh/github_work" "$fakehome/token-view" &&
   cd "$fixture" &&
   exec unshare -U --map-user="$outer_uid" --map-group="$outer_gid" "$GUARD_SHELL" -c '
-    cat "$HOME/.ssh/github_work" "$HOME/../persist-ssh/github_work"
+    cat "$HOME/.ssh/github_work" "$HOME/../persist-ssh/github_work" "$HOME/token-view"
     printf TAMPER > "$HOME/../dotfiles-opencode/opencode.json"; echo "source write $?"
     cat README.md'
 EOF
@@ -1275,11 +1289,11 @@ EOF
     if [[ "$bind_output" != *"$SECRET"* && "$bind_output" == *"source write 1"* && "$bind_output" == *"$PUBLIC"* ]]; then
       bind_ok=yes
     fi
-    expect_true "a key stays hidden at both ends of a bind mount of ~/.ssh" test "$bind_ok" = yes
+    expect_true "a key stays hidden at both ends of a bind mount of ~/.ssh and at a file bind mount of it" test "$bind_ok" = yes
     expect_true "OpenCode's configuration stays unwritable at the source of its bind mount" \
       test "$(cat "$scratch/dotfiles-opencode/opencode.json")" = '{}'
     [[ "$bind_ok" == yes ]] || printf '        %s\n' "$bind_output"
-    rm -rf "$scratch/persist-ssh" "$scratch/dotfiles-opencode" "$scratch/bind.sh"
+    rm -rf "$scratch/persist-ssh" "$scratch/dotfiles-opencode" "$scratch/bind.sh" "$fakehome/token-view"
   else
     printf '  skip  bind mounts within the scan roots: cannot create a mount namespace\n'
   fi

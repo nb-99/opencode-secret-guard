@@ -1276,65 +1276,137 @@ static int rename_aside(int parent, const char *name, char *target, size_t size)
     return renamed;
 }
 
+/* Directories whose mode the quarantine changed, with the modes to set back. */
+struct repairs {
+    size_t count;
+    int fd[64];
+    mode_t mode[64];
+};
+
 /*
- * Moves a watched path aside. The command may have made its directory
- * unwritable to keep it in place, so the directory is made writable for the
- * rename and then gets its mode back.
+ * Adds `bits` to the mode of the directory `fd`. The command may have removed
+ * them to keep a watched path from being checked or moved. On failure, errno
+ * keeps the error that made the repair necessary.
  */
-static int move_aside(const char *path, char *target, size_t size) {
-    const char *slash = strrchr(path, '/');
-    char directory[PATH_MAX];
-    size_t length = slash == path ? 1 : (size_t)(slash - path);
-    if (!slash || length >= sizeof directory) {
-        errno = ENAMETOOLONG;
+static int grant(struct repairs *repairs, int fd, mode_t bits) {
+    int cause = errno;
+    struct stat info;
+    if (repairs->count == sizeof repairs->fd / sizeof *repairs->fd || fstat(fd, &info) != 0 ||
+        (info.st_mode & bits) == bits) {
+        errno = cause;
         return -1;
     }
-    memcpy(directory, path, length);
-    directory[length] = '\0';
-    int parent = open(directory, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (parent < 0) return -1;
-    int renamed = rename_aside(parent, slash + 1, target, size);
-    struct stat info;
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     char self[64];
-    snprintf(self, sizeof self, "/proc/self/fd/%d", parent);
-    if (renamed != 0 && (errno == EACCES || errno == EPERM) && fstat(parent, &info) == 0 &&
-        chmod(self, (info.st_mode & 07777) | S_IWUSR | S_IXUSR) == 0) {
-        renamed = rename_aside(parent, slash + 1, target, size);
-        int saved = errno;
-        if (chmod(self, info.st_mode & 07777) != 0)
-            fprintf(stderr, "secret-guard: cannot restore the mode of %s: %s\n", directory, strerror(errno));
-        errno = saved;
+    snprintf(self, sizeof self, "/proc/self/fd/%d", copy);
+    if (copy < 0 || chmod(self, (info.st_mode & 07777) | bits) != 0) {
+        if (copy >= 0) close(copy);
+        errno = cause;
+        return -1;
+    }
+    repairs->fd[repairs->count] = copy;
+    repairs->mode[repairs->count++] = info.st_mode & 07777;
+    return 0;
+}
+
+/* Sets back the modes that `grant` changed, the latest first. */
+static void undo(struct repairs *repairs) {
+    while (repairs->count > 0) {
+        size_t index = --repairs->count;
+        char self[64], directory[PATH_MAX];
+        snprintf(self, sizeof self, "/proc/self/fd/%d", repairs->fd[index]);
+        if (chmod(self, repairs->mode[index]) != 0) {
+            int saved = errno;
+            ssize_t length = readlink(self, directory, sizeof directory - 1);
+            directory[length < 0 ? 0 : length] = '\0';
+            fprintf(stderr, "secret-guard: cannot restore the mode of %s: %s\n", directory, strerror(saved));
+        }
+        close(repairs->fd[index]);
+    }
+}
+
+/*
+ * Moves a watched path aside. Returns 1 when it did, 0 when nothing exists
+ * there, and -1 when the path could not be checked or moved. The path is
+ * walked without following symlinks, so a directory replaced by one fails the
+ * walk. The command may have removed search or write permission from a
+ * directory on the way to keep the path in place, so such a directory gets it
+ * back for the move and then its mode back.
+ */
+static int move_aside(const char *path, char *target, size_t size) {
+    struct repairs repairs = {0};
+    int directory = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int result = -1;
+    for (const char *name = path + 1; directory >= 0;) {
+        const char *slash = strchr(name, '/');
+        size_t length = slash ? (size_t)(slash - name) : strlen(name);
+        char component[NAME_MAX + 1];
+        if (path[0] != '/' || length == 0 || length > NAME_MAX) {
+            errno = EINVAL;
+            break;
+        }
+        memcpy(component, name, length);
+        component[length] = '\0';
+        struct stat info;
+        int found = fstatat(directory, component, &info, AT_SYMLINK_NOFOLLOW);
+        if (found != 0 && errno == EACCES && grant(&repairs, directory, S_IXUSR) == 0)
+            found = fstatat(directory, component, &info, AT_SYMLINK_NOFOLLOW);
+        if (found != 0) {
+            if (errno == ENOENT) result = 0;
+            break;
+        }
+        if (!slash) {
+            int renamed = rename_aside(directory, component, target, size);
+            if (renamed != 0 && (errno == EACCES || errno == EPERM) &&
+                grant(&repairs, directory, S_IWUSR | S_IXUSR) == 0)
+                renamed = rename_aside(directory, component, target, size);
+            result = renamed == 0 ? 1 : -1;
+            break;
+        }
+        if (!S_ISDIR(info.st_mode)) {
+            /* A file where a directory was leaves nothing at the path; a symlink could lead anywhere. */
+            if (S_ISLNK(info.st_mode)) errno = ELOOP;
+            else result = 0;
+            break;
+        }
+        int next = openat(directory, component, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(directory);
+        directory = next;
+        name = slash + 1;
     }
     int saved = errno;
-    close(parent);
+    if (directory >= 0) close(directory);
+    undo(&repairs);
     errno = saved;
-    return renamed;
+    return result;
 }
 
 /*
  * A missing protected path inside the checkout gets no placeholder, which Git
  * would list. Once the sandbox has exited, no process of the command is left,
  * so whatever now exists there was created during the command. It is moved
- * aside, where OpenCode does not load it. Returns whether anything was moved.
+ * aside, where OpenCode does not load it. Returns whether anything was found
+ * there or could not be checked.
  */
 static int quarantine(const struct spec *spec) {
-    int moved = 0;
+    int flagged = 0;
     for (size_t index = 0; index < spec->item_count; index++) {
         const struct item *item = &spec->items[index];
-        struct stat info;
-        if (item->kind != 'w' || lstat(item->path, &info) != 0) continue;
+        if (item->kind != 'w') continue;
         char target[NAME_MAX + 1];
-        if (move_aside(item->path, target, sizeof target) != 0) {
-            fprintf(stderr, "secret-guard: the command created %s, which OpenCode loads at its next start, and it "
-                            "could not be moved aside: %s. Remove it before you restart OpenCode.\n",
+        int moved = move_aside(item->path, target, sizeof target);
+        if (moved == 0) continue;
+        if (moved < 0) {
+            fprintf(stderr, "secret-guard: cannot check or move aside %s, which OpenCode loads at its next start: %s. "
+                            "Remove whatever the command left there before you restart OpenCode.\n",
                     item->path, strerror(errno));
         } else {
             fprintf(stderr, "secret-guard: the command created %s, which OpenCode loads at its next start. "
                             "It was moved to %s beside it.\n", item->path, target);
         }
-        moved = 1;
+        flagged = 1;
     }
-    return moved;
+    return flagged;
 }
 
 static volatile sig_atomic_t child_pid;
@@ -1359,8 +1431,8 @@ static int launch(const char *file, int deletion, char **program) {
     for (size_t index = 0; index < spec.item_count; index++)
         if (spec.items[index].kind == 'l') create_placeholder(&spec.items[index], registry);
     /*
-     * Anything at a watched path after the command was then created while it
-     * ran, almost always by the command itself.
+     * Whatever appears at a watched path once this check passes was created
+     * while the command ran, almost always by the command itself.
      */
     for (size_t index = 0; index < spec.item_count; index++) {
         struct item *item = &spec.items[index];
