@@ -1,0 +1,31 @@
+docs/design.md
+  s_135539e2813889::t_e5c766404fe5cf 401-409
+native/secret-guard-launch.c
+  s_135539e2813889::t_e224276c102d33 1338-1341,1348
+src/bubblewrap.ts
+  s_135539e2813889::t_c0a9825221bf28 690
+  s_135539e2813889::t_efec1e8a7f5d3c 893-896,900
+  s_135539e2813889::t_7035f7848cff84 41
+  s_135539e2813889::t_8f9cd7b8b467ed 744,753-757,759,761,769-780,788,793-798,801,803
+  s_135539e2813889::t_6d899be96e7906 789-792
+tests/bubblewrap.test.ts
+  s_135539e2813889::t_ba4d09e3fe4e60 334,342-350
+  s_135539e2813889::t_9d122a6e64af51 360
+  s_135539e2813889::t_e89da1ea3d1878 351-353
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "67c7c1db177e9f6b1d7114e601415098ff470e39",
+  "prompts": {},
+  "sessions": {
+    "s_135539e2813889": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dbf340976ffegIlGQ4gj8mlR2d",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
