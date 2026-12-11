@@ -219,6 +219,7 @@ describe("layout", () => {
     mountMax?: number;
     config?: GuardConfig;
     serviceSockets?: string[];
+    temporary?: string[];
   } = {}): FileLayout {
     const group = options.group ?? null;
     const targets = options.tamper ?? tamper;
@@ -226,8 +227,8 @@ describe("layout", () => {
     const gitignore = gitignoreRules(policy.tools.git, repo, policy.artifactAllowlist, 0);
     const plan = buildAccessPlan({ config: policy, home, group, gitignore, tamper: targets });
     return fileLayout({
-      config: policy, home, cwd: options.cwd ?? repo, group, gitignore, tamper: targets, plan, temporary: [],
-      drives: options.drives ?? [], mountinfo: options.mountinfo ?? "", mountMax: options.mountMax,
+      config: policy, home, cwd: options.cwd ?? repo, group, gitignore, tamper: targets, plan,
+      temporary: options.temporary ?? [], drives: options.drives ?? [], mountinfo: options.mountinfo ?? "", mountMax: options.mountMax,
       scanner: options.scanner ?? referenceScan, serviceSockets: options.serviceSockets,
     });
   }
@@ -553,16 +554,26 @@ describe("layout", () => {
     const drive = path.join(home, "winc");
     const memory = path.join(drive, "vault/memory");
     write(path.join(memory, "note.md"));
+    write(path.join(memory, ".env"));
     const exempt = validateConfig({ ...rawPolicy, exemptRoots: [memory] }, "test", home);
     const unknown = (request: ScanRequest) => ({
       ...referenceScan(request),
       unknown: request.roots.includes(memory) ? [{ path: memory, magic: "1021997" }] : [],
     });
+    const insensitive = (request: ScanRequest) => ({
+      ...referenceScan(request),
+      insensitive: request.roots.includes(memory) ? [memory] : [],
+    });
     try {
-      const found = layout({ drives: [drive], config: exempt, scanner: unknown });
-      expect(found.hidden).toContainEqual({ path: drive, reason: "windows", restore: [memory] });
-      expect(found.hidden).toContainEqual({ path: memory, reason: "lookup", restore: [] });
-      expect(() => layout({ drives: [drive], config: exempt, scanner: unknown, cwd: memory })).toThrow(/unknown lookup semantics/);
+      for (const scanner of [unknown, insensitive]) {
+        const found = layout({ drives: [drive], config: exempt, scanner });
+        expect(found.hidden).toContainEqual({ path: drive, reason: "windows", restore: [memory] });
+        expect(found.hidden).toContainEqual({ path: memory, reason: "lookup", restore: [] });
+        expect([...found.masks, ...found.pins.map((pin) => pin.path)].filter((target) => target.startsWith(memory))).toEqual([]);
+        expect(() => layout({ drives: [drive], config: exempt, scanner, cwd: memory })).toThrow(/semantics|regardless of case/);
+      }
+      expect(() => layout({ drives: [drive], config: exempt, scanner: unknown, temporary: [memory] }))
+        .toThrow(/unknown lookup semantics/);
     } finally {
       fs.rmSync(drive, { recursive: true });
     }
