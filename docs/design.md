@@ -655,10 +655,11 @@ Measured on WSL2 (kernel 6.18, 24 threads) with the installed package, for
 
 The first command after a cold file cache took 1.5 s. Each `denyRoots` or
 `exemptRoots` entry on a Windows drive costs time, because every lookup on
-the drive is slow: the two entries in the last case add about 180 ms. The resolver accounts
-for almost all of the latency; `bun` itself starts in 5 ms, so the scan and
-Git's ignored-path list dominate. The allowlisted dependency tree adds no
-mounts and no measurable latency, because it stays visible and writable. Each
+the drive is slow: the two entries in the last case add about 180 ms. The
+resolver accounts for almost all of the latency; `bun` itself starts in 5 ms,
+so the scan and Git's ignored-path list dominate. The allowlisted dependency
+tree adds no mounts and no measurable latency, because it stays visible and
+writable. Each
 masked secret also pins the directories between it and its scan root, so the
 3,000 `.env` files, each in its own directory, take 6,000 mounts. A Windows
 drive costs a tmpfs, a marker and a remount, whatever it holds. Each mount
