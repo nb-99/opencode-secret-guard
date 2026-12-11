@@ -497,10 +497,10 @@ mounts, could open a secret under another spelling. Such a directory is
 hidden. If it is the repository, the working directory, the home directory
 or a temporary directory, or contains the repository or the working
 directory, the command is refused with the remedy: move the checkout to a
-Linux file system or use `files-only`. An entry restored inside a hidden
-directory is only hidden, such as an `exemptRoots` entry on a Windows drive.
-A directory the scan cannot list is hidden for the same reason, and refused
-when it contains the working directory.
+Linux file system or use `files-only`. Any other directory restored inside a
+hidden one, such as an `exemptRoots` or `allowPaths` entry on a Windows
+drive, is only hidden. A directory the scan cannot list is hidden for the
+same reason, and refused when it contains the working directory.
 
 **Second mounts.** Masks cover paths, so a second mount of the same file
 system shows the files without them. WSLg, for example, mounts the root file
@@ -651,20 +651,20 @@ Measured on WSL2 (kernel 6.18, 24 threads) with the installed package, for
 | A repository whose allowlisted `node_modules` has 72,540 entries     | 375–400 ms | 919 (51)             |
 | A repository with 3,000 `.env` files and 200 ignored directories     | 650–720 ms | 7,119 (51)           |
 | A checkout on `/mnt/c`                                               | 395 ms     | refused              |
-| This repository with a policy that names two paths on `/mnt/c`      | 590–630 ms | not measured         |
+| This repository with a policy that names three paths on `/mnt/c`    | 590–630 ms | not measured         |
 
 The first command after a cold file cache took 1.5 s. Each `denyRoots` or
 `exemptRoots` entry on a Windows drive costs time, because every lookup on
-the drive is slow: the two entries in the last case add about 180 ms. The
+the drive is slow: the three entries in the last case add about 180 ms. The
 resolver accounts for almost all of the latency; `bun` itself starts in 5 ms,
 so the scan and Git's ignored-path list dominate. The allowlisted dependency
 tree adds no mounts and no measurable latency, because it stays visible and
-writable. Each
-masked secret also pins the directories between it and its scan root, so the
-3,000 `.env` files, each in its own directory, take 6,000 mounts. A Windows
-drive costs a tmpfs, a marker and a remount, whatever it holds. Each mount
-adds about 0.04 ms. The launcher closes each entry's descriptors once the entry is
-mounted, so the descriptor count does not grow with the layout.
+writable. Each masked secret also pins the directories between it and its
+scan root, so the 3,000 `.env` files, each in its own directory, take 6,000
+mounts. A Windows drive costs a tmpfs, a marker and a remount, whatever it
+holds. Each mount adds about 0.04 ms. The launcher closes each entry's
+descriptors once the entry is mounted, so the descriptor count does not grow
+with the layout.
 
 ## Renames and hard links
 
