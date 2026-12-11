@@ -47,6 +47,7 @@
     "/\\.aws/",
     "/\\.azure/",
     "/\\.kube/",
+    "/\\.talos/",
     "/\\.config/gcloud/",
     "/\\.docker/config\\.json$",
     "/\\.terraform\\.d/credentials\\.tfrc\\.json$",
@@ -54,7 +55,9 @@
     "/\\.config/sops/age/",
     "/\\.config/gh/hosts\\.yml$",
     "/\\.config/glab-cli/",
+    "/Library/Application Support/glab-cli/",
     "/\\.config/fj/",
+    "/\\.config/fgj/",
     "/\\.config/hub$",
     "/\\.config/github-copilot/",
     "/\\.local/share/opencode/(auth|account)\\.json$"
@@ -141,13 +144,16 @@
       "binaries": [
         "kubectl",
         "helm",
+        "helmfile",
         "k9s",
         "kubectx",
         "kubens",
+        "kubeseal",
         "stern",
         "flux",
         "argocd",
-        "kustomize"
+        "kustomize",
+        "velero"
       ]
     },
     "npm": {
@@ -187,7 +193,9 @@
         ".netrc",
         ".config/gh",
         ".config/glab-cli",
+        "Library/Application Support/glab-cli",
         ".config/fj",
+        ".config/fgj",
         ".config/hub"
       ],
       "allowEnvironment": [
@@ -208,7 +216,19 @@
         "fj",
         "fgj",
         "hub",
-        "jj"
+        "jj",
+        "ansible",
+        "ansible-playbook",
+        "ansible-inventory"
+      ]
+    },
+    "talos": {
+      "allowPaths": [
+        ".talos"
+      ],
+      "allowEnvironment": [],
+      "binaries": [
+        "talosctl"
       ]
     }
   },
@@ -230,6 +250,7 @@
     { "binary": "argocd", "args": ["account", "generate-token"] },
     { "binary": "argocd", "args": ["admin", "initial-password"] },
     { "binary": "gh", "args": ["auth", "token"] },
+    { "binary": "fgj", "args": ["auth", "token"] },
     { "binary": "glab", "args": ["auth", "status", "(-t|--show-token)"] },
     { "binary": "git", "args": ["credential(-osxkeychain|-store|-cache)?", "(fill|get)"] },
     { "binary": "npm", "args": ["config", "get", ".*[aA]uth[tT]oken.*"] },
@@ -245,7 +266,10 @@
     { "binary": "tofu", "args": ["show", "-json"] },
     { "binary": "sops", "args": ["(-d|--decrypt|decrypt)"] },
     { "binary": "age", "args": ["(-d|--decrypt)"] },
-    { "binary": "gpg", "args": ["(-d|--decrypt|--export-secret-keys?|--export-secret-subkeys)"] }
+    { "binary": "gpg", "args": ["(-d|--decrypt|--export-secret-keys?|--export-secret-subkeys)"] },
+    { "binary": "talosctl", "args": ["kubeconfig"] },
+    { "binary": "talosctl", "args": ["config", "new"] },
+    { "binary": "talosctl", "args": ["gen", "secrets"] }
   ],
   "denyRoots": [
     "~/.config/secrets"

@@ -495,6 +495,10 @@ describe("findSecretPrinting — invocations whose output is the secret", () => 
     ["security find-generic-password -s x -w", "security find-generic-password -s x -w"],
     ["sops -d secrets.yaml", "sops -d secrets.yaml"],
     ["sops decrypt secrets.yaml", "sops decrypt secrets.yaml"],
+    ["fgj auth token", "fgj auth token"],
+    ["talosctl kubeconfig --merge=false -", "talosctl kubeconfig --merge=false -"],
+    ["talosctl config new", "talosctl config new"],
+    ["talosctl gen secrets -o secrets.yaml", "talosctl gen secrets -o secrets.yaml"],
   ])("refuses %s", (command, expected) => {
     expect(find(command)).toBe(expected);
   });
@@ -519,6 +523,9 @@ describe("findSecretPrinting — invocations whose output is the secret", () => 
     "rg 'get-token' docs/",
     "security list-keychains",
     "sops updatekeys secrets.yaml",
+    "fgj auth status",
+    "talosctl health",
+    "talosctl config info",
     "",
   ])("allows %s", (command) => {
     expect(find(command)).toBeNull();
@@ -563,5 +570,23 @@ describe("findSecretPrinting — invocations whose output is the secret", () => 
     const analysis = analyzeCommand("gh auth token", { ...config, secretPrintingCommands: rules });
     expect(analysis.refusal).toBe("gh auth token");
     expect(analysis.group).toBe("ssh");
+  });
+});
+
+describe("shipped default relaxation groups", () => {
+  const shipped = loadConfig(process.env.OPENCODE_SECRET_GUARD_CONFIG ?? `${import.meta.dir}/../policy/default.json`);
+
+  test.each([
+    ["helmfile diff", "kube"],
+    ["kubeseal --fetch-cert", "kube"],
+    ["velero backup get", "kube"],
+    ["ansible all -m ping", "ssh"],
+    ["ansible-playbook site.yml", "ssh"],
+    ["ansible-inventory --list", "ssh"],
+    ["fgj pr list", "ssh"],
+    ["glab mr list", "ssh"],
+    ["talosctl health", "talos"],
+  ])("resolves %s to %s", (command, expected) => {
+    expect(resolveGroup(command, shipped)).toBe(expected);
   });
 });

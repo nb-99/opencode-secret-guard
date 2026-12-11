@@ -68,6 +68,16 @@ describe("access plan", () => {
     expect(access(`${home}/.aws/credentials`)).toEqual({ read: false, write: false });
   });
 
+  test("guards fgj, macOS glab-cli, and talos configs and relaxes them for their groups", () => {
+    expect(access(`${home}/.config/fgj/config.yaml`)).toEqual({ read: false, write: false });
+    expect(access(`${home}/.config/fgj/config.yaml`, "ssh")).toEqual({ read: true, write: true });
+    expect(access(`${home}/Library/Application Support/glab-cli/config.yml`)).toEqual({ read: false, write: false });
+    expect(access(`${home}/Library/Application Support/glab-cli/config.yml`, "ssh")).toEqual({ read: true, write: true });
+    expect(access(`${home}/.talos/config`)).toEqual({ read: false, write: false });
+    expect(access(`${home}/.talos/config`, "talos")).toEqual({ read: true, write: true });
+    expect(access(`${home}/.talos/config`, "kube")).toEqual({ read: false, write: false });
+  });
+
   test("a deny root is never relaxed or excepted", () => {
     expect(access(`${home}/.config/secrets/.env.example`)).toEqual({ read: false, write: false });
   });

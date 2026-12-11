@@ -861,6 +861,7 @@ be able to read _indirectly_ — denying them outright breaks git-over-SSH,
 | `npm`   | `npm`, `pnpm`, `yarn`, `bun`, `npx`                       | `~/.npmrc`                                                            | `NPM_TOKEN`, `NODE_AUTH_TOKEN`  |
 | `gcp`   | `gcloud`, `gsutil`                                        | `~/.config/gcloud`                                                    | `GOOGLE_*`, `CLOUDSDK_*`        |
 | `azure` | `az`                                                      | `~/.azure`                                                            | `AZURE_*`, `ARM_*`              |
+| `talos` | `talosctl`                                                | `~/.talos`                                                            | —                               |
 
 This is a credential-scoping boundary, not a capability sandbox for the group
 binary itself. Once selected, the binary and its subprocesses can read that
