@@ -1,0 +1,27 @@
+tests/bubblewrap.test.ts
+  s_135539e2813889::t_a4cbaf585ca949 552-570
+docs/design.md
+  s_135539e2813889::t_771e50d5493cb2 549-552
+  s_135539e2813889::t_2ae05ddbd0c016 654,656-658
+  s_135539e2813889::t_e041cf376c5c1e 497-503
+README.md
+  s_135539e2813889::t_8b4b44d02fa962 229
+src/bubblewrap.ts
+  s_135539e2813889::t_af182d984a3ed8 625-626,628,630,708-709,711
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "da999638d16bf856df3625ddc82966a3ecd4a2b5",
+  "prompts": {},
+  "sessions": {
+    "s_135539e2813889": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dbf340976ffegIlGQ4gj8mlR2d",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
