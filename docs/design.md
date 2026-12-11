@@ -494,10 +494,13 @@ one, and the tracked Helm-template exception applies as on macOS.
 The scan also checks each file system. A directory on a file system whose
 lookup is case-insensitive (ext4 casefold) or unknown, such as WSL's 9p
 mounts, could open a secret under another spelling. Such a directory is
-hidden. If it contains the repository or the working directory, the command
-is refused with the remedy: move the checkout to a Linux file system or use
-`files-only`. A directory the scan cannot list is hidden for the same reason,
-and refused when it contains the working directory.
+hidden. If it is the repository, the working directory, the home directory
+or a temporary directory, or contains the repository or the working
+directory, the command is refused with the remedy: move the checkout to a
+Linux file system or use `files-only`. An entry restored inside a hidden
+directory is only hidden, such as an `exemptRoots` entry on a Windows drive.
+A directory the scan cannot list is hidden for the same reason, and refused
+when it contains the working directory.
 
 **Second mounts.** Masks cover paths, so a second mount of the same file
 system shows the files without them. WSLg, for example, mounts the root file
@@ -543,7 +546,10 @@ a service socket is masked.
 scan root, so a secret on them, such as `/mnt/c/Users/<you>/.ssh/id_rsa`,
 would stay readable. Every drvfs mount is hidden as a whole. A command
 cannot read or write Windows files. Windows programs on `PATH` cannot start
-either, since they live on the hidden drive.
+either, since they live on the hidden drive. An `exemptRoots` entry on a
+drive stays hidden too, because the scan cannot check the drive's file
+system. OpenCode's file tools still reach it. Binding such an entry back
+without a scan is tracked in #79.
 
 ### Isolation beyond files
 
@@ -645,8 +651,11 @@ Measured on WSL2 (kernel 6.18, 24 threads) with the installed package, for
 | A repository whose allowlisted `node_modules` has 72,540 entries     | 375–400 ms | 919 (51)             |
 | A repository with 3,000 `.env` files and 200 ignored directories     | 650–720 ms | 7,119 (51)           |
 | A checkout on `/mnt/c`                                               | 395 ms     | refused              |
+| This repository with a policy that names two paths on `/mnt/c`      | 590–630 ms | not measured         |
 
-The first command after a cold file cache took 1.5 s. The resolver accounts
+The first command after a cold file cache took 1.5 s. Each `denyRoots` or
+`exemptRoots` entry on a Windows drive costs time, because every lookup on
+the drive is slow: the two entries in the last case add about 180 ms. The resolver accounts
 for almost all of the latency; `bun` itself starts in 5 ms, so the scan and
 Git's ignored-path list dominate. The allowlisted dependency tree adds no
 mounts and no measurable latency, because it stays visible and writable. Each

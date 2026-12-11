@@ -549,6 +549,25 @@ describe("layout", () => {
     expect(() => layout({ drives: [drive], cwd: drive })).toThrow(/Windows drive/);
   });
 
+  test("hides an exempt root on a Windows drive when its file system cannot be checked", () => {
+    const drive = path.join(home, "winc");
+    const memory = path.join(drive, "vault/memory");
+    write(path.join(memory, "note.md"));
+    const exempt = validateConfig({ ...rawPolicy, exemptRoots: [memory] }, "test", home);
+    const unknown = (request: ScanRequest) => ({
+      ...referenceScan(request),
+      unknown: request.roots.includes(memory) ? [{ path: memory, magic: "1021997" }] : [],
+    });
+    try {
+      const found = layout({ drives: [drive], config: exempt, scanner: unknown });
+      expect(found.hidden).toContainEqual({ path: drive, reason: "windows", restore: [memory] });
+      expect(found.hidden).toContainEqual({ path: memory, reason: "lookup", restore: [] });
+      expect(() => layout({ drives: [drive], config: exempt, scanner: unknown, cwd: memory })).toThrow(/unknown lookup semantics/);
+    } finally {
+      fs.rmSync(drive, { recursive: true });
+    }
+  });
+
   test("finds Windows drives in a mountinfo table", () => {
     const mountinfo = [
       "85 1 8:48 / / rw,relatime shared:1 - ext4 /dev/sdd rw",

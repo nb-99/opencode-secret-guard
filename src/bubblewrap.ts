@@ -622,12 +622,12 @@ export function fileLayout(input: LayoutInput): FileLayout {
 
   // Scan roots, without duplicates; a root inside another is skipped by the outer walk.
   const workRoot = repoRoot ?? (isInside(canonicalCwd, canonicalHome) ? null : canonicalCwd);
+  const primaryRoots = [workRoot, canonicalHome, ...(input.temporary ?? temporaryDirectories(config))]
+    .filter((root): root is string => root !== null);
   const candidates = [
-    workRoot,
-    canonicalHome,
-    ...(input.temporary ?? temporaryDirectories(config)),
+    ...primaryRoots,
     ...hidden.flatMap((entry) => entry.restore.filter((restored) => lstat(restored)?.isDirectory())),
-  ].filter((root): root is string => root !== null);
+  ];
   const roots = [...new Set(candidates)].filter((root) => lstat(root)?.isDirectory());
   // A second mount of a protected tree, such as WSLg's /mnt/wslg/distro, shows its files without the masks.
   const services = input.services ?? [];
@@ -705,8 +705,10 @@ export function fileLayout(input: LayoutInput): FileLayout {
 
   const covers = (directory: string) =>
     directory === canonicalCwd || (repoRoot !== null && isInside(repoRoot, directory)) || isInside(canonicalCwd, directory);
+  // A directory restored inside a hidden one, such as an `exemptRoots` entry on
+  // a Windows drive, stays hidden instead.
   const refuseUnless = (directory: string, problem: string) => {
-    if (roots.includes(directory) || covers(directory)) {
+    if (primaryRoots.includes(directory) || covers(directory)) {
       throw new Error(
         `secret-guard: ${directory} ${problem}, so the Linux sandbox cannot protect the secret files in it. ` +
           "Move the checkout to a Linux file system such as one under your home directory, or use " +
