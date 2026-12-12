@@ -105,16 +105,20 @@ test("reports request sizes, queue waits and screen totals", () => {
   const report = summarizeDecisionLog([
     review({ modelCalled: true, reason: "model-approved", scores: SCORES, requestBytes: 1_000, queuedMs: 40,
       screen: { chunks: 5, cached: 2, asked: 3, selected: 1, failed: false } }),
-    review({ modelCalled: true, reason: "model-approved", scores: SCORES, requestBytes: 3_000 }),
+    review({ modelCalled: true, reason: "model-approved", scores: SCORES, retried: true,
+      requestCount: 2, requestBytes: 5_000, requestMaxBytes: 3_000,
+      screen: { runs: 2, failedRuns: 2, chunks: 6, cached: 1, asked: 5, selected: 2, failed: true } }),
   ]);
   expect(report).toMatchObject({
-    requests: { count: 2, bytes: 4_000, maxBytes: 3_000 }, queued: { count: 1, maxMs: 40 },
-    screens: { runs: 1, chunks: 5, cached: 2, asked: 3, selected: 1 }, tokens: { reported: 0 },
+    modelCalls: 3,
+    requests: { count: 3, bytes: 6_000, maxBytes: 3_000 }, queued: { count: 1, maxMs: 40 },
+    screens: { runs: 3, failed: 2, chunks: 11, cached: 3, asked: 8, selected: 3 }, tokens: { reported: 0 },
   });
   const text = formatReport(report);
-  expect(text).toContain("Request size: 2 requests, 2000 bytes average, 3000 maximum");
+  expect(text).toContain("Asks reviewed: 2; eligible: 0; model calls: 3");
+  expect(text).toContain("Request size: 3 requests, 2000 bytes average, 3000 maximum");
   expect(text).toContain("Queued reviews: 1, longest wait 40 ms");
-  expect(text).toContain("Restriction screen: 1 runs, 0 failed; chunks 5, cached 2, asked 3, selected 1");
+  expect(text).toContain("Restriction screen: 3 runs, 2 failed; chunks 11, cached 3, asked 8, selected 3");
 });
 
 test("never prints a value the guard does not write, such as a terminal escape", () => {

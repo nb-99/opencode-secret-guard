@@ -495,12 +495,16 @@ interface ReviewInfo {
   cancelledBy?: string;
   skipDetail?: SkipDetail;
   tags?: Set<EvidenceTag>;
-  screen?: { chunks: number; cached: number; asked: number; selected: number; failed: boolean };
+  screen?: { runs?: number; failedRuns?: number; chunks: number; cached: number; asked: number; selected: number; failed: boolean };
   usage?: ReviewUsage;
   /** Time spent waiting for a review slot, when the review waited. */
   queuedMs?: number;
-  /** Size of the judgment request sent to the backend. */
+  /** Judgment requests sent to the backend across attempts (1 or 2). */
+  requestCount?: number;
+  /** Total size of judgment requests sent to the backend. */
   requestBytes?: number;
+  /** Largest single judgment request sent to the backend. */
+  requestMaxBytes?: number;
 }
 
 interface ReviewWindow {
@@ -619,11 +623,14 @@ export async function setupPermissionReview(
   // A local endpoint can need longer than the 10 second default; see review-backends.ts.
   const deadlineMs = settings.endpoint?.deadlineMs ?? settings.opencode?.deadlineMs ?? dependencies.deadlineMs;
   const credentials = credentialCheck(secrets);
-  const history = createReviewHistory(sessions, location, credentials, (sessionID, entry) => {
-    if (settings.logPayloads) recordPayload({
+  const history = createReviewHistory(
+    sessions,
+    location,
+    credentials,
+    settings.logPayloads ? (sessionID, entry) => recordPayload({
       event: "user-message", sessionID: safeID(sessionID), messageID: safeID(entry.id), deliveredAt: entry.at ?? null, text: entry.text,
-    });
-  });
+    }) : undefined,
+  );
   const inspectScratch = () => {
     try { return secrets.cleanupRoot ? inspectScratchRoot(secrets.cleanupRoot) : undefined; }
     catch { return undefined; }
@@ -837,14 +844,21 @@ export async function setupPermissionReview(
         const current = currentScratch();
         const targets = (external ?? []).filter((item) => !scratchResource(current, item))
           .map((item) => item.endsWith("/*") ? item.slice(0, -2) : item);
-        if (externalCwd && !inScratch(current, cwd)) targets.push(cwd);
+        const dotdotCwd = externalCwd && Boolean(input.workdir?.split(path.sep).includes(".."));
+        if (externalCwd && (dotdotCwd || !inScratch(current, cwd))) targets.push(cwd);
         const authority = window.root ?? window.target;
         const [related, git] = await Promise.all([
           outsideProject && external !== null && !redacted ? relatedTargets(ctx, targets,
             [...window.previousUsers, ...authority.users].map((user) => user.text), credentials, signal) : undefined,
           secrets.tools && !redacted ? gitEvidence({ command: input.command, cwd, git: secrets.tools.git, credentials, signal }) : undefined,
         ]);
-        return { related_targets: related, git };
+        const allRelated = !dotdotCwd && (related?.allRelated ?? false);
+        const relatedTargetsList = allRelated ? related?.targets : related?.targets.filter((target) => target.source === "reference");
+        return {
+          ...(relatedTargetsList?.length ? { related_targets: relatedTargetsList } : {}),
+          allRelated,
+          ...(git ? { git } : {}),
+        };
       };
       let contexts = await read();
       const pausedSince = liveFor(sessionID).pausedSince;
@@ -855,8 +869,9 @@ export async function setupPermissionReview(
       }
       if (gate.lifted) lift(sessionID, pausedSince);
       const facts = await collect(contexts);
-      Object.assign(action, facts);
-      if (facts.related_targets) info.related = true;
+      if (facts.related_targets) action.related_targets = facts.related_targets;
+      if (facts.git) action.git = facts.git;
+      if (facts.allRelated) info.related = true;
       const explicitOnly = (outsideProject && !info.related) || needsExplicitConsent(input.command);
       const build = (parsed: ReviewWindow, ready: EvidenceInput["gate"], budget: number) => buildEvidence({
         action, ...parsed, gate: ready, budget, credentials,
@@ -890,7 +905,16 @@ export async function setupPermissionReview(
             call: { signal: screenController.signal, trace, onRequest, label: "screen" },
             room: budget - Buffer.byteLength(JSON.stringify(state)),
           });
-          info.screen = { chunks: result.chunks, cached: result.cached, asked: result.asked, selected: result.selected, failed: result.failed };
+          const failedRuns = (info.screen ? (info.screen.failedRuns ?? (info.screen.failed ? 1 : 0)) : 0) + (result.failed ? 1 : 0);
+          info.screen = info.screen ? {
+            runs: (info.screen.runs ?? 1) + 1,
+            ...(failedRuns > 1 ? { failedRuns } : {}),
+            chunks: info.screen.chunks + result.chunks,
+            cached: info.screen.cached + result.cached,
+            asked: info.screen.asked + result.asked,
+            selected: info.screen.selected + result.selected,
+            failed: info.screen.failed || result.failed,
+          } : { chunks: result.chunks, cached: result.cached, asked: result.asked, selected: result.selected, failed: result.failed };
           evidence.tags.add("screen");
           if (result.failed) state.context_warnings.screen_failed = true;
           if (omittedOriginals && !result.complete) throw new Ineligible("history-incomplete");
@@ -907,7 +931,6 @@ export async function setupPermissionReview(
           clearTimeout(screenTimer);
           signal.removeEventListener("abort", stopScreen);
         }
-        if (signal.aborted) throw new Ineligible("deadline");
       };
 
       // Both attempts share one call binding, slot, cancellation signal and deadline.
@@ -928,7 +951,10 @@ export async function setupPermissionReview(
         info.tags = evidence.tags;
         await screen(evidence, budget, questions);
         if (signal.aborted) throw new Ineligible("deadline");
-        info.requestBytes = backend.requestBytes(request);
+        const bytes = backend.requestBytes(request);
+        info.requestCount = (info.requestCount ?? 0) + 1;
+        info.requestBytes = (info.requestBytes ?? 0) + bytes;
+        info.requestMaxBytes = Math.max(info.requestMaxBytes ?? 0, bytes);
         const judgment = await channel.judge(request, { signal, trace, onRequest });
         if (judgment.usage) {
           const usage = { ...info.usage };
@@ -1160,7 +1186,7 @@ export async function setupPermissionReview(
       const verdict = outcome.proposed ?? (outcome.allow ? "allow" : "ask");
       const category = info.cancelledBy ? (info.cancelledBy.startsWith("session.inbox.") ? "user" : "session") :
         ["target-changed", "call-changed", "scratch-changed"].includes(outcome.reason) ? "target" :
-        ["session-changed", "session-location"].includes(outcome.reason) ? "session" :
+        outcome.reason === "session-changed" || (outcome.reason === "session-location" && modelCalled) ? "session" :
         ["session-rejected", "context-rejected-turn"].includes(outcome.reason) && modelCalled ? "refusal" : undefined;
       if (category) info.changes = [...new Set<ReviewChange>([...(info.changes ?? []), category])];
       const details = {
@@ -1194,6 +1220,7 @@ export async function setupPermissionReview(
         ...(info.usage?.inputTokens === undefined ? {} : { inputTokens: info.usage.inputTokens }),
         ...(info.usage?.outputTokens === undefined ? {} : { outputTokens: info.usage.outputTokens }),
         ...(info.requestBytes === undefined ? {} : { requestBytes: info.requestBytes }),
+        ...(info.requestCount && info.requestCount > 1 ? { requestCount: info.requestCount, requestMaxBytes: info.requestMaxBytes } : {}),
         ...(info.queuedMs === undefined ? {} : { queuedMs: info.queuedMs }),
         ...(outcome.basis === undefined ? {} : { basis: outcome.basis }),
         ...(outcome.explicitOnly ? { explicitOnly: true } : {}),

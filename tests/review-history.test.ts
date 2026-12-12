@@ -255,4 +255,147 @@ describe("review history", () => {
     await h.deliver("m1");
     expect(h.persisted).toEqual([]);
   });
+
+  test("stops reading invalidated sessions when payload persistence is disabled", async () => {
+    let gets = 0;
+    let contexts = 0;
+    const window: unknown[] = [user("m1", "check parser")];
+    const history = createReviewHistory(
+      {
+        get: async ({ sessionID }) => { gets++; return { ...ROOT, id: sessionID }; },
+        context: async () => { contexts++; return window.slice(); },
+      },
+      "/repo",
+      credentials,
+    );
+    history.event("session.inbox.delivered", { sessionID: "ses_root", inboxID: "m1" });
+    await flush();
+    history.event("permission.replied", { sessionID: "ses_root", requestID: "r", reply: "reject" });
+    for (let i = 2; i <= 5; i++) {
+      window.push(user(`m${i}`, `msg ${i}`));
+      history.event("session.inbox.delivered", { sessionID: "ses_root", inboxID: `m${i}` });
+      await flush();
+    }
+    expect({ gets, contexts }).toEqual({ gets: 1, contexts: 1 });
+  });
+
+  test("caches non-root sessions until moved or deleted without re-reading", async () => {
+    let gets = 0;
+    let directory = "/other";
+    const history = createReviewHistory(
+      {
+        get: async ({ sessionID }) => { gets++; return { id: sessionID, location: { directory } }; },
+        context: async () => [user("m1", "hi")],
+      },
+      "/repo",
+      credentials,
+    );
+    for (let i = 1; i <= 4; i++) {
+      history.event("session.inbox.delivered", { sessionID: "ses_other", inboxID: `o${i}` });
+      await flush();
+    }
+    expect(gets).toBe(1);
+    directory = "/repo";
+    history.event("session.moved", { sessionID: "ses_other" });
+    history.event("session.inbox.delivered", { sessionID: "ses_other", inboxID: "m1" });
+    await flush();
+    expect(gets).toBe(2);
+  });
+
+  test("stale sessions.get resolving after session.moved does not poison the ignored cache", async () => {
+    let releaseFirstGet!: () => void;
+    let gets = 0;
+    let directory = "/other";
+    const persisted: string[] = [];
+    const history = createReviewHistory(
+      {
+        get: async ({ sessionID }) => {
+          gets++;
+          if (gets === 1) {
+            const loc = directory;
+            await new Promise<void>((resolve) => { releaseFirstGet = resolve; });
+            return { id: sessionID, location: { directory: loc } };
+          }
+          return { id: sessionID, location: { directory } };
+        },
+        context: async () => [user("m2", "deploy")],
+      },
+      "/repo",
+      credentials,
+      (_sessionID, entry) => persisted.push(entry.text),
+    );
+    history.event("session.inbox.delivered", { sessionID: "ses_move", inboxID: "m1" });
+    directory = "/repo";
+    history.event("session.moved", { sessionID: "ses_move" });
+    releaseFirstGet();
+    await flush();
+    history.event("session.inbox.delivered", { sessionID: "ses_move", inboxID: "m2" });
+    await flush();
+    history.dispose();
+    expect(gets).toBe(2);
+    expect(persisted).toEqual(["deploy"]);
+  });
+
+  test("persists readable messages from a partially compacted batch while still failing closed", async () => {
+    let releaseFirst!: () => void;
+    let reads = 0;
+    const persisted: Array<string | null> = [];
+    const history = createReviewHistory(
+      {
+        get: async ({ sessionID }) => ({ ...ROOT, id: sessionID }),
+        context: async () => {
+          reads++;
+          if (reads === 1) {
+            await new Promise<void>((resolve) => { releaseFirst = resolve; });
+            return [user("m1", "Review the tests.")];
+          }
+          return [compaction("c1"), user("m3", "Summarize the results.")];
+        },
+      },
+      "/repo",
+      credentials,
+      (_sessionID, entry) => persisted.push(entry.id),
+    );
+    history.event("session.inbox.delivered", { sessionID: "ses_root", inboxID: "m1" });
+    await flush();
+    history.event("session.inbox.delivered", { sessionID: "ses_root", inboxID: "m2" });
+    history.event("session.inbox.delivered", { sessionID: "ses_root", inboxID: "m3" });
+    releaseFirst();
+    await flush();
+    expect(persisted).toEqual(["m1", "m3"]);
+    expect(history.prior("ses_root", parseContext([compaction("c1"), user("m3", "Summarize the results.")], credentials))).toEqual([]);
+    history.dispose();
+  });
+
+  test("does not overlap context reads for a session after history eviction", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let active = 0;
+    let peak = 0;
+    const history = createReviewHistory(
+      {
+        get: async ({ sessionID }) => {
+          if (sessionID !== "ses_root") await gate;
+          return { id: sessionID, location: { directory: "/repo" }, parentID: sessionID === "ses_root" ? null : "ses_root" };
+        },
+        context: async () => {
+          peak = Math.max(peak, ++active);
+          await gate;
+          active--;
+          return [user("m1", "a"), user("m2", "b")];
+        },
+      },
+      "/repo",
+      credentials,
+    );
+    history.event("session.inbox.delivered", { sessionID: "ses_root", inboxID: "m1" });
+    await flush();
+    for (let i = 0; i < MAX_SESSIONS; i++) history.event("session.inbox.delivered", { sessionID: `ses_${i}`, inboxID: `c_${i}` });
+    history.event("session.inbox.delivered", { sessionID: "ses_root", inboxID: "m2" });
+    await flush();
+    release();
+    await flush();
+    history.dispose();
+    expect({ peak, active }).toEqual({ peak: 1, active: 0 });
+  });
 });

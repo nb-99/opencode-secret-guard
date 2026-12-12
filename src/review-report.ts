@@ -152,17 +152,19 @@ export function summarizeDecisionLog(lines: Iterable<string>): DecisionReport {
     report.tokens.input += count(entry.inputTokens);
     report.tokens.output += count(entry.outputTokens);
     if (entry.requestBytes !== undefined) {
-      report.requests.count++;
-      report.requests.bytes += count(entry.requestBytes);
-      report.requests.maxBytes = Math.max(report.requests.maxBytes, count(entry.requestBytes));
+      const requestCount = count(entry.requestCount) || 1;
+      const requestBytes = count(entry.requestBytes);
+      report.requests.count += requestCount;
+      report.requests.bytes += requestBytes;
+      report.requests.maxBytes = Math.max(report.requests.maxBytes, count(entry.requestMaxBytes) || requestBytes);
     }
     if (entry.queuedMs !== undefined) {
       report.queued.count++;
       report.queued.maxMs = Math.max(report.queued.maxMs, count(entry.queuedMs));
     }
     if (isRecord(entry.screen)) {
-      report.screens.runs++;
-      if (entry.screen.failed === true) report.screens.failed++;
+      report.screens.runs += count(entry.screen.runs) || 1;
+      report.screens.failed += count(entry.screen.failedRuns) || (entry.screen.failed === true ? 1 : 0);
       for (const field of ["chunks", "cached", "asked", "selected"] as const) report.screens[field] += count(entry.screen[field]);
     }
     if (entry.modelCalled !== true) {
@@ -170,7 +172,7 @@ export function summarizeDecisionLog(lines: Iterable<string>): DecisionReport {
       bump(report.skips, reason);
       continue;
     }
-    report.modelCalls++;
+    report.modelCalls += count(entry.requestCount) || 1;
     if (!isRecord(entry.scores)) {
       report.failed++;
       continue;

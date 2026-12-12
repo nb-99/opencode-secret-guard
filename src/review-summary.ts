@@ -1,7 +1,7 @@
 /** Per-session review totals and the sidebar layout built from them. */
 import { guidanceFor } from "./review-notes.ts";
 import {
-  authorizationScore, changeText, CHECK_KEYS, failedChecks, MAX_REVIEW_STATUSES, negativeThreshold, parseReviewStatus,
+  authorizationScore, changeText, CHECK_KEYS, failedChecks, formatPercent, MAX_REVIEW_STATUSES, negativeThreshold, parseReviewStatus,
   parseScores, positiveThreshold, SCORE_KEYS, scorePasses,
   type CheckKey, type ReviewAvailability, type ReviewScores, type ReviewStatus,
 } from "./review-status.ts";
@@ -284,7 +284,7 @@ export function panelSection(
   const reviews = summary ? `${reviewCount(summary.reviews)} · ` : "";
   // The text API relaxes the positive limit; the latest status says whether it applies.
   const limits = source &&
-    `≥${percent(positiveThreshold(source.threshold, latest?.explains))} ≤${percent(negativeThreshold(source.threshold))}`;
+    `≥${formatPercent(positiveThreshold(source.threshold, latest?.explains))} ≤${formatPercent(negativeThreshold(source.threshold))}`;
   const lines: PanelLine[] = source
     ? [[{ text: `${reviews}${source.mode} · limits ${limits}`, tone: "muted" }]]
     : [];

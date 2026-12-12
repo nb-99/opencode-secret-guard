@@ -305,7 +305,8 @@ in
         description = ''
           When evidence does not fit the review request, ask the same review
           backend which left-out chunks state rules for the agent, and send
-          those chunks unchanged. A failure only loses the extra excerpts.
+          those chunks unchanged. A failure only loses the extra excerpts,
+          except when restored pre-compaction history was omitted (`history-incomplete`).
         '';
       };
 

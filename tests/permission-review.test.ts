@@ -700,8 +700,11 @@ describe("observe", () => {
     expect((await reviewed(fake)).effect).toBe("allow");
     expect(fake.counts.fetch).toBe(2);
     expect(fake.records.at(-1)).toMatchObject({
-      reason: "model-approved", changes: ["compaction"], retried: true, scores: APPROVE,
+      reason: "model-approved", changes: ["compaction"], retried: true, requestCount: 2, scores: APPROVE,
     });
+    const sizes = fake.requests.map((request) => Buffer.byteLength(request.init.body as string));
+    expect(fake.records.at(-1)?.requestBytes).toBe(sizes[0]! + sizes[1]!);
+    expect(fake.records.at(-1)?.requestMaxBytes).toBe(Math.max(...sizes));
   });
 
   test.each(["plain", "attachment", "refusal"])("compaction replaces a live window: %s", async (kind) => {
@@ -1435,7 +1438,11 @@ describe("working directory", () => {
     await fake.call(call("call_2"));
     await evaluate(fake, evaluation({ action: "external_directory", resources: [workdir, fixture], source, effect: "allow" }));
     expect((await evaluate(fake, evaluation({ source }))).effect).toBe("ask");
+    expect(JSON.parse(fake.requests[2]!.init.body).state.pending_action.related_targets).toEqual([
+      { directory: workdir, source: "reference", name: "client", description: "Ask before editing." },
+    ]);
     expect(fake.records.at(-1)).toMatchObject({ explicitOnly: true, reason: "model-not-authorized" });
+    expect(fake.records.at(-1)?.related).toBeUndefined();
     expect(JSON.stringify(fake.records)).not.toContain(workdir);
   });
 
@@ -2129,9 +2136,13 @@ describe("lifecycle", () => {
     (fake.ctx as any).session.get = async () => session ?? root();
     expect((await reviewed(fake)).effect).toBe("ask");
     for (const entry of [fake.records.at(-1)!, fake.rpc.events.at(-1)!.data]) {
-      expect(entry).toMatchObject({ reason: "session-location", proposed: "allow", applied: "ask", modelCalled: true });
+      expect(entry).toMatchObject({ reason: "session-location", proposed: "allow", applied: "ask", modelCalled: true, changes: ["session"], retried: false });
       expect(entry.scores).toEqual(APPROVE);
     }
+    expect((await reviewed(fake, shellCall("bun test", "call_2"), evaluation({ source: { type: "tool", messageID: "msg_1", id: "call_2" } }))).effect).toBe("ask");
+    expect(fake.records.at(-1)).toMatchObject({ reason: "session-location", modelCalled: false });
+    expect(fake.records.at(-1)?.changes).toBeUndefined();
+    expect(fake.records.at(-1)?.retried).toBeUndefined();
   });
 
   test.each(["end", "fail"] as const)("an event stream that %ss stops review", async (how) => {
