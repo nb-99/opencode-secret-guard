@@ -31,6 +31,8 @@ import { configPath, opencodeCacheDirectory, opencodeConfigDirectory, opencodeDa
  */
 export interface TamperTargets {
   literals: string[];
+  /** Subset of literals protected only because a target lies below them. */
+  ancestorOnly?: string[];
   subpaths: string[];
 }
 
@@ -106,14 +108,18 @@ export function bothPaths(target: string): string[] {
  * Protecting the node forbids renaming, deleting or replacing it — not
  * writing inside it, which stays governed by the target's own rule.
  */
-function ancestors(target: string): string[] {
-  const found: string[] = [];
-  let current = path.dirname(target);
-  while (current !== path.dirname(current)) {
-    found.push(current);
-    current = path.dirname(current);
+function protectedLiterals(direct: Set<string>, trees: Set<string>, home?: string) {
+  const literals = new Set(direct);
+  for (const target of [...direct, ...trees]) {
+    if (home && !isInside(target, home)) continue;
+    let current = path.dirname(target);
+    while (current !== home && current !== path.dirname(current)) {
+      literals.add(current);
+      current = path.dirname(current);
+    }
   }
-  return found;
+  const all = [...literals].sort();
+  return { literals: all, ancestorOnly: all.filter((p) => !direct.has(p) && !trees.has(p)) };
 }
 
 /**
@@ -182,11 +188,7 @@ export function tamperTargets(options: {
     subpaths: new Set([...subpaths].flatMap(bothPaths)),
   };
 
-  for (const target of [...resolved.literals, ...resolved.subpaths]) {
-    for (const ancestor of ancestors(target)) resolved.literals.add(ancestor);
-  }
-
-  return { literals: [...resolved.literals].sort(), subpaths: [...resolved.subpaths].sort() };
+  return { ...protectedLiterals(resolved.literals, resolved.subpaths), subpaths: [...resolved.subpaths].sort() };
 }
 
 export function mayBeTamperProtected(target: PatternPath, targets: TamperTargets): boolean {
@@ -212,13 +214,11 @@ export function isTamperProtected(target: string, targets: TamperTargets): boole
  * Ancestors stop below `$HOME`, which the user cannot rename anyway, and are
  * only collected for paths under it.
  */
-export function protectedNodes(config: GuardConfig, home: string): { regexes: string[]; literals: string[] } {
+export function protectedNodes(config: GuardConfig, home: string) {
   const regexes = config.secretPatterns
     .filter((pattern) => pattern.endsWith("/"))
     .map((pattern) => `${pattern.slice(0, -1)}$`);
 
-  const literals = new Set<string>();
-  const canonicalHome = realpath(home);
   const roots = [
     ...config.denyRoots,
     ...Object.values(config.relaxationGroups).flatMap((group) =>
@@ -226,14 +226,5 @@ export function protectedNodes(config: GuardConfig, home: string): { regexes: st
     ),
   ].map(realpath);
 
-  for (const root of roots) {
-    literals.add(root);
-    if (!isInside(root, canonicalHome)) continue;
-    let current = path.dirname(root);
-    while (current !== canonicalHome && current !== path.dirname(current)) {
-      literals.add(current);
-      current = path.dirname(current);
-    }
-  }
-  return { regexes, literals: [...literals].sort() };
+  return { regexes, ...protectedLiterals(new Set(roots), new Set(), realpath(home)) };
 }

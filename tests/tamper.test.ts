@@ -126,6 +126,8 @@ describe("tamperTargets", () => {
     const targets = tamperTargets({ repoRoot: repo, pathEnvironment: "", home: fixture, policyPath: link, writeProtectedRoots: [] });
     expect(isTamperProtected(link, targets)).toBe(true);
     expect(isTamperProtected(destination, targets)).toBe(true);
+    expect(targets.ancestorOnly).toContain(path.dirname(destination));
+    expect(targets.ancestorOnly).not.toContain(path.dirname(link)); // The config directory is a direct target.
   });
 
   test("protects Homebrew's CA bundle directory without any configured root", () => {
@@ -160,6 +162,8 @@ describe("tamperTargets", () => {
       expect(targets.literals).toContain(node);
     }
     // ...while writing beside a protected child stays possible.
+    expect(targets.ancestorOnly).toContain(repo);
+    expect(targets.ancestorOnly).not.toContain(path.join(repo, ".opencode"));
     expect(isTamperProtected(path.join(repo, ".opencode", "command", "x.md"), targets)).toBe(false);
     expect(isTamperProtected(path.join(fixture, "path", "notes.txt"), targets)).toBe(false);
   });
@@ -202,6 +206,7 @@ describe("writeProtectedRoots", () => {
     expect(isTamperProtected(path.join(brew, "bin", "tool"), targets())).toBe(true);
     expect(isTamperProtected(path.join(brew, "opt", "tool"), targets())).toBe(true);
     expect(targets().subpaths).toContain(path.join(keg, "1.0"));
+    expect(targets().ancestorOnly).not.toContain(keg);
   });
 
   test("protects the directory nodes leading to a root, but not their siblings", () => {
@@ -263,6 +268,8 @@ describe("protectedNodes", () => {
     expect(nodes.literals).toContain(path.join(fixture, ".config", "gcloud"));
     expect(nodes.literals).toContain(path.join(fixture, ".config"));
     expect(nodes.literals).toContain(path.join(fixture, ".config", "secrets"));
+    expect(nodes.ancestorOnly).toContain(path.join(fixture, ".config"));
+    expect(nodes.ancestorOnly).not.toContain(path.join(fixture, ".config", "gcloud"));
     expect(nodes.literals).not.toContain(fixture);
     expect(nodes.literals).not.toContain(path.dirname(fixture));
   });

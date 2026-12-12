@@ -218,13 +218,13 @@ rule:
 4. `deny file-read-data file-write*` for every secret pattern
    followed by literal read/write allows for tracked Helm secret templates and
    a repeat deny for the other secret patterns
-5. `deny file-write*` for protected directory nodes and their ancestors
+5. `deny file-write*` for protected directory nodes and narrower denials for their ancestors
 6. `allow` for the relaxation group, if one applies
 7. `allow` for the exception patterns (`.env.example`, …)
 8. `deny` for `denyRoots` — never relaxed, never excepted
 9. `allow` for `exemptRoots` — carved back out of step 8
 10. `deny file-write*` for the generated-profile cache
-11. `deny file-write*` for everything OpenCode loads at its next start
+11. `deny file-write*` for everything OpenCode loads at its next start and narrower denials for its ancestors
 
 Three non-obvious constraints, all verified empirically:
 
@@ -684,6 +684,18 @@ rename `$HOME` anyway. It is emitted before the relaxation, so a group may
 still rename its own directory — `kubectl` that rotates `~/.kube` keeps
 working — and it denies writes only, so `ls ~/.config` and creating a sibling
 under a protected ancestor are unaffected.
+
+Steps 5 and 11 distinguish direct targets from directories protected only as
+ancestors. On macOS 27.2.1, denying `file-write-data` on a directory made
+`access(W_OK)` fail even though creating a file inside it succeeded. Gradle 9
+then rejected the repository root before running a task (issue #61).
+For ancestor directories the profile denies creation, unlinking, mounting and
+unmounting at that path, plus changes to permissions, ownership, ACLs, flags and extended
+attributes. Timestamp changes remain possible. A non-directory at the same
+path still gets `file-write*`. These rules never grant access, so a direct
+target such as `<repo>/.opencode` keeps its full protection even when it is
+also an ancestor. Linux already pins these directories without making their
+contents read-only.
 
 Hard links need no rule of their own: the kernel checks `file-link` against the
 source, and the pattern deny already covers it. The suite asserts this rather
