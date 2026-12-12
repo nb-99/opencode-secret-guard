@@ -13,6 +13,7 @@
  * could omit a restriction on later consent. Nothing is read from or written
  * to disk here; `persist` only feeds the diagnostic log.
  */
+import { within } from "./review-backends.ts";
 import type { ReviewContext } from "./permission-review.ts";
 import type { CredentialCheck, ParsedContext, UserEntry } from "./review-evidence.ts";
 
@@ -20,6 +21,7 @@ export const MAX_ENTRIES = 50;
 export const MAX_ENTRY_CHARS = 4_000;
 export const MAX_PENDING = 16;
 export const MAX_SESSIONS = 32;
+export const MAX_IGNORED = 256;
 export const READ_TIMEOUT_MS = 10_000;
 
 /** Events after which earlier messages may no longer reflect the user's current instructions. */
@@ -55,22 +57,35 @@ export interface ReviewHistory {
   dispose(): void;
 }
 
-function timeout<T>(promise: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("history-timeout")), READ_TIMEOUT_MS); }),
-  ]).finally(() => clearTimeout(timer));
-}
-
 export function createReviewHistory(
   sessions: NonNullable<ReviewContext["session"]>,
   location: string,
   credentials: CredentialCheck,
-  persist: (sessionID: string, entry: UserEntry) => void,
+  persist?: (sessionID: string, entry: UserEntry) => void,
 ): ReviewHistory {
   const histories = new Map<string, SessionHistory>();
+  const ignored = new Set<string>();
+  const inFlight = new Map<string, Promise<unknown>>();
+  const shutdown = new AbortController();
   let disposed = false;
+
+  const readWithin = <T>(promise: Promise<T>): Promise<T> => {
+    if (shutdown.signal.aborted) return Promise.reject(new Error("disposed"));
+    const controller = new AbortController();
+    const stop = () => controller.abort("disposed");
+    shutdown.signal.addEventListener("abort", stop, { once: true });
+    const timer = setTimeout(() => controller.abort("history-timeout"), READ_TIMEOUT_MS);
+    return within(promise, controller.signal).finally(() => {
+      clearTimeout(timer);
+      shutdown.signal.removeEventListener("abort", stop);
+    });
+  };
+
+  const rememberIgnored = (sessionID: string) => {
+    ignored.delete(sessionID);
+    ignored.add(sessionID);
+    if (ignored.size > MAX_IGNORED) ignored.delete(ignored.values().next().value!);
+  };
 
   const track = (sessionID: string) => {
     let history = histories.get(sessionID);
@@ -115,7 +130,7 @@ export function createReviewHistory(
     // Delivered, then compacted or removed before this read: its place in the order is unknown.
     if (found.size !== wanted.size) {
       history.entries = undefined;
-      return;
+      if (!persist) return;
     }
     for (const [id, message] of found) {
       // Synthetic deliveries, such as a subagent's result, are not user messages.
@@ -127,8 +142,11 @@ export function createReviewHistory(
       const { text, removed } = credentials.removeLines(message.text);
       const created = isRecord(message.time) ? message.time.created : undefined;
       const entry: Stored = { id, text, ...(typeof created === "number" ? { at: created } : {}) };
-      if (text.length <= MAX_ENTRY_CHARS) persist(sessionID, { index: history.entries?.length ?? 0, ...entry });
-      if (!history.entries) continue;
+      if (persist && text.length <= MAX_ENTRY_CHARS) persist(sessionID, { index: history.entries?.length ?? 0, ...entry });
+      if (!history.entries) {
+        if (!persist) break;
+        continue;
+      }
       // Text alone can omit conditions in files or prompt skills.
       const extras = [message.files, message.skills].some((value) => value !== undefined && (!Array.isArray(value) || value.length > 0));
       if (removed || extras || text.length > MAX_ENTRY_CHARS || history.entries.length === MAX_ENTRIES) {
@@ -137,20 +155,45 @@ export function createReviewHistory(
     }
   };
 
+  const trackCall = <T>(sessionID: string, promise: Promise<T>): Promise<T> => {
+    const call = Promise.resolve(promise);
+    let settled = false;
+    const done = call.then(() => { settled = true; }, () => { settled = true; }).finally(() => {
+      if (inFlight.get(sessionID) !== done) return;
+      inFlight.delete(sessionID);
+      const current = histories.get(sessionID);
+      if (!disposed && current && !current.reading && current.pending.size > 0 && (current.entries || persist)) {
+        void read(sessionID, current).catch(() => reset(current));
+      }
+    });
+    inFlight.set(sessionID, done);
+    return readWithin(call).finally(() => {
+      if (settled && inFlight.get(sessionID) === done) inFlight.delete(sessionID);
+    });
+  };
+
   const read = async (sessionID: string, history: SessionHistory) => {
+    if (history.reading || inFlight.has(sessionID)) return;
     history.reading = true;
     try {
-      while (history.pending.size > 0) {
+      while (history.pending.size > 0 && !inFlight.has(sessionID)) {
+        if (!history.entries && !persist) {
+          history.pending.clear();
+          return;
+        }
         const generation = history.generation;
         const wanted = new Set(history.pending);
         let window: unknown;
         try {
-          const session = await timeout(sessions.get({ sessionID }));
+          const session = await trackCall(sessionID, sessions.get({ sessionID }));
+          if (disposed || histories.get(sessionID) !== history) return;
+          if (generation !== history.generation) continue;
           if (!isRoot(session, sessionID)) {
-            if (histories.get(sessionID) === history) histories.delete(sessionID);
+            histories.delete(sessionID);
+            if (isRecord(session) && session.id === sessionID) rememberIgnored(sessionID);
             return;
           }
-          window = await timeout(sessions.context({ sessionID }));
+          window = await trackCall(sessionID, sessions.context({ sessionID }));
         } catch {
           window = undefined;
         }
@@ -181,11 +224,23 @@ export function createReviewHistory(
       const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined;
       if (type === "session.inbox.delivered") {
         if (sessionID === undefined || typeof data.inboxID !== "string") return resetSession(sessionID);
+        if (ignored.has(sessionID)) {
+          rememberIgnored(sessionID);
+          return;
+        }
         const history = track(sessionID);
-        if (history.pending.size >= MAX_PENDING) reset(history);
+        if (!history.entries && !persist) return;
+        if (history.pending.size >= MAX_PENDING) {
+          reset(history);
+          if (!persist) return;
+        }
         history.pending.add(data.inboxID);
-        if (!history.reading) void read(sessionID, history).catch(() => reset(history));
+        if (!history.reading && !inFlight.has(sessionID)) void read(sessionID, history).catch(() => reset(history));
         return;
+      }
+      if (type === "session.moved" || type === "session.deleted") {
+        if (sessionID === undefined) ignored.clear();
+        else ignored.delete(sessionID);
       }
       if (RESETS.has(type) || (type === "permission.replied" && data.reply === "reject")) resetSession(sessionID);
     },
@@ -205,7 +260,10 @@ export function createReviewHistory(
 
     dispose() {
       disposed = true;
+      shutdown.abort("disposed");
       histories.clear();
+      ignored.clear();
+      inFlight.clear();
     },
   };
 }

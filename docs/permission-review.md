@@ -466,12 +466,15 @@ Records have one of four `event` values:
     The offline report counts retries and changes across reviews.
   - `related`: every external target matched a related location.
   - `screen`: the restriction screen run, as counts: `chunks`, `cached`,
-    `asked`, `selected` and `failed`.
-  - `inputTokens` and `outputTokens`, when the backend reports them. The
-    `opencode` backend with `api` `text` never does: OpenCode's text generation
-    returns only the text.
-  - `requestBytes`: the size of the judgment request, as the backend measures it
-    against `maxRequestBytes`.
+    `asked`, `selected` and `failed`, plus `runs` (and `failedRuns` when more
+    than one run failed) after a retry.
+  - `inputTokens` and `outputTokens`, when the backend reports them, summed
+    across attempts after a retry. The `opencode` backend with `api` `text`
+    never does: OpenCode's text generation returns only the text.
+  - `requestBytes`: the total size of judgment requests across attempts, as the
+    backend measures each against `maxRequestBytes`. When a review retries,
+    `requestCount` and `requestMaxBytes` record the attempt count and largest
+    single request.
   - `queuedMs`: how long the review waited for one of the four review slots,
     when it waited, including a wait that ended in `busy`.
   - `basis`: for a proposed approval, why the action needed no further
@@ -883,13 +886,14 @@ Both authorization and naming can use these originals. Quoted material still
 cannot authorize an action.
 
 A rejected permission, interrupt, move, revert, unreadable delivery, redaction
-or message over 4,000 characters clears earlier stored consent. A message with
-files or prompt skills also clears it: text alone could omit a restriction.
+or message over 4,000 characters discards the session's record and stops
+post-compaction restoration for the rest of that session. A message with
+files or prompt skills does the same: text alone could omit a restriction.
 The reviewer also discards the record when a session exceeds 50 stored
 messages or 16 pending deliveries. Once the record has a gap, later deliveries
-remain available for diagnostics but cannot restore consent after compaction.
-The active window still counts. A restart loses the in-memory record. The
-reviewer never reconstructs consent from disk.
+remain available for diagnostics when `logPayloads` is enabled, but cannot
+restore consent after compaction. The active window still counts. A restart
+loses the in-memory record. The reviewer never reconstructs consent from disk.
 
 OpenCode returns the latest completed compaction and later messages. The
 reviewer sends the completed summary in `compaction_context`. A summary
@@ -1211,8 +1215,8 @@ Besides any unmet approval condition, the reviewer leaves the prompt when:
 - A real token format appears in the command, working directory or a resource
   (see [What leaves your machine](#what-leaves-your-machine)).
 - No usable key is available for the selected backend.
-- The session, or the root of a subagent session, is interrupted, deleted or
-  moved, or its inbox changes, while the review runs.
+- The session, or the root of a subagent session, is interrupted, deleted,
+  moved or reverted, or its inbox changes, while the review runs.
 - Before reporting a proposed approval, the reviewer reads the sessions again
   and builds the evidence again with the same limit. A changed location,
   ancestry, message, refusal, skill, attachment or compaction, a new pause, or
@@ -1235,20 +1239,24 @@ Besides any unmet approval condition, the reviewer leaves the prompt when:
 Each review sends to the selected backend's destination (see [Backends](#backends)):
 for `jev`, OpenCode Zen; for `opencode`, the provider of your chosen model; for `endpoint`,
 the host in `baseURL`. The [evidence](#evidence) is sent: the pending action,
-user messages, refusal feedback, completed compaction summaries and the user
-parts of their verbatim text, skill text from all sources, attached text files
-and directory listings, the names and types of other attachments, and the
-delegated task of a subagent session. The restriction screen sends text that the
-main request leaves out to the same destination. Summaries, skills and
-attachments can reproduce private text from earlier messages, tool results,
-reasoning, documents or another project. Tool output and provider-native fields
-are not sent, except the text of a skill that the agent loaded. In either mode,
-`requested_cwd` can name an absolute path outside the project.
+user messages (including earlier originals restored after compaction), refusal
+feedback, completed compaction summaries and the user parts of their verbatim
+text, skill text from all sources, attached text files and directory listings,
+the names and types of other attachments, the delegated task of a subagent
+session, local Git push branch/upstream/default-branch names (never remote URLs),
+and related worktree or reference paths with reference names and descriptions.
+The restriction screen sends text that the main request leaves out to the same
+destination. Summaries, skills and attachments can reproduce private text from
+earlier messages, tool results, reasoning, documents or another project. Tool
+output and provider-native fields are not sent, except the text of a skill that
+the agent loaded. In either mode, `requested_cwd` can name an absolute path
+outside the project.
 
-Everything the reviewer reads is already in the agent's context. The
-credential check stops an extra copy to the review backend and to the payload
-log; the guard's sandbox, file-tool checks and environment scrubbing are a
-separate boundary.
+Most of what the reviewer reads is already in the agent's context, alongside the
+local Git branch names, worktree/reference metadata and restored pre-compaction
+user messages listed above. The credential check stops an extra copy to the
+review backend and to the payload log; the guard's sandbox, file-tool checks
+and environment scrubbing are a separate boundary.
 
 - In the evidence, a plain one-word value of a credential name loses its value:
   `MY_VAULT=abc` becomes `MY_VAULT=[value removed]`. A line with a token
@@ -1296,8 +1304,9 @@ tail -F "${XDG_STATE_HOME:-$HOME/.local/state}/opencode-secret-guard/permission-
 ```
 
 `event: "user-message"` records contain the delivered message's `sessionID`,
-`messageID`, creation time when available and scrubbed text up to 4,000
-characters. These records can appear even when no permission request follows.
+`messageID`, `deliveredAt` (the message's creation time when available, or
+`null`) and scrubbed text up to 4,000 characters. These records can appear
+even when no permission request follows.
 The reviewer skips oversized messages. Scrubbing cannot recognize every secret.
 
 Review records have `event: "payload"`, `time`, `pid`, `attempt` (1 or 2), the `reviewID` of the

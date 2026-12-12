@@ -1,9 +1,11 @@
 # Proposal: simplify permission review by resolving the target first
 
 Keep the [eight current questions](../src/review-questions.ts) for daily use.
-Use the [decision report](permission-review.md#offline-summary) to find where
-the judge still asks unnecessarily or approves the wrong action. In particular,
-compare `explicitly_authorized` and `named_by_user` on plain feature pushes.
+Use the [decision report](permission-review.md#offline-summary) to spot review
+outcomes and evidence totals, and inspect raw `review` records' `scores` in the
+decision log (filtered by `git-target` evidence, alongside `pending_action.git`
+in the payload log) to compare `explicitly_authorized` and `named_by_user` on
+plain feature pushes.
 Check the original instruction and resolved target before treating disagreement
 as an error. A manual approval can grant permission the user had not given yet.
 

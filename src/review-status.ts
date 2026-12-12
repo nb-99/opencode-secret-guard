@@ -277,10 +277,12 @@ export function negativeThreshold(threshold: number): number {
   return Number((1 - threshold).toFixed(digits));
 }
 
-function percent(value: number): string {
+export function formatPercent(value: number): string {
   const rounded = Number((value * 100).toFixed(4));
   return `${Math.abs(rounded / 100 - value) > Number.EPSILON ? "≈" : ""}${rounded}%`;
 }
+
+const percent = formatPercent;
 
 /** Whether each check is on the passing side of its limit at this threshold. */
 export function scorePasses(scores: ReviewScores, threshold: number, explicitOnly = false, explains = false): Record<CheckKey, boolean> {

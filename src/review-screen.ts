@@ -3,8 +3,10 @@
  * can still hold rules for the agent. The screen asks the configured review
  * backend which chunks of that text state a rule, and code copies the
  * selected chunks unchanged into `restriction_excerpts`. The model only picks
- * chunk ids, so it can neither paraphrase nor add a rule. Only originals
- * omitted after compaction are screened, never active users or refusals.
+ * chunk ids, so it can neither paraphrase nor add a rule. Leftovers cut from
+ * tiers 2 to 4 and originals omitted after compaction are screened, never
+ * active users or refusals; failing to screen omitted originals fails closed
+ * with `history-incomplete`.
  */
 import { createHash } from "node:crypto";
 import type { ReviewBackend, ReviewCall, ReviewChannel, ScreenChunk } from "./review-backends.ts";

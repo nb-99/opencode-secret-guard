@@ -18,6 +18,11 @@ export type RelatedTarget = {
   description?: string;
 };
 
+export type RelatedTargetsResult = {
+  targets: RelatedTarget[];
+  allRelated: boolean;
+};
+
 function directory(value: unknown): string | undefined {
   if (typeof value !== "string" || !path.isAbsolute(value) || value.length > 1000 ||
       /[\x00-\x1f*?\[\]{}\\]/.test(value) || value.split(path.sep).includes("..")) return;
@@ -26,6 +31,27 @@ function directory(value: unknown): string | undefined {
     if (real === path.parse(real).root || real !== path.resolve(value) || !fs.statSync(real).isDirectory()) return;
     return real;
   } catch { return; }
+}
+
+/** Resolve symlinks and missing leaf segments so reference checks cannot be bypassed. */
+function resolveForReference(value: string, base: string | undefined): string | undefined {
+  if (typeof value !== "string" || value.length > 1000 || /[\x00-\x1f*?\[\]{}\\]/.test(value)) return;
+  const candidate = path.isAbsolute(value) ? path.resolve(value) : base ? path.resolve(base, value) : undefined;
+  if (!candidate) return;
+  let current = candidate;
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) return;
+      const parent = path.dirname(current);
+      if (parent === current) return;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
 }
 
 const LIMIT = 256;
@@ -74,7 +100,7 @@ function referenceRoots(references: unknown[] | undefined) {
 
 export async function relatedTargets(
   host: TargetHost, targets: string[], users: readonly string[], credentials: CredentialCheck, signal: AbortSignal,
-): Promise<RelatedTarget[] | undefined> {
+): Promise<RelatedTargetsResult | undefined> {
   if (!targets.length) return;
   const projectID = host.location?.project?.id;
   const worktree = host.worktree, reference = host.reference;
@@ -84,30 +110,70 @@ export async function relatedTargets(
   ]);
   const roots = referenceRoots(references);
   const result: RelatedTarget[] = [];
+  const matchedReferences: RelatedTarget[] = [];
+  const seen = new Set<string>();
+  const seenReferences = new Set<string>();
+  let allRelated = true;
+
   for (const target of new Set(targets)) {
     const dir = directory(target);
-    if (!dir || credentials.any(dir)) return;
-    const [match, ...parents] = roots.filter(({ root }) => isInside(dir, root)).sort((a, b) => b.root.length - a.root.length);
+    const resolved = dir ?? resolveForReference(target, host.location?.directory);
+    if (!resolved) {
+      if (roots.length > 0) throw new Ineligible("reference-incomplete");
+      allRelated = false;
+      continue;
+    }
+    const [match, ...parents] = roots.filter(({ root }) => isInside(resolved, root)).sort((a, b) => b.root.length - a.root.length);
     if (match) {
       const { name, description } = match;
       if (parents.some((parent) => parent.root === match.root || parent.description !== undefined && parent.description !== "") ||
           match.root === path.parse(match.root).root || typeof name !== "string" || !/^[\w.-]{1,80}$/.test(name) || credentials.any(name) ||
+          credentials.any(resolved) ||
           (description !== undefined && (typeof description !== "string" || description.length > 500 || credentials.any(description)))) {
         throw new Ineligible("reference-incomplete");
       }
-      result.push({ directory: dir, source: "reference", name, ...(description ? { description } : {}) });
-    } else if (!worktrees) return;
-    else if (worktrees.some((item) => {
+      const item: RelatedTarget = { directory: resolved, source: "reference", name, ...(description ? { description } : {}) };
+      if (!seenReferences.has(resolved)) {
+        seenReferences.add(resolved);
+        matchedReferences.push(item);
+      }
+      if (!dir) {
+        allRelated = false;
+        continue;
+      }
+      if (!seen.has(dir)) {
+        seen.add(dir);
+        result.push(item);
+      }
+      continue;
+    }
+    if (!dir || credentials.any(dir)) {
+      allRelated = false;
+      continue;
+    }
+    if (seen.has(dir)) continue;
+    if (!worktrees) {
+      allRelated = false;
+      continue;
+    }
+    if (worktrees.some((item) => {
       if (!item || typeof item !== "object" || !("directory" in item) || typeof item.directory !== "string" || !isInside(dir, item.directory)) return false;
       const root = directory(item.directory);
       return root && fs.existsSync(path.join(root, ".git"));
-    })) result.push({ directory: dir, source: "worktree" });
-    else {
-      // Only match a literal checkout root. A shared parent or basename is ambiguous.
-      const literal = new RegExp(`(?:^|[\\s\x60"'])${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/?(?=$|[\\s\x60"',;])`);
-      if (!fs.existsSync(path.join(dir, ".git")) || !users.some((text) => literal.test(text))) return;
-      result.push({ directory: dir, source: "user-path" });
+    })) {
+      seen.add(dir);
+      result.push({ directory: dir, source: "worktree" });
+      continue;
     }
+    // Only match a literal checkout root. A shared parent or basename is ambiguous.
+    const literal = new RegExp(`(?:^|[\\s\x60"'])${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!\\/\\.\\.)\\/?(?=[.:;,)!?]*(?:$|[\\s\x60"']))`);
+    if (!fs.existsSync(path.join(dir, ".git")) || !users.some((text) => literal.test(text))) {
+      allRelated = false;
+      continue;
+    }
+    seen.add(dir);
+    result.push({ directory: dir, source: "user-path" });
   }
-  return result;
+  if (allRelated) return result.length ? { targets: result, allRelated: true } : undefined;
+  return matchedReferences.length ? { targets: matchedReferences, allRelated: false } : undefined;
 }

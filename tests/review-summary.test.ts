@@ -295,6 +295,13 @@ describe("panelSection", () => {
       "  ✗ Within scope 60% (need ≥80%)",
       "  Changed: user · not retried",
     ]);
+    const fractional = completed({
+      threshold: 0.75, explains: true, reason: "model-out-of-scope", proposed: "ask",
+      scores: scores(1, 0.62, 0, 0),
+    });
+    const fractionalLines = text(panelSection({ ...summary(), threshold: 0.75 }, fractional, { ok: true }, clock)!.lines);
+    expect(fractionalLines[0]).toBe("4 reviews · auto · limits ≥62.5% ≤25%");
+    expect(fractionalLines).toContain("  ✗ Within scope 62% (need ≥62.5%)");
   });
 
   test("tags subagent reviews in latest line and rolls them into the root summary", () => {

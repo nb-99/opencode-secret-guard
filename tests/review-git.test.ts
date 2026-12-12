@@ -16,8 +16,15 @@ const sh = (cwd: string, ...args: string[]) =>
 const evidence = (command: string, cwd = repo, env: NodeJS.ProcessEnv = {}) =>
   gitEvidence({ command, cwd, git, signal: new AbortController().signal, credentials, env });
 
+const originalHome = process.env.HOME;
+const originalXdg = process.env.XDG_CONFIG_HOME;
+
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "review-git-"));
+  const home = join(root, "home");
+  mkdirSync(home);
+  process.env.HOME = home;
+  process.env.XDG_CONFIG_HOME = home;
   const remote = join(root, "remote.git");
   repo = join(root, "repo");
   mkdirSync(repo);
@@ -30,7 +37,13 @@ beforeAll(() => {
   sh(repo, "switch", "-q", "-c", "feature");
   sh(repo, "push", "-q", "-u", "origin", "feature");
 });
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  if (originalXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = originalXdg;
+  rmSync(root, { recursive: true, force: true });
+});
 
 describe("gitEvidence", () => {
   test("describes a named push matching the upstream", async () => {
