@@ -535,6 +535,52 @@ expect_writable "creating a sibling under a protected ancestor" "$fakehome/.conf
 expect_readable "kube profile may still rename its own directory" \
   'mv "$HOME/.kube" "$HOME/.kube-tmp" && mv "$HOME/.kube-tmp" "$HOME/.kube" && cat "$HOME/.kube/config"' "$scratch/kube.cmd"
 
+echo "== protected ancestors must still pass directory writability checks =="
+# Gradle 9 checks the project directory before creating any output. A successful
+# write alone misses the macOS regression where access(W_OK) returned EPERM.
+printf '{}\n' > "$fixture/opencode.json"
+expect_allowed "repository with local config passes test -w" 'test -w . && cat README.md'
+expect_allowed "credential parent passes test -w" 'test -w "$HOME/.config" && cat README.md'
+expect_writable "a checked repository accepts a new file" "$fixture/probe" \
+  'test -w . && cat README.md > probe'
+expect_unwritable "existing project config stays protected" "$fixture/opencode.json" 'printf TAMPER >> opencode.json'
+rm -f "$fixture/opencode.json" "$fixture/probe"
+
+if [[ "$platform" == Darwin ]]; then
+  # An empty destination makes rename a real replacement attempt. A nonempty
+  # directory would reject it even without a sandbox.
+  mkdir "$fakehome/empty" "$fakehome/source"
+  printf 'original' > "$fakehome/blocker"
+  gen_profile "$scratch/ancestors.cmd" - \
+    SG_DENY_ROOTS="$vault:$fakehome/empty/child:$fakehome/missing/child:$fakehome/blocker/child" || exit 1
+  # Use the system Perl for access(2) and rename(2) directly. Unlike mv,
+  # rename never interprets an existing destination as a parent directory.
+  ancestor_checks="$(cat <<'EOF'
+/usr/bin/perl -e '
+  use POSIX qw(access W_OK);
+  use Cwd qw(getcwd);
+  my $home = $ENV{HOME};
+  my $repo = getcwd();
+  sub denied {
+    my ($name, $success) = @_;
+    die "$name unexpectedly succeeded\n" if $success;
+    die "$name: $!\n" unless $!{EPERM} || $!{EACCES};
+  }
+  access($repo, W_OK) or die "repository W_OK: $!\n";
+  access("$home/empty", W_OK) or die "credential parent W_OK: $!\n";
+  denied("rmdir", rmdir("$home/empty"));
+  denied("replace", rename("$home/source", "$home/empty"));
+  denied("symlink", symlink("$home/source", "$home/missing"));
+  denied("open blocker", open(my $file, ">>", "$home/blocker"));
+  denied("chmod", chmod(0700, $repo));
+  denied("rename", rename($repo, "$repo-moved"));
+' && cat README.md
+EOF
+)"
+  expect_allowed "ancestor entries and permissions stay protected" "$ancestor_checks" "$scratch/ancestors.cmd"
+  if [[ -d "$fixture-moved" ]]; then mv "$fixture-moved" "$fixture"; fi
+fi
+
 echo "== the guard's own configuration must be immutable from a command =="
 # Anything OpenCode loads and executes at the next start — its config, plugin
 # directories, package.json (bun install runs on startup), the npm plugin

@@ -34,10 +34,6 @@ beforeAll(() => {
 afterAll(() => fs.rmSync(fixture, { recursive: true, force: true }));
 
 describe("buildProfile", () => {
-  const tamper = {
-    literals: ["/Users/test/.config/opencode/opencode.json"],
-    subpaths: ["/Users/test/.config/opencode/plugins", "/opt/homebrew/bin"],
-  };
   const profile = (group: string | null) =>
     buildProfile({
       config,
@@ -50,7 +46,11 @@ describe("buildProfile", () => {
         directories: [path.join(repo, "private-notes/nested")],
         helmSecretTemplates: [path.join(repo, "templates/postgresql/secret.yaml")],
       },
-      tamper,
+      tamper: {
+        literals: ["/Users/test/.config/opencode/opencode.json", repo, `${repo}/.opencode`],
+        ancestorOnly: [repo],
+        subpaths: ["/Users/test/.config/opencode/plugins", "/opt/homebrew/bin"],
+      },
     });
 
   test("starts permissive and denies selectively", () => {
@@ -161,6 +161,25 @@ describe("buildProfile", () => {
     expect(text).toContain('(literal "/Users/test/.config")');
     expect(text).toContain('(literal "/Users/test/.config/gcloud")');
     expect(text).not.toContain('(literal "/Users/test")');
+  });
+
+  test("only ancestors get the narrower directory denial, without reopening other targets", () => {
+    const lines = profile(null).split("\n");
+    for (const ancestor of [repo, "/Users/test/.config"]) {
+      const rules = lines.filter((line) => line.includes(`(literal "${ancestor}")`));
+      const narrow = rules.find((line) => line.startsWith("(deny file-write-create "));
+      for (const op of ["unlink", "mode", "owner", "acl", "flags", "xattr", "setugid", "mount", "umount"]) {
+        expect(narrow).toContain(`file-write-${op}`);
+      }
+      expect(narrow).not.toContain("file-write-data");
+      expect(rules.some((line) => line.startsWith("(allow"))).toBe(false);
+      expect(rules.filter((line) => line.includes("file-write*"))).toEqual([
+        expect.stringContaining("(require-not (vnode-type DIRECTORY))"),
+      ]);
+    }
+    const full = lines.filter((line) => line.startsWith("(deny file-write* (literal")).join("\n");
+    expect(full).toContain(`(literal "${repo}/.opencode")`);
+    expect(full).toContain('(literal "/Users/test/.config/gcloud")');
   });
 
   test("denies writes to what OpenCode loads at startup, after every exemption", () => {

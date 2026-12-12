@@ -31,6 +31,8 @@ export interface AccessRule {
   effect: "allow" | "deny";
   operations: Operation[];
   targets: Target[];
+  /** The evaluator denies changing the entry itself. This is not a directory W_OK check. */
+  ancestorOnly?: true;
   /** Introduces the rule in a compiled profile. */
   comment?: string;
 }
@@ -128,6 +130,23 @@ export function buildAccessPlan(options: {
   const { config, home, group, gitignore, tamper } = options;
   const plan: AccessPlan = [];
 
+  // Both sets deny changes to the entry. Backends can enforce the ancestor
+  // denial separately, without an allow that would override other protections.
+  function protectNodes(comment: string, nodes: Pick<TamperTargets, "literals" | "ancestorOnly">, other: Target[]) {
+    const ancestors = new Set(nodes.ancestorOnly);
+    const targets: Target[] = nodes.literals.filter((p) => !ancestors.has(p)).map((p) => ({ kind: "literal", path: p }));
+    targets.push(...other);
+    if (targets.length) plan.push({ comment, effect: "deny", operations: ["write"], targets });
+    if (ancestors.size) {
+      plan.push({
+        effect: "deny",
+        operations: ["write"],
+        ancestorOnly: true,
+        targets: [...ancestors].map((p) => ({ kind: "literal", path: p })),
+      });
+    }
+  }
+
   // The gitignore layer denies reads only. Writing to ignored paths is normal
   // (caches, build output, logs) and blocking it would break ordinary tooling.
   //
@@ -207,20 +226,10 @@ export function buildAccessPlan(options: {
 
   // A rename is checked against the source path, so a file under a protected
   // name cannot be moved out. The directory carrying that name can, unless its
-  // node — and the ancestors the name leads through — is unwritable too. Emitted
+  // node and the ancestors the name leads through are held in place. Emitted
   // before the relaxation so a group may still rename its own directory.
   const nodes = protectedNodes(config, home);
-  if (nodes.regexes.length > 0 || nodes.literals.length > 0) {
-    plan.push({
-      comment: "5. protected directory nodes and their ancestors cannot be renamed",
-      effect: "deny",
-      operations: ["write"],
-      targets: [
-        ...nodes.regexes.map(secretPattern),
-        ...nodes.literals.map((p): Target => ({ kind: "literal", path: p })),
-      ],
-    });
-  }
+  protectNodes("5. protected directory nodes and their ancestors cannot be renamed", nodes, nodes.regexes.map(secretPattern));
 
   const relaxation = group ? config.relaxationGroups[group] : undefined;
   if (relaxation) {
@@ -268,18 +277,11 @@ export function buildAccessPlan(options: {
 
   // Last, after the exemptions: nothing in the policy may open these up. One
   // write here would disable the guard for every later command.
-  const tamperTargets: Target[] = [
-    ...tamper.literals.map((p): Target => ({ kind: "literal", path: p })),
-    ...tamper.subpaths.map((p): Target => ({ kind: "subpath", path: p })),
-  ];
-  if (tamperTargets.length > 0) {
-    plan.push({
-      comment: "11. what OpenCode loads at its next start stays as the user left it",
-      effect: "deny",
-      operations: ["write"],
-      targets: tamperTargets,
-    });
-  }
+  protectNodes(
+    "11. what OpenCode loads at its next start stays as the user left it",
+    tamper,
+    tamper.subpaths.map((p) => ({ kind: "subpath", path: p })),
+  );
 
   return plan;
 }

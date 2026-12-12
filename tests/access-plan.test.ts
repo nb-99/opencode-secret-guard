@@ -2,15 +2,18 @@
  * The access plan both backends compile. These tests pin the rule semantics
  * once: what a path may do follows from the plan, whatever kernel enforces it.
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { accessEvaluator, buildAccessPlan, evaluateAccess } from "../src/access-plan.ts";
 import type { GitignoreRules } from "../src/gitignore.ts";
-import { realpath } from "../src/paths.ts";
 import { validateConfig } from "../src/policy.ts";
 import defaultPolicy from "../policy/default.json";
 
-// The plan canonicalizes its roots, and macOS resolves /home to /System/Volumes/Data/home.
-const home = realpath("/home/example");
+// Policy validation inspects the home path. The macOS Nix sandbox denies /home.
+const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "secret-guard-plan-")));
+afterAll(() => fs.rmdirSync(home));
 const repo = `${home}/repo`;
 const config = validateConfig(
   { ...defaultPolicy, denyRoots: ["~/.config/secrets"], exemptRoots: ["~/repo/vault"], writeProtectedRoots: [] },
@@ -24,7 +27,11 @@ const gitignore: GitignoreRules = {
   directories: [`${repo}/tmp/sub`],
   helmSecretTemplates: [`${repo}/chart/templates/secret.yaml`],
 };
-const tamper = { literals: [`${home}/.zshenv`, `${repo}/.opencode`], subpaths: [`${repo}/.opencode/node_modules`] };
+const tamper = {
+  literals: [`${home}/.zshenv`, `${repo}/.opencode`, repo],
+  ancestorOnly: [repo],
+  subpaths: [`${repo}/.opencode/node_modules`],
+};
 
 function access(target: string, group: string | null = null) {
   return evaluateAccess(buildAccessPlan({ config, home, group, gitignore, tamper }), target);
@@ -104,6 +111,13 @@ describe("access plan", () => {
     expect(access(`${repo}/.opencode/node_modules/pkg/.env`)).toEqual({ read: false, write: false });
   });
 
+  test("both kinds of ancestor stay pinned without denying writes to siblings", () => {
+    for (const ancestor of [repo, `${home}/.config`]) {
+      expect(access(ancestor)).toEqual({ read: true, write: false });
+      expect(access(`${ancestor}/notes.txt`)).toEqual({ read: true, write: true });
+    }
+  });
+
   test("a protected directory node cannot be renamed, but its group may", () => {
     expect(access(`${home}/.ssh`)).toEqual({ read: true, write: false });
     expect(access(`${home}/.ssh`, "ssh")).toEqual({ read: true, write: true });
@@ -114,7 +128,7 @@ describe("access plan", () => {
       `${repo}/src/index.ts`, `${repo}/.env`, `${repo}/.env.example`, `${repo}/.cache-dir`, `${repo}/.cache-dir/a`,
       `${repo}/tmp/sub`, `${repo}/tmp/node_modules/pkg/.env`, `${repo}/debug.log`, `${repo}/chart/templates/secret.yaml`,
       `${home}/.aws`, `${home}/.aws/credentials`, `${home}/.ssh`, `${home}/.zshenv`, `${home}/.config/secrets/x`,
-      `${repo}/vault/.env`, `${repo}/.opencode`, `${repo}/.opencode/node_modules/pkg/index.js`, "/", "/etc/passwd",
+      repo, `${home}/.config`, `${repo}/vault/.env`, `${repo}/.opencode`, `${repo}/.opencode/node_modules/pkg/index.js`, "/", "/etc/passwd",
     ];
     for (const group of [null, "aws", "ssh", "npm"]) {
       const plan = buildAccessPlan({ config, home, group, gitignore, tamper });
