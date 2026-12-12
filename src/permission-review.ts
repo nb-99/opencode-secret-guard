@@ -26,7 +26,7 @@ import { setupReviewStatus, type ReviewRpcContext } from "./review-rpc.ts";
 import { COMPACTED_QUESTIONS, QUESTION_NAMES, REVIEW_QUESTIONS } from "./review-questions.ts";
 import { needsExplicitConsent } from "./review-consent.ts";
 import { createReviewHistory } from "./review-history.ts";
-import { gitEvidence } from "./review-git.ts";
+import { gitDestinationFingerprint, gitEvidence } from "./review-git.ts";
 import { relatedTargets, type TargetHost } from "./review-targets.ts";
 import {
   createReviewBackend,
@@ -517,8 +517,15 @@ function changedEvidence(before: ReviewWindow, after: ReviewWindow): ReviewChang
       user: contexts.map((context) => [
         ...(context === (root ?? target) ? previousUsers : []), ...context.users,
       ].map(({ id, text, at }) => [id, text, at])),
-      refusal: contexts.map((context) => context.refusals),
-      attachment: contexts.map((context) => context.attachments),
+      refusal: contexts.map(({ refusals, users }) => {
+        // A compaction shifts window indexes. A refusal crossing a user message still matters.
+        let position = 0;
+        return refusals.map(({ index, ...refusal }) => {
+          while (position < users.length && users[position]!.index < index) position++;
+          return [users.length - position, refusal];
+        });
+      }),
+      attachment: contexts.map((context) => context.attachments.map(({ index: _, ...attachment }) => attachment)),
       skill: contexts.map((context) => [context.skills, context.ids.filter((id) => Array.isArray(id) && id[0] === "skill")]),
       compaction: contexts.map((context) => context.compactions),
       session: contexts.map((context) => context.ids.filter((id) => Array.isArray(id) && id[0] === "restart")),
@@ -528,6 +535,13 @@ function changedEvidence(before: ReviewWindow, after: ReviewWindow): ReviewChang
   const next = groups(after);
   const changed = (Object.keys(first) as (keyof typeof first)[]).filter((key) => JSON.stringify(first[key]) !== JSON.stringify(next[key]));
   return changed.length ? changed : ["unknown"];
+}
+
+/** Compaction can move a skill into recent text, but cannot replace its rules. */
+function retainsSkills(before: ParsedContext, after: ParsedContext): boolean {
+  const key = ({ name, text }: ParsedContext["skills"][number]) => JSON.stringify([name, text]);
+  const available = new Set(after.skills.map(key));
+  return before.skills.every((skill) => available.has(key(skill)));
 }
 
 /**
@@ -859,7 +873,12 @@ export async function setupPermissionReview(
       const trace = settings.logPayloads ? (fields: ReviewRecord) => recordPayload({ ...correlation, attempt: info.retried ? 2 : 1, ...fields }) : undefined;
       const screen = async (evidence: ReturnType<typeof build>, budget: number, questions: ReviewRequest["questions"]) => {
         const remainingMs = deadlineMs - (dependencies.now() - started);
-        if (!restrictionScreen || !evidence.leftovers.length || remainingMs < SCREEN_MIN_REMAINING_MS) return;
+        if (!evidence.leftovers.length) return;
+        const omittedOriginals = evidence.leftovers.some((item) => item.source === "user_message");
+        if (!restrictionScreen || remainingMs < SCREEN_MIN_REMAINING_MS) {
+          if (omittedOriginals) throw new Ineligible("history-incomplete");
+          return;
+        }
         const { state } = evidence;
         const screenController = new AbortController();
         const stopScreen = () => screenController.abort(typeof signal.reason === "string" ? signal.reason : "deadline");
@@ -874,12 +893,14 @@ export async function setupPermissionReview(
           info.screen = { chunks: result.chunks, cached: result.cached, asked: result.asked, selected: result.selected, failed: result.failed };
           evidence.tags.add("screen");
           if (result.failed) state.context_warnings.screen_failed = true;
+          if (omittedOriginals && !result.complete) throw new Ineligible("history-incomplete");
           state.restriction_excerpts.push(...result.excerpts);
           if (result.unscreened) {
             state.coverage.push({ source: "restriction_screen", id: null, status: "omitted", characters: result.unscreenedCharacters });
           }
           // Excerpts give way if the request is too large, the screen's first.
           while (state.restriction_excerpts.length && backend.requestBytes({ state, questions }) > backend.maxRequestBytes) {
+            if (omittedOriginals) throw new Ineligible("history-incomplete");
             state.restriction_excerpts.pop();
           }
         } finally {
@@ -925,12 +946,17 @@ export async function setupPermissionReview(
         if ((await resolveSession(sessions, sessionID, location, signal)).identity !== chain.identity) {
           return withWarnings(ask("session-changed"));
         }
+        if (outsideProject || facts.git) {
+          const current = await collect(contexts);
+          if (JSON.stringify(current) !== JSON.stringify(facts) || (facts.git && current.git &&
+              gitDestinationFingerprint(facts.git) !== gitDestinationFingerprint(current.git))) {
+            return withWarnings(ask("target-changed"));
+          }
+        }
+        // Inventory and Git probes can take time. Read the context last, then apply the pass synchronously.
         const fresh = await read();
         const freshGate = gateFor(fresh);
         if (freshGate.skip) return withWarnings(ask(freshGate.skip.reason));
-        if ((facts.related_targets || facts.git) && JSON.stringify(await collect(fresh)) !== JSON.stringify(facts)) {
-          return withWarnings(ask("target-changed"));
-        }
         if (signal.aborted) return withWarnings(ask(active.cancelled ?? "deadline"));
         if (pending.get(callKey!) !== call) return withWarnings(ask("call-ended"));
         if (isUnsafe(callKey!)) return withWarnings(ask("call-ambiguous"));
@@ -942,6 +968,10 @@ export async function setupPermissionReview(
         info.changes = [...new Set([...(info.changes ?? []), ...changes])];
         if (info.retried || changes.some((key) => key !== "skill" && key !== "compaction") ||
             evaluation.effect !== "ask" || dependencies.now() - started >= deadlineMs) {
+          return withWarnings(ask("context-changed"));
+        }
+        if (!retainsSkills(contexts.target, fresh.target) ||
+            (contexts.root && (!fresh.root || !retainsSkills(contexts.root, fresh.root)))) {
           return withWarnings(ask("context-changed"));
         }
         info.retried = true;
@@ -999,7 +1029,7 @@ export async function setupPermissionReview(
           if (!isRecord(event) || typeof event.type !== "string") continue;
           const data = isRecord(event.data) ? event.data : undefined;
           const sessionID = typeof data?.sessionID === "string" ? data.sessionID : undefined;
-          if (data) history.event(event.type, data);
+          history.event(event.type, data ?? {});
           // v2.0.20 schema permission.ts: ephemeral `permission.asked` {id, sessionID, action, resources, source}.
           if (event.type === "permission.asked") {
             const source = isRecord(data?.source) ? data.source : undefined;

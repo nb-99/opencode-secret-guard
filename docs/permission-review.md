@@ -764,6 +764,10 @@ context, validates it, and fills it within the backend's evidence limit:
   The guard does not contact the remote or send its URL. A bare push has no
   verified destination. The judge cannot infer a pull request's head from the
   upstream alone. Unsupported commands omit these facts.
+  The guard compares a private hash of push URLs and destination settings
+  before and after judgment. It omits Git facts when repository overrides,
+  `..` in a `cd` or `git -C` path, a failed configuration read, configured
+  push refspecs, mirroring, recursive pushes or automatic tag publication make the command ambiguous.
 - `context_warnings`: `compacted`, `outside_project`, `forked`, `subagent`,
   `credential_removed`, `binary_attachments` and `screen_failed` booleans.
   `outside_project` covers the requested working directory or prior
@@ -793,8 +797,9 @@ context, validates it, and fills it within the backend's evidence limit:
 
 ### Tiers
 
-The evidence fills the limit in tiers. A tier starts only when the previous
-tier is complete; inside a tier the newest items go first.
+The evidence fills the limit in tiers, newest items first. A tier starts only
+when the previous tier is complete, except that a restored message that does
+not fit closes the history budget and leaves space for later tiers.
 
 | Tier | Content |
 | ---- | ------- |
@@ -826,7 +831,7 @@ that the keyword excerpts miss because they use other words. With
 review backend which parts of that text are rules for the agent, and sends
 those parts to the main review:
 
-1. Code splits the text that was cut or left out in tiers 2 to 4 at Markdown
+1. Code splits omitted originals and text cut or left out in tiers 2 to 4 at Markdown
    headings and blank lines, into chunks of about 600 to 1,500 characters and
    at most 2,000.
 2. One request asks, for each chunk that is not in the cache: does it state a
@@ -841,17 +846,21 @@ those parts to the main review:
    probability, then the newest. The model never rewrites a chunk, and unknown
    ids are ignored.
 
-The screen runs only when evidence in tiers 2 to 4 was cut or left out, and at
-least 3 seconds of the review deadline remain. It gets at most 40% of the
+The screen runs only when there is text to screen and at least 3 seconds
+of the review deadline remain. It gets at most 40% of the
 remaining time. Results are cached per backend, model and chunk text for the
 plugin's lifetime, 2,048 entries at most, because the question does not depend
-on the action. A failed or late screen, or a reply in the wrong shape, is no
-skip: the review continues with the keyword excerpts, and `screen_failed` is
+on the action. Normally, after a failed or late screen, or a reply in the wrong
+shape, the review continues with the keyword excerpts, and `screen_failed` is
 set. A single invalid answer, such as a duplicate id or a probability outside
 0 to 1, only leaves its chunk out, without the warning and without a cache
 entry.
 
-User messages, refusals and the pending action never pass through the screen.
+When the budget omits a restored user message, the reviewer keeps the prompt
+if the screen is disabled, skipped or incomplete, or if selected excerpts do
+not fit (`history-incomplete`). Excerpts can restrict an action but cannot
+authorize it. User messages in the active window, refusals and the pending
+action never pass through the screen.
 It only selects from text that would otherwise be cut or left out, so a screen
 error cannot make the evidence worse than without the screen. Keyword
 extraction still runs on every chunk. Text in a chunk can still tell the model
@@ -874,9 +883,13 @@ Both authorization and naming can use these originals. Quoted material still
 cannot authorize an action.
 
 A rejected permission, interrupt, move, revert, unreadable delivery, redaction
-or message over 4,000 characters in that root session clears its earlier
-stored consent. A restart loses
-the in-memory record. The reviewer never reconstructs consent from disk.
+or message over 4,000 characters clears earlier stored consent. A message with
+files or prompt skills also clears it: text alone could omit a restriction.
+The reviewer also discards the record when a session exceeds 50 stored
+messages or 16 pending deliveries. Once the record has a gap, later deliveries
+remain available for diagnostics but cannot restore consent after compaction.
+The active window still counts. A restart loses the in-memory record. The
+reviewer never reconstructs consent from disk.
 
 OpenCode returns the latest completed compaction and later messages. The
 reviewer sends the completed summary in `compaction_context`. A summary
@@ -1053,6 +1066,11 @@ basename is not enough. The relationship only makes a routine command eligible
 for the read-only or locally reversible exception. Scope, restrictions,
 sensitive effects and remote consent still apply.
 
+If the host provides a reference list but the reviewer cannot validate it,
+the prompt stays (`reference-incomplete`). This also applies to lists over
+256 entries, duplicate matches and nested matches where using the innermost
+reference would omit an enclosing description.
+
 The allow list names programs and, for each, the arguments it accepts. Every
 part of the command must match. The list covers:
 
@@ -1202,7 +1220,8 @@ Besides any unmet approval condition, the reviewer leaves the prompt when:
   compaction changed, the reviewer tries once more with fresh evidence under
   the original deadline. It never reruns the command. If compaction also
   removes an attachment, a refusal or an original instruction, the reviewer
-  leaves the prompt rather than retry with fewer restrictions. A second
+  leaves the prompt. Every earlier skill's name and text must remain in the
+  same session, even if compaction moved the skill into recent text. A second
   change leaves the prompt. Changed Git or related-target facts also leave the prompt
   (`target-changed`).
 - The whole review takes longer than its deadline: 10 seconds for `jev`, or

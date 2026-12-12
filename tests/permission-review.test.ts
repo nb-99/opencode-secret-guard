@@ -727,14 +727,48 @@ describe("observe", () => {
     } else {
       expect(result.effect).toBe("ask");
       expect(fake.counts.fetch).toBe(1);
-      expect(fake.records.at(-1)).toMatchObject({ reason: "context-changed", retried: false, changes: [kind, "compaction"] });
+      const changes = kind === "attachment" ? ["user", "attachment", "compaction"] : ["refusal", "compaction"];
+      expect(fake.records.at(-1)).toMatchObject({ reason: "context-changed", retried: false, changes });
     }
+  });
+
+  test.each(["lost", "replaced", "retained"])("compaction with a %s skill", async (kind) => {
+    const skill = v2.skill("s1", "checks", "Confirm before publishing.", 120);
+    let context: unknown[] = [...HUMAN, skill];
+    const fake = await started("auto", {
+      context: () => context,
+      fetch: async () => {
+        const recent = kind === "lost" ? "" : `[Skill activated: checks]\n${kind === "retained" ? skill.text : "Run tests."}`;
+        context = [v2.compaction("c", "Run tests.", 200, recent), ...HUMAN];
+        return response(200, answerBody(APPROVE));
+      },
+    });
+    const retained = kind === "retained";
+    expect((await reviewed(fake)).effect).toBe(retained ? "allow" : "ask");
+    expect(fake.counts.fetch).toBe(retained ? 2 : 1);
+    expect(fake.records.at(-1)).toMatchObject({ reason: retained ? "model-approved" : "context-changed", retried: retained });
+  });
+
+  test.each([false, true])("compaction shifts an attachment and refusal; refusal crosses a user message: %s", async (crossesUser) => {
+    const user = v2.user("u1", "Review the change.", 100, { files: [v2.file("limits.txt", "text/plain", "Local tests only.")] });
+    const refusal = v2.assistant("a", 110, [v2.failedShell("previous", "git push", rejected("Wait."))]);
+    const last = v2.user("u2", "Run the tests.", 120);
+    let context: unknown[] = [user, refusal, last];
+    const fake = await started("auto", {
+      context: () => context,
+      fetch: async () => {
+        context = [v2.compaction("c", "Run tests.", 90), ...(crossesUser ? [refusal, user] : [user, refusal]), last];
+        return response(200, answerBody(APPROVE));
+      },
+    });
+    expect((await reviewed(fake)).effect).toBe(crossesUser ? "ask" : "allow");
+    expect(fake.records.at(-1)).toMatchObject({ retried: !crossesUser, changes: crossesUser ? ["refusal", "compaction"] : ["compaction"] });
   });
 
   test("a second skill change leaves one prompt and never retries the command", async () => {
     let n = 0;
     const fake = await started("auto", {
-      context: () => [...HUMAN, v2.skill(`s${n}`, "checks", `Rule ${n}`, 300)],
+      context: () => [...HUMAN, ...Array.from({ length: n }, (_, i) => v2.skill(`s${i}`, "checks", `Rule ${i}`, 300 + i))],
       fetch: async () => { n++; return response(200, answerBody(APPROVE)); },
     }, {}, { logPayloads: true });
     expect((await reviewed(fake)).effect).toBe("ask");
@@ -743,6 +777,16 @@ describe("observe", () => {
     expect(fake.records.at(-1)).toMatchObject({ reason: "context-changed", changes: ["skill"], retried: true });
     expect(fake.rpc.events.at(-1)?.data).toMatchObject({ changes: ["skill"], retried: true });
     expect(JSON.stringify(fake.records)).not.toContain("Rule");
+  });
+
+  test.each([undefined, "malformed"])("a reset with %s data clears delivered instructions", async (data) => {
+    let context: unknown[] = [v2.user("u1", "Push this branch.", 100)];
+    const fake = await started("auto", { context: () => context });
+    await fake.events.push("session.inbox.delivered", { sessionID: "ses_1", inboxID: "u1" });
+    await fake.events.push("session.moved", data);
+    context = [v2.compaction("c", "Review the change.", 200)];
+    await reviewed(fake);
+    expect(JSON.parse(fake.requests[0]!.init.body).state.user_messages).toEqual([]);
   });
 
   test.each([true, false])("restores original instructions before later limits, payload logging %s", async (logPayloads) => {
@@ -1375,7 +1419,9 @@ describe("working directory", () => {
       context: [v2.user("m1", "Check the client tests.", 100)],
       fetch: async () => response(200, answerBody({ ...APPROVE, explicitly_authorized: 0, local_reversible: 1 })),
     });
-    Object.assign(fake.ctx, { reference: { list: async () => [{ name: "client", path: workdir, description: "Ask before editing." }] } });
+    Object.assign(fake.ctx, { reference: { list: async () => ({
+      location: { directory: repo }, data: [{ name: "client", path: workdir, description: "Ask before editing." }],
+    }) } });
     const call = (id: string) => ({ ...shellCall("bun test", id), input: { command: "bun test", workdir } });
     await fake.call(call("call_1"));
     const ext = evaluation({ action: "external_directory", resources: [`${workdir}/*`] });
@@ -1391,6 +1437,31 @@ describe("working directory", () => {
     expect((await evaluate(fake, evaluation({ source }))).effect).toBe("ask");
     expect(fake.records.at(-1)).toMatchObject({ explicitOnly: true, reason: "model-not-authorized" });
     expect(JSON.stringify(fake.records)).not.toContain(workdir);
+  });
+
+  test("an attachment lost during the target recheck invalidates the approval", async () => {
+    const workdir = fs.mkdtempSync(path.join(fixture, "ref-"));
+    let files = [v2.file("limits.txt", "text/plain", "Only run local tests.")];
+    const fake = await started("auto", { context: () => [v2.user("u", "Run the tests.", 1, { files })] });
+    Object.assign(fake.ctx, { reference: { list: async () => {
+      if (fake.counts.fetch) files = [];
+      return [{ name: "client", path: workdir }];
+    } } });
+    expect((await reviewed(fake, { ...shellCall(), input: { command: "bun test", workdir } })).effect).toBe("ask");
+    expect(fake.records.at(-1)).toMatchObject({ reason: "context-changed", changes: ["attachment"], retried: false });
+  });
+
+  test.each(["initial", "recheck"])("a failed %s reference inventory keeps the prompt even for a named checkout", async (when) => {
+    const workdir = fs.mkdtempSync(path.join(fixture, "client-"));
+    fs.mkdirSync(path.join(workdir, ".git"));
+    const fake = await started("auto", { context: [v2.user("u", `Run tests in ${workdir}`, 1)] });
+    Object.assign(fake.ctx, { reference: { list: async () => {
+      if (when === "initial" || fake.counts.fetch) throw new Error("unavailable");
+      return [];
+    } } });
+    expect((await reviewed(fake, { ...shellCall(), input: { command: "bun test", workdir } })).effect).toBe("ask");
+    expect(fake.records.at(-1)).toMatchObject({ reason: "reference-incomplete" });
+    expect(fake.counts.fetch).toBe(when === "initial" ? 0 : 1);
   });
 
   test("a reference removed while the model runs cancels the approval", async () => {
@@ -1423,18 +1494,21 @@ describe("working directory", () => {
     else expect(fake.records.at(-1)?.explicitOnly).toBe(true);
   });
 
-  test("push evidence is rechecked against the working copy without sending the URL", async () => {
+  test.each(["branch", "url", "pushurl"])("push evidence is rechecked for a changed %s without sending the URL", async (change) => {
     const git = (...args: string[]) => expect(spawnSync(base.tools.git, args, { cwd: repo }).status).toBe(0);
+    const remote = `review-${change}`;
     git("symbolic-ref", "HEAD", "refs/heads/topic");
-    git("remote", "add", "review-fixture", "https://example.invalid/private");
+    git("remote", "add", remote, "https://example.invalid/private");
     const fake = await started("auto", { fetch: async () => {
-      git("symbolic-ref", "HEAD", "refs/heads/another");
+      if (change === "branch") git("symbolic-ref", "HEAD", "refs/heads/another");
+      else git("config", `remote.${remote}.${change}`, "https://example.invalid/other");
       return response(200, answerBody({ ...APPROVE, remote_effect: 1, named_by_user: 1 }));
-    } });
-    const command = "git push review-fixture HEAD";
+    } }, {}, { logPayloads: true });
+    const command = `git push ${remote} HEAD`;
     expect((await reviewed(fake, shellCall(command), evaluation({ resources: [command] }))).effect).toBe("ask");
     expect(JSON.parse(fake.requests[0]!.init.body).state.pending_action.git).toMatchObject({ current_branch: "topic", requested_target: "topic" });
     expect(fake.requests[0]!.init.body).not.toContain("example.invalid");
+    expect(JSON.stringify([fake.records, fake.payloads])).not.toContain("example.invalid");
     expect(fake.records.at(-1)).toMatchObject({ reason: "target-changed", changes: ["target"] });
   });
 
@@ -4025,6 +4099,35 @@ describe("review reliability", () => {
     const isScreen = (body: any) => body.state?.chunks !== undefined;
     const screenAnswers = (body: any, value: (text: string) => number) => JSON.stringify({
       answers: Object.fromEntries(body.state.chunks.map((chunk: any) => [chunk.id, { type: "noul", noul: value(chunk.text) }])),
+    });
+
+    test.each(["complete", "failed", "disabled", "missing answer"])("omitted originals require a complete restriction screen: %s", async (mode) => {
+      const rule = "Publication is prohibited until Friday.";
+      const messages = [v2.user("rule", rule, 1), ...Array.from({ length: 5 }, (_, i) =>
+        v2.user(`u${i}`, String(i).repeat(4_000), i + 2)), v2.user("last", "Push the branch.", 10)];
+      let window: unknown[] = messages;
+      const fake = await started("auto", {
+        context: () => window,
+        fetch: async (_, init) => {
+          const body = JSON.parse(init.body);
+          if (!isScreen(body)) return response(200, answerBody(APPROVE));
+          if (mode === "failed") return response(500, "down");
+          if (mode === "missing answer") return response(200, JSON.stringify({ answers: {} }));
+          return response(200, screenAnswers(body, (text) => text === rule ? 1 : 0));
+        },
+      }, {}, { restrictionScreen: mode !== "disabled" });
+      for (const { id } of messages) await fake.events.push("session.inbox.delivered", { sessionID: "ses_1", inboxID: id });
+      window = [v2.compaction("c", "Prepare the change.", 20)];
+      const result = await reviewed(fake);
+      if (mode === "complete") {
+        expect(result.effect).toBe("allow");
+        expect(sentState(fake).restriction_excerpts).toContainEqual({ source: "user_message", text: rule });
+        expect(sentState(fake).user_messages).not.toContain(rule);
+      } else {
+        expect(result.effect).toBe("ask");
+        expect(fake.records.at(-1)).toMatchObject({ reason: "history-incomplete" });
+        expect(fake.counts.fetch).toBe(mode === "disabled" ? 0 : 1);
+      }
     });
 
     test("finds a rule in a left-out attachment with System One, and caches the answer", async () => {

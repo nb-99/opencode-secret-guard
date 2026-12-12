@@ -43,6 +43,25 @@ test("older deliveries yield to recent limits and compacted instructions within 
   expect(built.state.coverage.map((entry) => entry.id)).toEqual(["long", "first"]);
 });
 
+test("an original too large for the remaining space leaves room for current restrictions", () => {
+  const target = parseContext([
+    v2.compaction("c", "Stay local.", 30), v2.user("u1", "a".repeat(3_900), 40),
+    v2.user("u2", "b".repeat(600), 50, { files: [v2.file("limits.txt", "text/plain", "Read only.")] }),
+    v2.skill("s", "checks", "Ask first.", 60),
+  ]);
+  const rule = "Publication is prohibited until Friday.";
+  const built = buildEvidence({
+    action: ACTION, target, budget: 8_000, credentials, gate: open({ target }),
+    previousUsers: [{ id: "first", index: -2, text: rule }, { id: "long", index: -1, text: "c".repeat(1_800) }],
+    warnings: { outside_project: false, forked: false, credential_removed: false },
+  });
+  expect(built.state.coverage.map((entry) => entry.id)).toEqual(["long", "first"]);
+  expect(built.state.compaction_context).toEqual([{ summary: "Stay local." }]);
+  expect(built.state.skills).toMatchObject([{ text: "Ask first." }]);
+  expect(built.state.attachments).toMatchObject([{ text: "Read only." }]);
+  expect(built.leftovers).toContainEqual({ source: "user_message", order: -2, text: rule });
+});
+
 describe("refusal classification", () => {
   // Characterized against OpenCode v2.0.20 and v2.3.0 runner/step.ts. A changed string falls to unknown-aborted, which only adds prompts.
   test("pins each saved error to its kind", () => {

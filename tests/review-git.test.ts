@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { credentialCheck } from "../src/review-evidence.ts";
-import { gitEvidence } from "../src/review-git.ts";
+import { gitDestinationFingerprint, gitEvidence } from "../src/review-git.ts";
 
 const credentials = credentialCheck({ secretEnvironment: [], secretEnvironmentPatterns: [] });
 const git = execFileSync("sh", ["-c", "command -v git"]).toString().trim();
@@ -13,8 +13,8 @@ let repo: string;
 
 const sh = (cwd: string, ...args: string[]) =>
   execFileSync(git, ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd, stdio: "pipe" });
-const evidence = (command: string, cwd = repo) =>
-  gitEvidence({ command, cwd, git, signal: new AbortController().signal, credentials });
+const evidence = (command: string, cwd = repo, env: NodeJS.ProcessEnv = {}) =>
+  gitEvidence({ command, cwd, git, signal: new AbortController().signal, credentials, env });
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "review-git-"));
@@ -67,6 +67,67 @@ describe("gitEvidence", () => {
       "git push origin 'main'", "git push origin refs/heads/*:refs/heads/*", "git push origin :", "git push origin refs/tags/v1",
       "git push\norigin feature",
     ]) expect(await evidence(command)).toBeUndefined();
+  });
+
+  test("keeps a private destination fingerprint that tracks the push URL", async () => {
+    const before = await evidence("git push origin feature");
+    const fingerprint = gitDestinationFingerprint(before!);
+    expect(fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(before)).not.toContain(fingerprint!);
+    expect(JSON.stringify(before)).not.toContain("remote.git");
+    expect(gitDestinationFingerprint((await evidence("git push origin feature"))!)).toBe(fingerprint);
+    sh(repo, "config", "remote.origin.pushurl", join(root, "other.git"));
+    try {
+      expect(await evidence("git push origin feature")).toEqual(before);
+      expect(gitDestinationFingerprint((await evidence("git push origin feature"))!)).not.toBe(fingerprint);
+    } finally {
+      sh(repo, "config", "--unset", "remote.origin.pushurl");
+    }
+  });
+
+  test.each([
+    ["remote.origin.push", "refs/heads/main:refs/heads/main"], ["push.followTags", "true"], ["remote.origin.mirror", "true"],
+    ["submodule.recurse", "true"], ["push.recurseSubmodules", "on-demand"], ["push.recurseSubmodules", "only"],
+  ])(
+    "skips a push with configured %s", async (key, value) => {
+      sh(repo, "config", key, value);
+      try {
+        expect(await evidence("git push origin feature")).toBeUndefined();
+      } finally {
+        sh(repo, "config", "--unset", key);
+      }
+    });
+
+  test("allows push.followTags=false", async () => {
+    sh(repo, "config", "push.followTags", "false");
+    try {
+      expect(await evidence("git push origin feature")).toBeDefined();
+    } finally {
+      sh(repo, "config", "--unset", "push.followTags");
+    }
+  });
+
+  test("unrelated tracking branches cannot crowd out the current push configuration", async () => {
+    const checkout = join(root, "long-lived");
+    sh(root, "init", "-q", "-b", "topic", checkout);
+    sh(checkout, "remote", "add", "origin", join(root, "remote.git"));
+    appendFileSync(join(checkout, ".git/config"), Array.from({ length: 700 }, (_, i) =>
+      `[branch "feature/user-${i}-some-topic"]\n\tremote = origin\n\tmerge = refs/heads/feature/user-${i}-some-topic\n`).join(""));
+    for (const command of ["git push origin topic", "git push"]) {
+      expect(await evidence(command, checkout)).toMatchObject({ current_branch: "topic" });
+    }
+  });
+
+  test.each(["GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT", "GIT_NAMESPACE"])("skips when the shell inherits %s", async (name) => {
+    expect(await evidence("git push origin feature", repo, { [name]: "x" })).toBeUndefined();
+  });
+
+  test("skips directories with .. segments, which a symlink can redirect", async () => {
+    // Lexical resolution would find the fixture repo; following the link first lands outside it.
+    symlinkSync(join(root, "remote.git"), join(repo, "link"));
+    for (const command of ["git -C link/.. push origin feature", "cd link/.. && git push origin feature"]) {
+      expect(await evidence(command)).toBeUndefined();
+    }
   });
 
   test("skips outside a repository", async () => {
