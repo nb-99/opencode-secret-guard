@@ -152,7 +152,7 @@ describe("layout", () => {
   let home: string;
   let repo: string;
   let config: GuardConfig;
-  let tamper: { literals: string[]; subpaths: string[] };
+  let tamper: TamperTargets;
   const previousCache = process.env.XDG_CACHE_HOME;
 
   const write = (target: string, content = "x\n") => {
@@ -200,6 +200,7 @@ describe("layout", () => {
     tamper = {
       literals: [path.join(home, ".config/opencode/opencode.json"), path.join(home, ".config/opencode/opencode.jsonc"),
         path.join(home, ".config/opencode"), path.join(home, ".config"), home, path.join(repo, ".opencode"), repo],
+      ancestorOnly: [home, path.join(home, ".config"), repo],
       subpaths: [path.join(home, ".config/opencode/plugin")],
     };
   });
@@ -243,6 +244,13 @@ describe("layout", () => {
     expect(found.masks).not.toContain(path.join(repo, ".env.example"));
     expect(found.masks).not.toContain(path.join(repo, "templates/secret.yaml"));
     expect(found.masks).not.toContain(path.join(repo, "node_modules/pkg/index.js"));
+  });
+
+  test("pins the repository root without making it read-only, even without scan hits", () => {
+    const { pins } = layout({ scanner: () => ({
+      files: [], directories: [], pruned: [], unreadable: [], insensitive: [], unknown: [],
+    }) });
+    expect(pins).toContainEqual({ kind: "n", path: repo });
   });
 
   test("pins each directory between a scan root and a secret", () => {

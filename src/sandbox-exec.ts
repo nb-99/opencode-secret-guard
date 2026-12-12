@@ -19,7 +19,7 @@ export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 const SHELL = "/bin/zsh";
 const MAX_DELETION_PROFILE_BYTES = 128 * 1024;
 
-export const PROFILE_VERSION = 9;
+export const PROFILE_VERSION = 10;
 
 /** Quotes a literal path for SBPL. Backslashes are escaped. */
 export function sbplString(value: string): string {
@@ -36,6 +36,11 @@ export function sbplRegex(value: string): string {
 }
 
 const SBPL_OPERATIONS: Record<Operation, string> = { read: "file-read-data", write: "file-write*" };
+
+// Denying file-write-data on a directory makes access(W_OK) fail even when
+// creating children works. Keep its name and permission metadata protected.
+const ANCESTOR_DENIALS = "file-write-create file-write-unlink file-write-mode file-write-owner " +
+  "file-write-acl file-write-flags file-write-xattr file-write-setugid file-write-mount file-write-umount";
 
 /** SBPL filters for a rule's targets. Consecutive regex targets share one `(regex ...)` filter. */
 function sbplTargets(targets: Target[]): string[] {
@@ -62,8 +67,15 @@ export function compileProfile(plan: AccessPlan): string {
   const lines: string[] = ["(version 1)", "(allow default)"];
   for (const rule of plan) {
     if (rule.comment) lines.push("", `;; ${rule.comment}`);
+    const targets = sbplTargets(rule.targets).join(" ");
+    if (rule.ancestorOnly) {
+      lines.push(`(deny ${ANCESTOR_DENIALS} ${targets})`);
+      // A non-directory can occupy a component of a not-yet-installed path.
+      lines.push(`(deny file-write* (require-all (require-not (vnode-type DIRECTORY)) (require-any ${targets})))`);
+      continue;
+    }
     const operations = rule.operations.map((operation) => SBPL_OPERATIONS[operation]).join(" ");
-    lines.push(`(${rule.effect} ${operations} ${sbplTargets(rule.targets).join(" ")})`);
+    lines.push(`(${rule.effect} ${operations} ${targets})`);
   }
   return lines.join("\n") + "\n";
 }
