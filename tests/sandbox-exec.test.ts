@@ -18,6 +18,10 @@ let fixture: string;
 let repo: string;
 let config: GuardConfig;
 
+const ancestorWrites = "file-write-create file-write-unlink file-write-mode file-write-owner " +
+  "file-write-acl file-write-flags file-write-xattr file-write-setugid file-write-mount file-write-umount";
+const fullWrites = `file-write* ${ancestorWrites}`;
+
 beforeAll(() => {
   fixture = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "secret-guard-sbpl-")));
   repo = path.join(fixture, "repo");
@@ -56,7 +60,7 @@ describe("buildProfile", () => {
   test("starts permissive and denies selectively", () => {
     const text = profile(null);
     expect(text.startsWith("(version 1)\n(allow default)")).toBe(true);
-    expect(text).toContain('(deny file-read-data file-write* (regex #"/\\.env$"');
+    expect(text).toContain(`(deny file-read-data ${fullWrites} (regex #"/\\.env$"`);
   });
 
   test("denies data reads but not metadata, so ls keeps working", () => {
@@ -115,9 +119,9 @@ describe("buildProfile", () => {
 
   test("orders exceptions after denies so the last rule wins", () => {
     const text = profile(null);
-    expect(text.indexOf("(deny file-read-data file-write* (regex")).toBeLessThan(
-      text.indexOf("(allow file-read-data file-write* (regex"),
-    );
+    const deny = text.indexOf(`(deny file-read-data ${fullWrites} (regex`);
+    expect(deny).toBeGreaterThan(-1);
+    expect(text.indexOf(`(allow file-read-data ${fullWrites} (regex`)).toBeGreaterThan(deny);
   });
 
   test("allows only enumerated Helm templates after the secret deny", () => {
@@ -138,7 +142,7 @@ describe("buildProfile", () => {
 
   test("prevents commands from replacing cached profiles", () => {
     expect(profile(null)).toContain("generated guard profiles are never writable");
-    expect(profile(null)).toContain("(deny file-write* (subpath");
+    expect(profile(null)).toContain(`(deny ${fullWrites} (subpath`);
   });
 
   test("makes directory nodes carrying a protected name unrenameable", () => {
@@ -167,17 +171,15 @@ describe("buildProfile", () => {
     const lines = profile(null).split("\n");
     for (const ancestor of [repo, "/Users/test/.config"]) {
       const rules = lines.filter((line) => line.includes(`(literal "${ancestor}")`));
-      const narrow = rules.find((line) => line.startsWith("(deny file-write-create "));
-      for (const op of ["unlink", "mode", "owner", "acl", "flags", "xattr", "setugid", "mount", "umount"]) {
-        expect(narrow).toContain(`file-write-${op}`);
-      }
+      const narrow = rules.find((line) => line.startsWith(`(deny ${ancestorWrites} (literal`));
+      expect(narrow).toBeDefined();
       expect(narrow).not.toContain("file-write-data");
       expect(rules.some((line) => line.startsWith("(allow"))).toBe(false);
       expect(rules.filter((line) => line.includes("file-write*"))).toEqual([
         expect.stringContaining("(require-not (vnode-type DIRECTORY))"),
       ]);
     }
-    const full = lines.filter((line) => line.startsWith("(deny file-write* (literal")).join("\n");
+    const full = lines.filter((line) => line.startsWith(`(deny ${fullWrites} (literal`)).join("\n");
     expect(full).toContain(`(literal "${repo}/.opencode")`);
     expect(full).toContain('(literal "/Users/test/.config/gcloud")');
   });
@@ -188,9 +190,16 @@ describe("buildProfile", () => {
     expect(tamperStep).toBeGreaterThan(text.lastIndexOf("fully exempt"));
     expect(tamperStep).toBeGreaterThan(text.indexOf(";; 10."));
     const block = text.slice(tamperStep);
-    expect(block).toContain('(deny file-write* (literal "/Users/test/.config/opencode/opencode.json")');
+    expect(block).toContain(`(deny ${fullWrites} (literal "/Users/test/.config/opencode/opencode.json")`);
     expect(block).toContain('(subpath "/opt/homebrew/bin")');
     expect(block).not.toContain("file-read-data");
+  });
+
+  test("relaxations, deny roots and exemptions address the same explicit ancestor operations", () => {
+    const text = profile("kube");
+    expect(text).toContain(`(allow file-read-data ${fullWrites} (subpath "/Users/test/.kube")`);
+    expect(text).toContain(`(deny file-read-data ${fullWrites} (subpath "${repo}/vault")`);
+    expect(text).toContain(`(allow file-read-data ${fullWrites} (subpath "${repo}/vault/memory")`);
   });
 });
 
@@ -228,6 +237,8 @@ describe("sandbox-exec backend", () => {
     expect(command.slice(0, 2)).toEqual([SANDBOX_EXEC, "-p"]);
     expect(command).toHaveLength(3);
     expect(command[2]).toContain(";; Cleanup only narrows the base policy");
+    expect(command[2]).toContain(`(deny ${fullWrites} (require-not (require-any`);
+    expect(command[2]).toContain(`(deny ${fullWrites} (literal "${fixture}"))`);
 
     const entries = Array.from({ length: 4096 }, (_, i) => path.join(fixture, "job", `${"x".repeat(40)}-${i}`));
     expect(() => sandboxExec.deletionCommand({ ...deletion, entries })).toThrow(/cleanup profile is too large/);

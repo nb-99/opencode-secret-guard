@@ -579,6 +579,42 @@ EOF
 )"
   expect_allowed "ancestor entries and permissions stay protected" "$ancestor_checks" "$scratch/ancestors.cmd"
   if [[ -d "$fixture-moved" ]]; then mv "$fixture-moved" "$fixture"; fi
+
+  # Run the identical operation on the same directory outside the sandbox
+  # afterwards. A missing utility or unsupported filesystem must fail the test.
+  ancestor_metadata_denied() {
+    local output
+    if output="$(LC_ALL=C HOME="$fakehome" confine "$scratch/ancestors.cmd" '"$@"' probe "$@" "$fakehome/empty" 2>&1)"; then
+      echo "metadata change unexpectedly succeeded" >&2
+      return 1
+    fi
+    if [[ "$output" != *"Operation not permitted"* && "$output" != *"Permission denied"* ]]; then
+      printf 'unexpected error: %s\n' "$output" >&2
+      return 1
+    fi
+    "$@" "$fakehome/empty"
+  }
+  expect_true "ancestor ACL change denied" ancestor_metadata_denied /bin/chmod +a 'everyone allow readattr'
+  expect_true "ancestor flags change denied" ancestor_metadata_denied /usr/bin/chflags hidden
+  expect_true "ancestor xattr change denied" ancestor_metadata_denied /usr/bin/xattr -w com.example.guard probe
+
+  # Each directory is an ancestor in step 5. Steps 6, 7 and 9 must be able
+  # to reopen it, while steps 8 and 11 still override earlier allows.
+  mkdir -p "$fakehome/.kube/nested/private" "$fakehome/.env.example" "$fakehome/exempt"
+  gen_profile "$scratch/overlap.cmd" kube \
+    SG_DENY_ROOTS="$vault:$fakehome/.kube/nested/private:$fakehome/.env.example/child:$fakehome/exempt/child" \
+    SG_EXEMPT_ROOTS="$vault/memory:$fakehome/exempt:$fixture" || exit 1
+  expect_allowed "relaxation reopens an ancestor" \
+    '/bin/chmod 0711 "$HOME/.kube/nested" && cat README.md' "$scratch/overlap.cmd"
+  expect_allowed "exception reopens an ancestor" \
+    '/bin/chmod 0711 "$HOME/.env.example" && cat README.md' "$scratch/overlap.cmd"
+  expect_allowed "exemption reopens an ancestor" \
+    '/bin/chmod 0711 "$HOME/exempt" && cat README.md' "$scratch/overlap.cmd"
+  expect_allowed "deny roots and final tamper rules override earlier allows" \
+    '/usr/bin/perl -e '\''for (@ARGV) {
+      chmod(0711, $_) and die "chmod $_ unexpectedly succeeded\n";
+      die "chmod $_: $!\n" unless $!{EPERM} || $!{EACCES};
+    }'\'' "$HOME/.kube/nested/private" . .opencode && cat README.md' "$scratch/overlap.cmd"
 fi
 
 echo "== the guard's own configuration must be immutable from a command =="
