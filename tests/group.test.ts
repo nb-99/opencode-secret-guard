@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { analyzeCommand, findSecretPrinting, hasOpaqueConstruct, leadingBinary, resolveGroup, splitSegments, stripHeredocs } from "../src/command-policy.ts";
 import type { GuardConfig } from "../src/policy.ts";
 import { loadConfig } from "../src/policy.ts";
+import { scrubbedEnvironment } from "../src/shell.ts";
 
 const config: GuardConfig = {
   configVersion: 5,
@@ -495,6 +496,17 @@ describe("findSecretPrinting — invocations whose output is the secret", () => 
     ["security find-generic-password -s x -w", "security find-generic-password -s x -w"],
     ["sops -d secrets.yaml", "sops -d secrets.yaml"],
     ["sops decrypt secrets.yaml", "sops decrypt secrets.yaml"],
+    ["fgj auth token", "fgj auth token"],
+    ["glab config get token --host gitlab.example.com", "glab config get token --host gitlab.example.com"],
+    ["talosctl kubeconfig --merge=false -", "talosctl kubeconfig --merge=false -"],
+    ["talosctl config new", "talosctl config new"],
+    ["talosctl -n cp1 get machineconfig -o yaml", "talosctl -n cp1 get machineconfig -o yaml"],
+    ["talosctl g mc -o json", "talosctl g mc -o json"],
+    ["talosctl get osrootsecret -o yaml", "talosctl get osrootsecret -o yaml"],
+    ["talosctl read /system/state/config.yaml", "talosctl read /system/state/config.yaml"],
+    ["talosctl cat /system/secrets/etcd", "talosctl cat /system/secrets/etcd"],
+    ["talosctl gen secrets -o secrets.yaml", "talosctl gen secrets -o secrets.yaml"],
+    ["talosctl gen config demo https://10.0.0.1:6443 -t talosconfig -o -", "talosctl gen config demo https://10.0.0.1:6443 -t talosconfig -o -"],
   ])("refuses %s", (command, expected) => {
     expect(find(command)).toBe(expected);
   });
@@ -519,6 +531,13 @@ describe("findSecretPrinting — invocations whose output is the secret", () => 
     "rg 'get-token' docs/",
     "security list-keychains",
     "sops updatekeys secrets.yaml",
+    "fgj auth status",
+    "talosctl health",
+    "talosctl config info",
+    "talosctl get machineconfig",
+    "talosctl get members -o yaml",
+    "talosctl read /etc/resolv.conf",
+    "talosctl gen config demo https://10.0.0.1:6443 -o ./out",
     "",
   ])("allows %s", (command) => {
     expect(find(command)).toBeNull();
@@ -563,5 +582,29 @@ describe("findSecretPrinting — invocations whose output is the secret", () => 
     const analysis = analyzeCommand("gh auth token", { ...config, secretPrintingCommands: rules });
     expect(analysis.refusal).toBe("gh auth token");
     expect(analysis.group).toBe("ssh");
+  });
+});
+
+describe("shipped default relaxation groups", () => {
+  const shipped = loadConfig(process.env.OPENCODE_SECRET_GUARD_CONFIG ?? `${import.meta.dir}/../policy/default.json`);
+
+  test.each([
+    ["helmfile diff", "kube"],
+    ["kubeseal --fetch-cert", "kube"],
+    ["velero backup get", "kube"],
+    ["ansible all -m ping", "ansible"],
+    ["ansible-playbook site.yml", "ansible"],
+    ["ansible-inventory --list", "ansible"],
+    ["fgj pr list", "ssh"],
+    ["glab mr list", "ssh"],
+    ["talosctl health", "talos"],
+  ])("resolves %s to %s", (command, expected) => {
+    expect(resolveGroup(command, shipped)).toBe(expected);
+  });
+
+  test("keeps FGJ_TOKEN in the ssh group and scrubs it in ansible", () => {
+    const env = { FGJ_TOKEN: "secret", FORGEJO_TOKEN: "secret", GH_TOKEN: "secret" };
+    expect(scrubbedEnvironment(shipped, resolveGroup("fgj pr list", shipped), env)).toEqual([]);
+    expect(scrubbedEnvironment(shipped, resolveGroup("ansible all -m ping", shipped), env)).toEqual(["FGJ_TOKEN", "FORGEJO_TOKEN", "GH_TOKEN"]);
   });
 });

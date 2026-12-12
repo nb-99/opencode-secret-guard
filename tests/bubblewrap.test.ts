@@ -98,9 +98,10 @@ describe("scan literals", () => {
     const names = [
       ".env", ".env.local", ".env.example", "key.pem", "a.key", "id_rsa", "id_ed25519", ".netrc", ".npmrc",
       "secrets", ".secrets", "x.secret", "secret.json", "app-secret.yaml", "app_secret-x.toml", "credentials",
-      "credentials.json", "kubeconfig", "a.kubeconfig", "s.tfstate", "s.tfstate.backup", "v.tfvars", ".ssh",
-      ".gnupg", ".aws", ".azure", ".kube", ".config", "gcloud", ".docker", "config.json", ".terraform.d",
-      "credentials.tfrc.json", ".vault-token", "sops", "age", "gh", "hosts.yml", "glab-cli", "fj", "hub",
+      "credentials.json", "kubeconfig", "a.kubeconfig", "talosconfig", "a.talosconfig", "s.tfstate", "s.tfstate.backup", "v.tfvars", ".ssh",
+      ".gnupg", ".aws", ".azure", ".kube", ".talos", ".config", "gcloud", ".docker", "config.json", ".terraform.d",
+      "credentials.tfrc.json", ".vault-token", "sops", "age", "gh", "hosts.yml", "glab-cli", "fj", "fgj", "hub",
+      "Library", "Application Support",
       "github-copilot", ".local", "share", "opencode", "auth.json", "account.json", "plain.txt",
     ];
     const paths = new Set<string>();
@@ -320,6 +321,8 @@ describe("layout", () => {
       expect(found.placeholders).not.toContain(path.join(home, "id_rsa"));
       expect(found.placeholders).toContain(path.join(home, ".aws"));
       expect(layout({ group: "aws" }).placeholders).not.toContain(path.join(home, ".aws"));
+      expect(found.placeholders).not.toContain(path.join(home, "Library"));
+      expect(layout({ group: "ssh" }).placeholders).not.toContain(path.join(home, "Library"));
     } finally {
       fs.rmSync(path.join(home, ".docker"), { recursive: true });
     }
