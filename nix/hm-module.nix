@@ -324,6 +324,15 @@ in
                   `github-copilot/gpt-6-luna#low`, for `api = "text"`.
                 '';
               };
+              complexModel = mkOption {
+                type = types.nullOr types.str;
+                default = null;
+                example = "github-copilot/claude-haiku-5.5#low";
+                description = ''
+                  Optional model for complex reviews. It must support the same API as
+                  `model`. The reviewer selects one model before screening or judging.
+                '';
+              };
               api = mkOption {
                 type = types.enum [
                   "decisions"

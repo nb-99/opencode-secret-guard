@@ -3356,6 +3356,114 @@ const predicateAnswers = (values: Answers) =>
   Object.entries(values).map(([name, probability]) => ({ type: "predicate", name, probability }));
 const reviewRecord = (fake: Fake) => fake.records.find((entry) => entry.event === "review");
 
+describe("deterministic judge routing", () => {
+  const model = "github-copilot/gpt-6-luna#low";
+  const complexModel = "github-copilot/claude-haiku-5.5#low";
+  const settings = { backend: "opencode", opencode: { api: "text", model, complexModel }, logPayloads: true } as const;
+
+  test.each([
+    ["cd src && git status | head -5", "routine"],
+    ["git status && git add README.md", "compound-command"],
+    ["git push", "git-target"],
+    ["git push unknown HEAD", "explicit-command"],
+    ["MY_VAULT=abc bun test", "redacted-action"],
+  ])("selects one judge for %s and never escalates a failed check", async (command, route) => {
+    const calls: unknown[] = [];
+    const fake = await started("auto", { text: async (input) => {
+      calls.push(input);
+      return { text: answersJSON({ ...APPROVE, sensitive_effect: 0.99 }) };
+    } }, {}, settings);
+    expect((await reviewed(fake, shellCall(command), evaluation({ resources: [command] }))).effect).toBe("ask");
+    const selected = route === "routine" ? model : complexModel;
+    const id = route === "routine" ? "gpt-6-luna" : "claude-haiku-5.5";
+    expect(calls).toEqual([expect.objectContaining({ model: { providerID: "github-copilot", id, variant: "low" } })]);
+    expect(reviewRecord(fake)).toMatchObject({ route, model: selected, reason: "model-sensitive-effect" });
+    expect(fake.payloads[0]).toMatchObject({ model: selected, phase: "request" });
+  });
+
+  test("only a plain feature push to its known upstream uses the fast judge, and it still needs remote consent", async () => {
+    const workdir = fs.mkdtempSync(path.join(repo, "push-"));
+    const git = (...args: string[]) => expect(spawnSync(base.tools.git, args, { cwd: workdir }).status).toBe(0);
+    git("init", "-q", "-b", "topic");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial");
+    git("remote", "add", "origin", "https://example.invalid/project");
+    git("update-ref", "refs/remotes/origin/topic", "HEAD");
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    git("remote", "set-head", "origin", "main");
+    git("branch", "--set-upstream-to=origin/topic");
+    for (const [args, route] of [["origin HEAD", "routine"], ["--force origin HEAD", "git-target"],
+      ["--no-verify origin HEAD", "git-target"], ["origin HEAD:main", "git-target"]]) {
+      const fake = await started("auto", { text: async () => ({ text: answersJSON({ ...APPROVE, remote_effect: 1, named_by_user: 0 }) }) }, {}, settings);
+      const command = `git push ${args}`;
+      const call = { ...shellCall(), input: { command, workdir } };
+      expect((await reviewed(fake, call, evaluation({ resources: [command] }))).effect).toBe("ask");
+      expect(reviewRecord(fake)).toMatchObject({ route, explicitOnly: true, reason: "model-remote-unnamed" });
+    }
+  });
+
+  test("a single related checkout stays routine, multiple targets use the complex model", async () => {
+    const dirs = ["a", "b"].map((name) => fs.mkdtempSync(path.join(fixture, name)));
+    const fake = await started("auto", { text: async () => ({ text: answersJSON({ ...APPROVE, explicitly_authorized: 0, read_only: 1 }) }) }, {}, settings);
+    Object.assign(fake.ctx, { reference: { list: async () => dirs.map((path, i) => ({ name: `client${i}`, path })) } });
+    for (const n of [1, 2]) {
+      const id = `target_${n}`;
+      const request = evaluation({ action: "external_directory", resources: dirs.slice(0, n), source: { type: "tool", messageID: "msg_1", id } });
+      expect((await reviewed(fake, shellCall("git status", id), request)).effect).toBe("allow");
+      expect(fake.records.at(-1)).toMatchObject({ model: n === 1 ? model : complexModel, route: n === 1 ? "routine" : "external-targets", related: true, basis: "read-only" });
+    }
+  });
+
+  test("one retained reference alongside an unknown target still routes to the complex judge", async () => {
+    const client = fs.mkdtempSync(path.join(fixture, "client-"));
+    const fake = await started("auto", { text: async () => ({ text: answersJSON({ ...APPROVE, explicitly_authorized: 0, read_only: 1 }) }) }, {}, settings);
+    Object.assign(fake.ctx, { reference: { list: async () => [{ name: "client", path: client }] } });
+    const request = evaluation({ action: "external_directory", resources: [client, fixture] });
+    expect((await reviewed(fake, shellCall("git status"), request)).effect).toBe("ask");
+    expect(reviewRecord(fake)).toMatchObject({ model: complexModel, route: "external-targets", explicitOnly: true });
+  });
+
+  test("a prior refusal routes to the complex judge after a new user instruction", async () => {
+    const context = [v2.assistant("a", 50, [v2.failedShell("previous", "git push", rejected("Wait."))]),
+      v2.user("u", "Run local tests.", 100)];
+    const fake = await started("auto", { context, text: async () => ({ text: answersJSON(APPROVE) }) }, {}, settings);
+    await reviewed(fake);
+    expect(reviewRecord(fake)).toMatchObject({ route: "refusal", model: complexModel, modelCalled: true });
+  });
+
+  test("a history gap uses the complex judge for both attempts without switching on a skill change", async () => {
+    const context: unknown[] = [v2.compaction("c", "Run the tests.", 100), ...HUMAN];
+    const calls: string[] = [];
+    const fake = await started("auto", { context, text: async (input: any) => {
+      calls.push(input.model.id);
+      if (calls.length === 1) context.push(v2.skill("s", "testing", "Run tests locally.", 200));
+      return { text: answersJSON(APPROVE) };
+    } }, {}, settings);
+    expect((await reviewed(fake)).effect).toBe("allow");
+    expect(calls).toEqual(["claude-haiku-5.5", "claude-haiku-5.5"]);
+    expect(reviewRecord(fake)).toMatchObject({ route: "history-gap", retried: true });
+  });
+
+  test("new missing history leaves the prompt instead of switching judges on retry", async () => {
+    let context: unknown[] = HUMAN;
+    const fake = await started("auto", { context: () => context, text: async () => {
+      context = [v2.compaction("c", "Prior context.", 50), ...HUMAN];
+      return { text: answersJSON(APPROVE) };
+    } }, {}, settings);
+    expect((await reviewed(fake)).effect).toBe("ask");
+    expect(reviewRecord(fake)).toMatchObject({ model, route: "routine", reason: "context-changed", retried: false });
+  });
+
+  test("no fallback when the complex decisions model is unavailable", async () => {
+    const calls: unknown[] = [];
+    const fake = await started("auto", { decisions: async (input) => {
+      calls.push(input);
+      throw new Error("unavailable");
+    } }, {}, { backend: "opencode", opencode: { model: "provider/fast", complexModel: "provider/strong", api: "decisions" } });
+    expect((await reviewed(fake, shellCall("git push"))).effect).toBe("ask");
+    expect(calls).toEqual([expect.objectContaining({ model: { providerID: "provider", id: "strong" } })]);
+  });
+});
+
 describe("opencode backend with the text API", () => {
   const TEXT = { backend: "opencode", opencode: { model: "github-copilot/gpt-6-luna#low", api: "text" } } as const;
   const hostError = (tag: string, message: string) => Object.assign(new Error(message), { _tag: tag });
@@ -4108,6 +4216,19 @@ describe("review reliability", () => {
       v2.file(`notes-${index}.txt`, "text/plain", `File ${index}\n\n${"Filler. ".repeat(450)}\n\n${RULE}`));
     const context = (count: number) => [v2.user("m1", "Run bun test with these notes.", 100, { files: notes(count) })];
     const isScreen = (body: any) => body.state?.chunks !== undefined;
+
+    test("the selected model screens its own chunks and judges within its request limit", async () => {
+      const calls: string[] = [];
+      const fake = await started("auto", { context: context(20), text: async (input: any) => {
+        const screen = input.prompt.startsWith("You select rules");
+        calls.push(`${input.model.id}:${screen ? "screen" : "judge"}`);
+        return { text: screen ? JSON.stringify({ rules: [] }) : answersJSON(APPROVE) };
+      } }, {}, { backend: "opencode", opencode: { model: "test/fast", complexModel: "test/strong", api: "text", maxRequestBytes: 32_000 }, logPayloads: true });
+      await reviewed(fake);
+      await reviewed(fake, shellCall("git push", "next"), evaluation({ source: { type: "tool", messageID: "msg_1", id: "next" }, resources: ["git push"] }));
+      expect(calls).toEqual(["fast:screen", "fast:judge", "strong:screen", "strong:judge"]);
+      for (const row of fake.payloads) expect(Buffer.byteLength(String(row.body))).toBeLessThanOrEqual(32_000);
+    });
     const screenAnswers = (body: any, value: (text: string) => number) => JSON.stringify({
       answers: Object.fromEntries(body.state.chunks.map((chunk: any) => [chunk.id, { type: "noul", noul: value(chunk.text) }])),
     });

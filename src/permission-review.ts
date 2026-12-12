@@ -25,6 +25,7 @@ import {
 import { setupReviewStatus, type ReviewRpcContext } from "./review-rpc.ts";
 import { COMPACTED_QUESTIONS, QUESTION_NAMES, REVIEW_QUESTIONS } from "./review-questions.ts";
 import { needsExplicitConsent } from "./review-consent.ts";
+import { reviewRoute } from "./review-routing.ts";
 import { createReviewHistory } from "./review-history.ts";
 import { gitDestinationFingerprint, gitEvidence } from "./review-git.ts";
 import { relatedTargets, type TargetHost } from "./review-targets.ts";
@@ -35,6 +36,7 @@ import {
   within,
   type ReviewAnswers,
   type ReviewFetch,
+  type ReviewHost,
   type ReviewRequest,
   type ReviewUsage,
 } from "./review-backends.ts";
@@ -489,6 +491,7 @@ interface ActiveReview {
 /** What a review found, for the decision log and the status; codes and counts only. */
 interface ReviewInfo {
   eligible: boolean;
+  routing?: { model: string; route: ReturnType<typeof reviewRoute> };
   changes?: ReviewChange[];
   retried?: boolean;
   related?: boolean;
@@ -614,12 +617,16 @@ export async function setupPermissionReview(
   const generate = ctx.experimental?.generate;
   // The name outside `experimental` first.
   const textHost = ctx.generate?.text ? ctx.generate : generate;
-  const backend = createReviewBackend(settings, {
+  const reviewHost: ReviewHost = {
     fetch: dependencies.fetch,
     apiKey: (signal) => apiKey(ctx, signal),
     decisions: generate?.decisions ? (input) => generate.decisions!(input) : undefined,
     text: textHost?.text ? (input) => textHost.text!(input) : undefined,
-  });
+  };
+  const primary = createReviewBackend(settings, reviewHost);
+  const complex = settings.backend === "opencode" && settings.opencode?.complexModel
+    ? createReviewBackend({ ...settings, opencode: { ...settings.opencode, model: settings.opencode.complexModel } }, reviewHost)
+    : undefined;
   // A local endpoint can need longer than the 10 second default; see review-backends.ts.
   const deadlineMs = settings.endpoint?.deadlineMs ?? settings.opencode?.deadlineMs ?? dependencies.deadlineMs;
   const credentials = credentialCheck(secrets);
@@ -819,9 +826,9 @@ export async function setupPermissionReview(
         active.rootSessionID = chain.rootID;
         onRoot(chain.rootID);
       }
-      // Credentials come before the transcript, so a missing credential never
-      // causes the context to be read.
-      const channel = await backend.prepare(signal);
+      // Jev and endpoint resolve credentials before reading the transcript. Only
+      // OpenCode can defer preparation: the host handles auth at generation time.
+      const prepared = complex ? undefined : await primary.prepare(signal);
       const read = async (): Promise<ReviewWindow> => {
         const [target, root] = await Promise.all([
           within(sessions.context({ sessionID }), signal),
@@ -873,10 +880,17 @@ export async function setupPermissionReview(
       if (facts.git) action.git = facts.git;
       if (facts.allRelated) info.related = true;
       const explicitOnly = (outsideProject && !info.related) || needsExplicitConsent(input.command);
-      const build = (parsed: ReviewWindow, ready: EvidenceInput["gate"], budget: number) => buildEvidence({
-        action, ...parsed, gate: ready, budget, credentials,
+      const evidenceInput = (parsed: ReviewWindow, ready: EvidenceInput["gate"]) => ({
+        action, ...parsed, gate: ready,
         warnings: { outside_project: outsideProject, forked: chain.forked, credential_removed: redacted },
       });
+      const routing = { explicitOnly, allRelated: facts.allRelated };
+      const route = complex && reviewRoute(evidenceInput(contexts, gate), routing);
+      const backend = complex && route !== "routine" ? complex : primary;
+      if (route) info.routing = { route, model: backend.model };
+      const channel = prepared ?? await backend.prepare(signal);
+      const build = (parsed: ReviewWindow, ready: EvidenceInput["gate"], budget: number) =>
+        buildEvidence({ ...evidenceInput(parsed, ready), budget, credentials });
       const correlation = {
         event: "payload",
         reviewID,
@@ -993,6 +1007,7 @@ export async function setupPermissionReview(
         const changes = changedEvidence(contexts, fresh);
         info.changes = [...new Set([...(info.changes ?? []), ...changes])];
         if (info.retried || changes.some((key) => key !== "skill" && key !== "compaction") ||
+            (route === "routine" && reviewRoute(evidenceInput(fresh, freshGate), routing) !== "routine") ||
             evaluation.effect !== "ask" || dependencies.now() - started >= deadlineMs) {
           return withWarnings(ask("context-changed"));
         }
@@ -1149,7 +1164,7 @@ export async function setupPermissionReview(
         workspaceID: safeID(ctx.location?.workspaceID),
         messageID: safeID(evaluation.source?.messageID), callID: safeID(evaluation.source?.id),
         action, mode, startedAt: started, threshold,
-        explains: backend.api === "text", toasts: settings.toasts,
+        explains: primary.api === "text", toasts: settings.toasts,
       };
       let modelCalled = false;
       const info: ReviewInfo = { eligible: false };
@@ -1200,6 +1215,7 @@ export async function setupPermissionReview(
       // Recorded first, so the notes below reflect this write.
       record({
         event: "review",
+        ...info.routing,
         ...details,
         ...(info.cancelledBy ? { cancelledBy: info.cancelledBy } : {}),
         action,
@@ -1266,11 +1282,12 @@ export async function setupPermissionReview(
   if (!live) return () => { stop("unloaded"); statuses.dispose(); };
   // The path stays out of the record, which holds no user paths.
   record({
-    event: "start", backend: settings.backend, ...(backend.api ? { api: backend.api } : {}),
-    model: backend.model, threshold, logPayloads: settings.logPayloads, restrictionScreen,
+    event: "start", backend: settings.backend, ...(primary.api ? { api: primary.api } : {}),
+    model: primary.model, ...(complex ? { complexModel: complex.model } : {}), threshold, logPayloads: settings.logPayloads, restrictionScreen,
     guardVersion: GUARD_REVISION, hostVersion: safeVersion(ctx.app?.version), promptVersion: PROMPT_VERSION,
   });
-  say(`${mode} with ${backend.model}, threshold ${threshold}; decision log: ${dependencies.logPath}`);
+  const models = complex ? `${primary.model} (complex: ${complex.model})` : primary.model;
+  say(`${mode} with ${models}, threshold ${threshold}; decision log: ${dependencies.logPath}`);
   if (settings.logPayloads) say(`delivered user messages and review bodies are logged to ${dependencies.payloadLogPath}`);
   return () => { stop("unloaded"); statuses.dispose(); };
 }

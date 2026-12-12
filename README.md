@@ -122,11 +122,11 @@ Outside the Nix wrapper, set `SECRET_GUARD_BUN` to the absolute path of `bun` (t
 
 The plugin reads `~/.config/opencode/secret-guard.json` (or `$OPENCODE_SECRET_GUARD_CONFIG`). Start from [`policy/default.json`](policy/default.json). Roots may begin with `~`, which expands at runtime.
 
-Validation fails closed: an unsupported `configVersion`, invalid regex, non-absolute root, or non-`$HOME`-relative `allowPaths` entry aborts startup and refuses guarded tool calls. The current format is **`configVersion` 9**; versions 1 through 8 still load with defaults for newer fields.
+Validation fails closed: an unsupported `configVersion`, invalid regex, non-absolute root, or non-`$HOME`-relative `allowPaths` entry aborts startup and refuses guarded tool calls. The current format is **`configVersion` 10**; versions 1 through 9 still load with defaults for newer fields.
 
 | Key | Description |
 | --- | --- |
-| `configVersion` | Format version (`9`; `1` to `8` remain accepted). |
+| `configVersion` | Format version (`10`; `1` to `9` remain accepted). |
 | `mode` | `"shell+files"` (default) or `"files-only"`. |
 | `cleanupRoot` | Opt-in root for `cleanup_temp` (supports `~` and `$TMPDIR`), or `null` to disable. Requires `shell+files`. |
 | `tools.git` | Absolute path to `git` spawned by the guard (never resolved via `PATH`). |
@@ -199,7 +199,7 @@ Permission review is off by default. It never denies requests, never saves persi
 | `toasts` | `"all"` | `"all"` shows every review phase; `"attention"` shows toasts only when you need to act (progress and auto-approvals stay in the sidebar). |
 | `restrictionScreen` | `true` | Screens omitted context chunks for agent rules when evidence exceeds the request size limit. |
 | `logPayloads` | `false` | Logs review requests, responses and delivered root user messages locally, even when no review follows. See [payload log](docs/permission-review.md#payload-log). |
-| `opencode` | unset | Required when `backend` is `"opencode"`: `{ "model": "provider/model[#variant]", "api": "decisions" \| "text", "deadlineMs": 10000, "maxRequestBytes": null }`. |
+| `opencode` | unset | Required when `backend` is `"opencode"`: `{ "model": "provider/model[#variant]", "api": "decisions" \| "text", "deadlineMs": 10000, "maxRequestBytes": null }`. Optionally set [`complexModel`](docs/permission-review.md#choosing-a-judge) to route complex reviews to another model. |
 | `endpoint` | unset | Required when `backend` is `"endpoint"`: `{ "baseURL": "https://...", "model": "...", "apiKeyFile": null, "api": "text" \| "decisions" \| "systemone", "deadlineMs": 20000, "maxRequestBytes": null }`. `baseURL` must be HTTPS or loopback HTTP. |
 
 Example policy snippet using an OpenCode-configured decision model:

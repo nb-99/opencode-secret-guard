@@ -262,6 +262,13 @@ in
         )).success;
       policyOf = config: config.programs.opencode-secret-guard.policyFile;
       plain = evaluate { };
+      opencodeV9 = evaluate {
+        settings.configVersion = 9;
+        permissionReview = {
+          backend = "opencode";
+          opencode.model = "opencode/jev-1.13-free";
+        };
+      };
       endpointReview = {
         mode = "observe";
         backend = "endpoint";
@@ -294,6 +301,7 @@ in
           restrictionScreen = false;
           opencode = {
             model = "github-copilot/gpt-6-luna#low";
+            complexModel = "github-copilot/claude-haiku-5.5#low";
             api = "text";
             deadlineMs = 15000;
             maxRequestBytes = 64000;
@@ -359,9 +367,11 @@ in
         assert(review("${policyOf endpoint}") === endpoint("text"), "endpoint review settings not written");
         assert(review("${policyOf endpointDecisions}") === endpoint("decisions"), "endpoint decisions API not written");
         assert(review("${policyOf endpointSystemOne}") === endpoint("systemone"), "endpoint System One API not written");
+        assert(JSON.parse(review("${policyOf opencodeV9}")).opencode.model === "opencode/jev-1.13-free", "version 9 review settings changed");
         assert(review("${policyOf opencodeText}") === JSON.stringify({
           mode: "auto", logPayloads: false, confidenceThreshold: 0.9, backend: "opencode", toasts: "attention", restrictionScreen: false,
-          opencode: { model: "github-copilot/gpt-6-luna#low", api: "text", deadlineMs: 15000, maxRequestBytes: 64000 },
+          opencode: { model: "github-copilot/gpt-6-luna#low", complexModel: "github-copilot/claude-haiku-5.5#low",
+            api: "text", deadlineMs: 15000, maxRequestBytes: 64000 },
         }), "opencode text API, toasts, screen or request limit not written");
       '
       touch $out
@@ -410,6 +420,7 @@ in
     test -f ${package}/lib/review-evidence.ts
     test -f ${package}/lib/review-screen.ts
     test -f ${package}/lib/review-consent.ts
+    test -f ${package}/lib/review-routing.ts
     test -f ${package}/lib/review-report.ts
     # The package records its source revision for the decision log.
     grep -q '^export const GUARD_REVISION: string | null = "' ${package}/lib/build-info.ts

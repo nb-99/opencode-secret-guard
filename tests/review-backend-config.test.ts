@@ -59,6 +59,16 @@ describe("permission review API selection", () => {
     validateConfig({ ...withoutVersion9Keys(raw), configVersion, permissionReview }, "test-policy", HOME, "/tmp").permissionReview;
   const OPENCODE = { model: "github-copilot/gpt-6-luna#low" };
 
+  test("complex routing is opt-in and requires a version 10 model reference", () => {
+    const review = (complexModel: unknown) => ({ backend: "opencode", opencode: { ...OPENCODE, complexModel } });
+    const model = "github-copilot/claude-haiku-5.5#low";
+    expect(withVersion(9, { backend: "opencode", opencode: OPENCODE }).opencode?.complexModel).toBeUndefined();
+    expect(() => withVersion(9, review(model))).toThrow('"permissionReview.opencode.complexModel" requires configVersion 10');
+    expect(withReview(review(null)).permissionReview.opencode?.complexModel).toBeUndefined();
+    expect(withReview(review(model)).permissionReview.opencode?.complexModel).toBe(model);
+    expect(() => withReview(review("no-provider"))).toThrow('"permissionReview.opencode.complexModel" must be');
+  });
+
   test("resolves each block's default API and the opencode deadline", () => {
     expect(withReview({ backend: "opencode", opencode: OPENCODE }).permissionReview.opencode)
       .toEqual({ ...OPENCODE, api: "decisions", deadlineMs: 10_000, maxRequestBytes: null });
