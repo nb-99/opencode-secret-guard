@@ -91,7 +91,7 @@ This fragment shows only the relevant keys; merge it into your existing policy.
 | Key                   | Default | Values                                                                  |
 | --------------------- | ------- | ----------------------------------------------------------------------- |
 | `mode`                | `off`   | `off`, `observe` or `auto`; see below.                                  |
-| `logPayloads`         | `false` | `true` also writes every request and response body to the [payload log](#payload-log). |
+| `logPayloads`         | `false` | `true` writes review requests, responses and delivered root user messages, even without a review, to the [payload log](#payload-log). |
 | `confidenceThreshold` | `0.9`   | A number above 0.5 and at most 1; see [How a request is approved](#how-a-request-is-approved). |
 | `backend`             | `jev`   | `jev`, `opencode` or `endpoint`; see [Backends](#backends).             |
 | `toasts`              | `all`   | `all` or `attention`; see [Live phase notifications](#live-phase-notifications). |
@@ -145,10 +145,11 @@ OpenCode's built-in sidebar sections:
 
 ```text
 ▼ Guard Review
-11 reviews · auto · ≥90%
+11 reviews · auto · limits ≥90% ≤10%
 7 approved · 2 manual · 2 skipped
 Skips: context-rejected-turn 1, session-rejected 1
 
+Session averages · passed/9 scored
 Authorization ━━━━━━━━━━  96%  8/9
 Within scope  ━━━━━━━━━━  95%  9/9
 Confirmation  ━─────────   7%  8/9
@@ -162,7 +163,7 @@ Latest – shell · skipped · 14:04
 When collapsed, the header shows a short muted summary, for example
 `▶ Guard Review (11 reviews, 2 manual)`.
 
-- The first body line shows the number of completed reviews, the mode and the threshold once.
+- The first line shows the completed review count, mode and effective positive and negative limits.
 - The next line counts completed reviews by outcome and omits outcomes with no reviews:
   - `approved` (`would approve` in `observe`): the model passed every check, and the reason is `model-approved`.
   - `manual`: the model scored the request, but approval did not apply. This includes
@@ -181,7 +182,8 @@ When collapsed, the header shows a short muted summary, for example
   that score is low enough or when you named the action (see [How a request is approved](#how-a-request-is-approved)).
   Skipped and failed reviews have no scores, so they do not affect the rows.
 - `Latest` shows the newest review in progress, otherwise the newest completed review.
-  It also shows the reason when it is not `model-approved`, a `Next:` remedy and context warnings.
+  It shows each failed check and its actual limit, changed evidence and retry status,
+  and any available reason, remedy and context warnings.
 
 The session totals behind the section also count eligible asks, approvals
 that code cancelled (`invalidated`), restriction screen runs and skips by
@@ -238,7 +240,7 @@ check. Each row shows its threshold, comparison direction and pass/fail result:
   named-by-user score must be at least `confidenceThreshold`. The row shows
   both scores, for example `Remote effect: 96%, named 94% (≤10% or named ≥90%; pass)`.
 
-At the default threshold, these limits are ≥ 90% and ≤ 10%, respectively.
+At the default threshold, the limits are ≥ 90% and ≤ 10%, or ≥ 80% and ≤ 10% with `text`.
 The display does not replace the [per-answer approval rules](#how-a-request-is-approved).
 It does not invent missing scores. It shows `not evaluated` before a model call,
 `pending` during evaluation, and `unavailable` after a call without a valid judgment.
@@ -246,8 +248,7 @@ It does not invent missing scores. It shows `not evaluated` before a model call,
 With the `text` API, the model also writes a short `summary` of what the action
 does and a `rationale` for why it should or should not run without asking you.
 When both are present, the completion toast shows them as `Does:` and `Why:`
-lines, right after the mode line. They replace the score rows and the
-`Proposed`/`Applied` line, because the heading already states the outcome.
+lines, right after the mode line. Only failed checks follow, with their scores and limits.
 A `Reason:` line remains only when code overruled the model's verdict, for
 example `context-changed` or `deadline`; `model-*` reasons are left out:
 
@@ -256,6 +257,7 @@ Manual approval required
 Auto mode · shell
 Does: Force-pushes local main to origin.
 Why: You asked to confirm before any push.
+Failed: Confirmation required 99% (need ≤10%)
 ```
 
 This follows Codex's automatic approval review, which shows the verdict and one
@@ -439,8 +441,8 @@ Records have one of four `event` values:
   weakest approval-oriented `score`. These numbers are logged in both modes
   without payload logging. Skipped or failed calls without a valid judgment omit
   `scores` and `score`; they do not record invented zeroes.
-  A stale passing judgment keeps its scores and proposed `allow`, with applied
-  `ask` and the invalidation reason. Records also include
+  A cancelled pass keeps its scores and proposed `allow` unless the reviewer
+  retries. A retry replaces that judgment. Records also include
   `elapsedMs`, a `reviewID` that matches the payload
   log, and the `sessionID`, `messageID` and `callID` of the
   tool call. These identify the call in the session's data; the prompt does
@@ -458,7 +460,11 @@ Records have one of four `event` values:
   - `evidence`: the evidence paths that this review used and that earlier
     releases skipped: `compaction-recent`, `refusal-lifted`, `live-feedback`,
     `attachments`, `skills`, `agent-skill`, `credential-removed`, `cut`,
-    `screen`, `fork`, `subagent` and `remote-named`.
+    `screen`, `fork`, `subagent`, `remote-named`, `original-user`, `related-target` and `git-target`.
+  - `changes` and `retried`: changed evidence categories and whether the reviewer
+    tried again. `cancelledBy` names the host event that cancelled a review.
+    The offline report counts retries and changes across reviews.
+  - `related`: every external target matched a related location.
   - `screen`: the restriction screen run, as counts: `chunks`, `cached`,
     `asked`, `selected` and `failed`.
   - `inputTokens` and `outputTokens`, when the backend reports them. The
@@ -748,6 +754,16 @@ context, validates it, and fills it within the backend's evidence limit:
   `project_directory`, optional `scratch_directory` (the resolved `cleanupRoot`
   when it is a verified directory), and `permission_resources` (parsed commands for `shell`,
   or access targets for `external_directory`).
+  `related_targets` identifies matching worktrees, references (including their
+  names and descriptions) or checkout paths from your messages. The judge checks
+  whether the requested work fits your instructions and reference limits.
+  For simple `git push` commands, `git` adds local facts when available: current
+  branch, upstream, remote name, locally recorded default branch, requested
+  source and destination, whether they match the current branch and upstream
+  respectively, and force or deletion flags. An unqualified name can also be a tag.
+  The guard does not contact the remote or send its URL. A bare push has no
+  verified destination. The judge cannot infer a pull request's head from the
+  upstream alone. Unsupported commands omit these facts.
 - `context_warnings`: `compacted`, `outside_project`, `forked`, `subagent`,
   `credential_removed`, `binary_attachments` and `screen_failed` booleans.
   `outside_project` covers the requested working directory or prior
@@ -848,6 +864,19 @@ main request is over its limit after the screen, excerpts are dropped until it
 fits, the screen's first.
 
 ### Compaction
+
+While review is enabled, a delivery event triggers a read of the active window
+for a root session in this location. The reviewer remembers up to 50 delivered
+user messages in each of 32 sessions. It skips forks and subagent messages.
+After compaction, it prepends the missing originals to `user_messages` in order,
+using at most a quarter of the evidence budget. Later instructions take priority.
+Both authorization and naming can use these originals. Quoted material still
+cannot authorize an action.
+
+A rejected permission, interrupt, move, revert, unreadable delivery, redaction
+or message over 4,000 characters in that root session clears its earlier
+stored consent. A restart loses
+the in-memory record. The reviewer never reconstructs consent from disk.
 
 OpenCode returns the latest completed compaction and later messages. The
 reviewer sends the completed summary in `compaction_context`. A summary
@@ -1014,8 +1043,15 @@ Code also limits the exception, whatever the model answers. Only
 `explicitly_authorized` can authorize the action, and the decision log records
 `explicitOnly: true`, when:
 
-- the working directory or an access target is outside the project; or
+- any external target is unrelated or unresolved; or
 - the command is not on the allow list in `review-consent.ts`.
+
+Related targets must resolve to an existing directory under an OpenCode
+worktree for this project, a configured reference, or a checkout root whose
+absolute path appears in a direct user message. A shared parent or matching
+basename is not enough. The relationship only makes a routine command eligible
+for the read-only or locally reversible exception. Scope, restrictions,
+sensitive effects and remote consent still apply.
 
 The allow list names programs and, for each, the arguments it accepts. Every
 part of the command must match. The list covers:
@@ -1162,7 +1198,13 @@ Besides any unmet approval condition, the reviewer leaves the prompt when:
 - Before reporting a proposed approval, the reviewer reads the sessions again
   and builds the evidence again with the same limit. A changed location,
   ancestry, message, refusal, skill, attachment or compaction, a new pause, or
-  a changed or finished tool call invalidates that result.
+  a changed or finished tool call invalidates that result. If only skills or
+  compaction changed, the reviewer tries once more with fresh evidence under
+  the original deadline. It never reruns the command. If compaction also
+  removes an attachment, a refusal or an original instruction, the reviewer
+  leaves the prompt rather than retry with fewer restrictions. A second
+  change leaves the prompt. Changed Git or related-target facts also leave the prompt
+  (`target-changed`).
 - The whole review takes longer than its deadline: 10 seconds for `jev`, or
   `deadlineMs` for `opencode` and `endpoint`. The call fails, or returns an
   unusable answer. Time spent waiting for a review slot counts.
@@ -1234,7 +1276,12 @@ for debugging, and only where that is acceptable on disk.
 tail -F "${XDG_STATE_HOME:-$HOME/.local/state}/opencode-secret-guard/permission-review-payloads.jsonl"
 ```
 
-Each record has `event: "payload"`, `time`, `pid`, the `reviewID` of its
+`event: "user-message"` records contain the delivered message's `sessionID`,
+`messageID`, creation time when available and scrubbed text up to 4,000
+characters. These records can appear even when no permission request follows.
+The reviewer skips oversized messages. Scrubbing cannot recognize every secret.
+
+Review records have `event: "payload"`, `time`, `pid`, `attempt` (1 or 2), the `reviewID` of the
 `review` record, the `sessionID`, `messageID` and `callID`, `model`, and a
 `phase`. The [restriction screen](#restriction-screen) writes the same phases
 with a `screen-` prefix: `screen-request`, `screen-response` and `screen-failure`.

@@ -195,10 +195,10 @@ Permission review is off by default. It never denies requests, never saves persi
 | --- | --- | --- |
 | `mode` | `"off"` | `"off"`, `"observe"`, or `"auto"`. |
 | `backend` | `"jev"` | `"jev"` (Jev via OpenCode Zen), `"opencode"` (any model OpenCode can reach), or `"endpoint"` (OpenAI-compatible server). |
-| `confidenceThreshold` | `0.9` | Number in `(0.5, 1]`. Positive checks must reach `t` (unasked read-only or local-reversible commands on the allow list also pass authorization); negative checks must stay at or below `1 - t`. See [docs/permission-review.md](docs/permission-review.md#how-a-request-is-approved). |
+| `confidenceThreshold` | `0.9` | Number in `(0.5, 1]`. At the default, positive checks require 90% (80% for the text API) and negative checks allow at most 10%. See [approval rules](docs/permission-review.md#how-a-request-is-approved). |
 | `toasts` | `"all"` | `"all"` shows every review phase; `"attention"` shows toasts only when you need to act (progress and auto-approvals stay in the sidebar). |
 | `restrictionScreen` | `true` | Screens omitted context chunks for agent rules when evidence exceeds the request size limit. |
-| `logPayloads` | `false` | When `true`, also writes review request and response bodies to a private local log file. |
+| `logPayloads` | `false` | Logs review requests, responses and delivered root user messages locally, even when no review follows. See [payload log](docs/permission-review.md#payload-log). |
 | `opencode` | unset | Required when `backend` is `"opencode"`: `{ "model": "provider/model[#variant]", "api": "decisions" \| "text", "deadlineMs": 10000, "maxRequestBytes": null }`. |
 | `endpoint` | unset | Required when `backend` is `"endpoint"`: `{ "baseURL": "https://...", "model": "...", "apiKeyFile": null, "api": "text" \| "decisions" \| "systemone", "deadlineMs": 20000, "maxRequestBytes": null }`. `baseURL` must be HTTPS or loopback HTTP. |
 

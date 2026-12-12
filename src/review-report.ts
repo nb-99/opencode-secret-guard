@@ -38,6 +38,8 @@ export interface DecisionReport {
   skipped: number;
   /** Passing judgments that code cancelled, such as `context-changed`. */
   invalidated: number;
+  retried: number;
+  changes: Record<string, number>;
   /** Proposed approvals by why they needed no further authorization. */
   bases: Record<string, number>;
   screens: { runs: number; failed: number; chunks: number; cached: number; asked: number; selected: number };
@@ -79,7 +81,7 @@ export function summarizeDecisionLog(lines: Iterable<string>): DecisionReport {
   const report: DecisionReport = {
     from: null, to: null, starts: 0, versions: [],
     reviews: 0, eligible: 0, modelCalls: 0, proposedApprovals: 0, appliedApprovals: 0,
-    manual: 0, failed: 0, skipped: 0, invalidated: 0, bases: {},
+    manual: 0, failed: 0, skipped: 0, invalidated: 0, retried: 0, changes: {}, bases: {},
     screens: { runs: 0, failed: 0, chunks: 0, cached: 0, asked: 0, selected: 0 },
     tokens: { reported: 0, input: 0, output: 0 }, requests: { count: 0, bytes: 0, maxBytes: 0 }, queued: { count: 0, maxMs: 0 },
     replies: {}, agreement: { approvedAllowed: 0, approvedRejected: 0, manualAllowed: 0, manualRejected: 0 },
@@ -134,6 +136,10 @@ export function summarizeDecisionLog(lines: Iterable<string>): DecisionReport {
     }
     if (entry.event !== "review") continue;
     report.reviews++;
+    if (entry.retried === true) report.retried++;
+    if (Array.isArray(entry.changes)) {
+      for (const change of entry.changes) bump(report.changes, text(change) ?? "unknown");
+    }
     const reason = text(entry.reason) ?? "unknown";
     bump(report.reasons, reason);
     if (entry.eligible === true) report.eligible++;
@@ -204,6 +210,7 @@ export function formatReport(report: DecisionReport): string {
     `Asks reviewed: ${report.reviews}; eligible: ${report.eligible}; model calls: ${report.modelCalls}`,
     `Proposed approvals: ${report.proposedApprovals}; applied approvals: ${report.appliedApprovals}`,
     `Manual: ${report.manual} (invalidated approvals: ${report.invalidated}); failed: ${report.failed}; skipped: ${report.skipped}`,
+    `Reviews retried: ${report.retried}; changed evidence:`, ...sorted(report.changes),
     `Restriction screen: ${screens.runs} runs, ${screens.failed} failed; chunks ${screens.chunks}, ` +
       `cached ${screens.cached}, asked ${screens.asked}, selected ${screens.selected}`,
     // The `opencode` text backend returns no usage, so zero would mislead.

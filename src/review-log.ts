@@ -6,7 +6,7 @@
  * Decision-log records carry codes, identifiers and numeric scores only, never a command,
  * resource, path, message text, credential, host error text or response body.
  * Payload-log records, written only with the opt-in `logPayloads`, do contain
- * the request and response bodies, including commands and user messages. The
+ * delivered user messages as well as request and response bodies. The
  * files are observability, not policy: anything running as the user can write
  * to them.
  *

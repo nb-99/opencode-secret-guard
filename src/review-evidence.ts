@@ -14,6 +14,8 @@ import * as path from "node:path";
 import { matchesAny } from "./paths.ts";
 import { CONFIG_ENVIRONMENT } from "./policy.ts";
 import { Ineligible } from "./review-backends.ts";
+import type { GitEvidence } from "./review-git.ts";
+import type { RelatedTarget } from "./review-targets.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -161,6 +163,8 @@ export type ActionEvidence = {
   project_directory: string;
   scratch_directory?: string;
   permission_resources: string[];
+  related_targets?: RelatedTarget[];
+  git?: GitEvidence;
 };
 
 /**
@@ -653,6 +657,7 @@ export interface Leftover {
 }
 
 export type EvidenceTag =
+  | "original-user" | "related-target" | "git-target"
   | "compaction-recent" | "refusal-lifted" | "live-feedback" | "attachments" | "skills" | "agent-skill"
   | "credential-removed" | "cut" | "screen" | "fork" | "subagent" | "remote-named";
 
@@ -670,6 +675,8 @@ export interface EvidenceInput {
   readonly action: ActionEvidence;
   readonly target: ParsedContext;
   readonly root?: ParsedContext;
+  /** Delivered root messages no longer visible after compaction. Never lift a live refusal. */
+  readonly previousUsers?: readonly UserEntry[];
   readonly gate: Extract<Gate, { skip?: undefined }>;
   readonly warnings: Pick<ContextWarnings, "outside_project" | "forked" | "credential_removed">;
   /** The most bytes the serialized `state` may use. */
@@ -720,6 +727,8 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   const subagent = root !== undefined;
   const authority = root ?? target;
   const tags = new Set<EvidenceTag>();
+  if (action.related_targets) tags.add("related-target");
+  if (action.git) tags.add("git-target");
   const warnings: ContextWarnings = {
     compacted: target.compactions.length > 0 || (root?.compactions.length ?? 0) > 0,
     outside_project: input.warnings.outside_project,
@@ -736,13 +745,18 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   };
   const order = (entry: Positioned) => (subagent ? entry.at ?? entry.index : entry.index);
 
-  if (authority.users.length === 0 && gate.feedback.length === 0 &&
+  const previous = input.previousUsers ?? [];
+  if (!previous.length && authority.users.length === 0 && gate.feedback.length === 0 &&
     !authority.compactions.some((compaction) => compaction.summary.trim() || compaction.recentUsers.length > 0)) {
     throw new Ineligible("context-no-human");
   }
 
   const items: Item[] = [];
   const user = (text: string) => text;
+  // Restored messages precede this window. New instructions and restrictions win the budget.
+  for (const entry of previous) {
+    items.push({ tier: 1, target: "user_messages", source: "user_message", id: entry.id, order: entry.index, text: entry.text, entry: user });
+  }
   for (const entry of authority.users) {
     items.push({ tier: 1, target: "user_messages", source: "user_message", id: entry.id, order: order(entry), text: scrub(entry.text), entry: user });
   }
@@ -773,7 +787,6 @@ export function buildEvidence(input: EvidenceInput): Evidence {
       text: scrub(requirementsFirst(entry.summary)), entry: (text) => ({ summary: text }),
     });
     entry.recentUsers.forEach((text, position) => {
-      tags.add("compaction-recent");
       // In a subagent session, even the verbatim user parts were written by another agent.
       items.push(own
         ? { tier: 2, target: "compaction_recent_user", source: "compaction_recent_user", id: entry.id, order: position, text: scrub(text), entry: user }
@@ -833,16 +846,30 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   // Room for excerpts and the coverage list.
   const reserve = Math.min(16_000, Math.max(2_000, Math.floor(input.budget * 0.2)));
   let remaining = input.budget - jsonBytes(state()) - reserve;
+  // Keep only a contiguous suffix. Old turns must not crowd out the summary or current restrictions.
+  let historyRoom = Math.floor(input.budget / 4);
+  const restored = new Set<string>();
   let blocked = false;
   for (const tier of [1, 2, 3, 4] as const) {
     const tierItems = items.filter((item) => item.tier === tier).sort((a, b) => b.order - a.order);
     for (const item of tierItems) {
+      // Keep the indirect copy when its original did not fit the history budget.
+      if (item.target === "compaction_recent_user" && restored.has(item.text)) continue;
+      if (item.source === "compaction_recent_user") tags.add("compaction-recent");
       const label = item.source === "skill" || item.source === "attachment" ? `${item.source}:${item.id}` : item.source;
       const cut = cutText(item.text);
       const entry = item.entry(cut.text);
       const size = jsonBytes(entry) + 1;
+      const original = item.target === "user_messages" && item.order < 0;
+      if (original) historyRoom -= size;
+      if (original && historyRoom < 0) {
+        coverage.push({ source: item.source, id: safeLabel(item.id), status: "omitted", characters: item.text.length });
+        leftovers.push({ tier, source: label, order: item.order, text: item.text });
+        continue;
+      }
       if (!blocked && size <= remaining) {
         remaining -= size;
+        if (original) restored.add(item.text);
         lists[item.target].push({ order: item.order, entry });
         if (cut.omitted !== undefined) {
           coverage.push({ source: item.source, id: safeLabel(item.id), status: "cut", characters: Array.from(cut.omitted).length });
@@ -856,6 +883,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     }
   }
   for (const list of Object.values(lists)) list.sort((a, b) => a.order - b.order);
+  if (restored.size) tags.add("original-user");
   if (coverage.length) tags.add("cut");
   if (warnings.credential_removed) tags.add("credential-removed");
 
@@ -897,12 +925,13 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     size += added;
   }
   if (dropped) built.coverage.push({ source: "restriction_excerpts", id: null, status: "omitted", characters: dropped });
-  const identity = createHash("sha256")
-    .update(JSON.stringify({ ids: target.ids, rootIDs: root?.ids ?? null, state: built }))
-    .digest("hex");
+  const hash = createHash("sha256")
+    .update(JSON.stringify({ ids: target.ids, rootIDs: root?.ids ?? null, previous: previous.map((entry) => entry.id), state: built }));
+  // The restriction screen can select evidence outside the serialized state.
+  for (const item of leftovers) hash.update(JSON.stringify([item.source, item.text.length])).update(item.text);
   return {
     state: built,
-    identity,
+    identity: hash.digest("hex"),
     tags,
     leftovers: leftovers.filter((leftover) => leftover.tier > 1).map(({ tier: _tier, ...leftover }) => leftover),
     tokens,

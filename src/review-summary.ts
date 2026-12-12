@@ -1,7 +1,8 @@
 /** Per-session review totals and the sidebar layout built from them. */
 import { guidanceFor } from "./review-notes.ts";
 import {
-  authorizationScore, CHECK_KEYS, MAX_REVIEW_STATUSES, parseReviewStatus, parseScores, SCORE_KEYS, scorePasses,
+  authorizationScore, changeText, CHECK_KEYS, failedChecks, MAX_REVIEW_STATUSES, negativeThreshold, parseReviewStatus,
+  parseScores, positiveThreshold, SCORE_KEYS, scorePasses,
   type CheckKey, type ReviewAvailability, type ReviewScores, type ReviewStatus,
 } from "./review-status.ts";
 
@@ -218,6 +219,10 @@ function latestLines(status: ReviewStatus, clock: (ms: number) => string): Panel
     ]),
   ]];
   if (status.reason && status.reason !== "model-approved") lines.push([{ text: `  ${status.reason}`, tone: "muted" }]);
+  for (const check of failedChecks(status)) lines.push([{ text: `  ✗ ${check}`, tone: "warning" }]);
+  const change = changeText(status);
+  if (change) lines.push([{ text: `  ${change}`, tone: "muted" }]);
+  if (status.related) lines.push([{ text: "  related target", tone: "muted" }]);
   const guidance = status.reason ? guidanceFor(status.reason) : undefined;
   if (guidance) lines.push([{ text: `  Next: ${guidance}`, tone: "warning" }]);
   const warnings = [
@@ -277,8 +282,11 @@ export function panelSection(
   if (empty && (availability === undefined || failure === "rpc.unavailable")) return undefined;
   const source = summary ?? latest;
   const reviews = summary ? `${reviewCount(summary.reviews)} · ` : "";
+  // The text API relaxes the positive limit; the latest status says whether it applies.
+  const limits = source &&
+    `≥${percent(positiveThreshold(source.threshold, latest?.explains))} ≤${percent(negativeThreshold(source.threshold))}`;
   const lines: PanelLine[] = source
-    ? [[{ text: `${reviews}${source.mode} · ≥${percent(source.threshold)}`, tone: "muted" }]]
+    ? [[{ text: `${reviews}${source.mode} · limits ${limits}`, tone: "muted" }]]
     : [];
   if (failure !== undefined) {
     lines.push([{ text: `Status unavailable (${failure})${empty ? "" : "; showing cached data"}`, tone: "warning" }]);
@@ -303,6 +311,7 @@ export function panelSection(
     lines.push([]);
     if (summary.average) {
       const scored = summary as ReviewSummary & { average: ReviewScores };
+      lines.push([{ text: `Session averages · passed/${summary.scored} scored`, tone: "muted" }]);
       for (const { key, label } of SCORE_CATEGORIES) lines.push(scoreLine(scored, key, label));
     } else {
       lines.push([{ text: "No scored reviews yet.", tone: "muted" }]);
