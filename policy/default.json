@@ -39,6 +39,8 @@
     "/credentials\\.(json|ya?ml|toml)$",
     "/kubeconfig$",
     "\\.kubeconfig$",
+    "/talosconfig$",
+    "\\.talosconfig$",
     "\\.tfstate$",
     "\\.tfstate\\.backup$",
     "\\.tfvars$",
@@ -94,6 +96,20 @@
     ".terraform"
   ],
   "relaxationGroups": {
+    "ansible": {
+      "allowPaths": [
+        ".ssh"
+      ],
+      "allowEnvironment": [],
+      "allowSockets": [
+        "$SSH_AUTH_SOCK"
+      ],
+      "binaries": [
+        "ansible",
+        "ansible-playbook",
+        "ansible-inventory"
+      ]
+    },
     "aws": {
       "allowPaths": [
         ".aws",
@@ -199,7 +215,7 @@
         ".config/hub"
       ],
       "allowEnvironment": [
-        "^(GH|GITHUB|GITLAB|GLAB|FORGEJO)_TOKEN$"
+        "^(GH|GITHUB|GITLAB|GLAB|FORGEJO|FGJ)_TOKEN$"
       ],
       "allowSockets": [
         "$SSH_AUTH_SOCK",
@@ -216,10 +232,7 @@
         "fj",
         "fgj",
         "hub",
-        "jj",
-        "ansible",
-        "ansible-playbook",
-        "ansible-inventory"
+        "jj"
       ]
     },
     "talos": {
@@ -252,6 +265,7 @@
     { "binary": "gh", "args": ["auth", "token"] },
     { "binary": "fgj", "args": ["auth", "token"] },
     { "binary": "glab", "args": ["auth", "status", "(-t|--show-token)"] },
+    { "binary": "glab", "args": ["config", "get", "token"] },
     { "binary": "git", "args": ["credential(-osxkeychain|-store|-cache)?", "(fill|get)"] },
     { "binary": "npm", "args": ["config", "get", ".*[aA]uth[tT]oken.*"] },
     { "binary": "security", "args": ["find-(generic|internet)-password"] },
@@ -269,7 +283,10 @@
     { "binary": "gpg", "args": ["(-d|--decrypt|--export-secret-keys?|--export-secret-subkeys)"] },
     { "binary": "talosctl", "args": ["kubeconfig"] },
     { "binary": "talosctl", "args": ["config", "new"] },
-    { "binary": "talosctl", "args": ["gen", "secrets"] }
+    { "binary": "talosctl", "args": ["(get|g)", "(mc|machineconfigs?|.*secrets?.*)(/.*)?", "(-o|--output)?=?(yaml|json|jsonpath(=.*)?)"] },
+    { "binary": "talosctl", "args": ["(read|cat)", ".*(secret|config|key|cert|token|shadow|pki).*"] },
+    { "binary": "talosctl", "args": ["gen", "secrets"] },
+    { "binary": "talosctl", "args": ["gen", "config", "(-o=-|--output=-|-)"] }
   ],
   "denyRoots": [
     "~/.config/secrets"

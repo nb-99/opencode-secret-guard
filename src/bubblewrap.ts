@@ -788,7 +788,19 @@ export function fileLayout(input: LayoutInput): FileLayout {
   };
   for (const target of tamper.literals) protect(target, false);
   for (const target of tamper.subpaths) protect(target, true);
-  for (const target of nodes.literals) protect(target, false);
+  const denyRoots = config.denyRoots.map(realpath);
+  const isDenyRootNode = (target: string) =>
+    denyRoots.some((root) => target === root || isInside(root, target));
+  for (const target of nodes.literals) {
+    const stats = lstat(target);
+    // Missing non-dot allowPaths under $HOME (such as macOS's ~/Library/…)
+    // must not plant visible placeholders in a Linux home directory.
+    if ((!stats || isPlaceholder(target, stats)) && !isDenyRootNode(target) &&
+        isInside(target, canonicalHome) && !path.relative(canonicalHome, target).startsWith(".")) {
+      continue;
+    }
+    protect(target, false);
+  }
   // An existing one the scan found and covered already.
   for (const target of literalSecretPaths(config.secretPatterns, canonicalHome)) {
     const stats = lstat(target);

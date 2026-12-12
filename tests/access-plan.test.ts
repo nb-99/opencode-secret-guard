@@ -68,14 +68,26 @@ describe("access plan", () => {
     expect(access(`${home}/.aws/credentials`)).toEqual({ read: false, write: false });
   });
 
-  test("guards fgj, macOS glab-cli, and talos configs and relaxes them for their groups", () => {
-    expect(access(`${home}/.config/fgj/config.yaml`)).toEqual({ read: false, write: false });
-    expect(access(`${home}/.config/fgj/config.yaml`, "ssh")).toEqual({ read: true, write: true });
-    expect(access(`${home}/Library/Application Support/glab-cli/config.yml`)).toEqual({ read: false, write: false });
-    expect(access(`${home}/Library/Application Support/glab-cli/config.yml`, "ssh")).toEqual({ read: true, write: true });
-    expect(access(`${home}/.talos/config`)).toEqual({ read: false, write: false });
-    expect(access(`${home}/.talos/config`, "talos")).toEqual({ read: true, write: true });
-    expect(access(`${home}/.talos/config`, "kube")).toEqual({ read: false, write: false });
+  test("guards fgj, macOS glab-cli, talos configs, and scopes ansible to ssh only", () => {
+    const forGroup = (group: string | null) => accessEvaluator(buildAccessPlan({ config, home, group, gitignore, tamper }));
+    const strict = forGroup(null);
+    const ssh = forGroup("ssh");
+    const talos = forGroup("talos");
+    const kube = forGroup("kube");
+    const ansible = forGroup("ansible");
+
+    expect(strict(`${home}/.config/fgj/config.yaml`)).toEqual({ read: false, write: false });
+    expect(ssh(`${home}/.config/fgj/config.yaml`)).toEqual({ read: true, write: true });
+    expect(strict(`${home}/Library/Application Support/glab-cli/config.yml`)).toEqual({ read: false, write: false });
+    expect(ssh(`${home}/Library/Application Support/glab-cli/config.yml`)).toEqual({ read: true, write: true });
+    expect(strict(`${home}/.talos/config`)).toEqual({ read: false, write: false });
+    expect(talos(`${home}/.talos/config`)).toEqual({ read: true, write: true });
+    expect(kube(`${home}/.talos/config`)).toEqual({ read: false, write: false });
+    expect(strict(`${repo}/talosconfig`)).toEqual({ read: false, write: false });
+    expect(strict(`${repo}/cluster.talosconfig`)).toEqual({ read: false, write: false });
+    expect(ansible(`${home}/.ssh/id_ed25519`)).toEqual({ read: true, write: true });
+    expect(ansible(`${home}/.gnupg/secring.gpg`)).toEqual({ read: false, write: false });
+    expect(ansible(`${home}/.config/gh/hosts.yml`)).toEqual({ read: false, write: false });
   });
 
   test("a deny root is never relaxed or excepted", () => {

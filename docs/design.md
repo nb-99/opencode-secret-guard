@@ -780,9 +780,9 @@ token`, `aws eks get-token`, `kubectl config view --raw`, `kubectl get secret
 … -o yaml`, `security find-generic-password -w`: no profile makes these safe,
 because the secret is the command's stdout. `secretPrintingCommands` lists them
 as a binary plus per-word patterns, each matched in full against some word of
-the invocation, and the default ships 33 rules across the cloud CLIs, kubectl,
+the invocation, and the default ships rules across the cloud CLIs, kubectl,
 argocd, the forge CLIs, git credential helpers, npm, the macOS keychain,
-1Password, Vault, Terraform outputs, sops, age and gpg.
+1Password, Vault, Terraform outputs, sops, age, gpg, and talosctl.
 
 A rule names the invocations whose output *is* the credential, not every
 invocation of a sensitive resource: `kubectl get secrets -o name` and `-o wide`
@@ -861,12 +861,14 @@ be able to read _indirectly_ — denying them outright breaks git-over-SSH,
 | `npm`   | `npm`, `pnpm`, `yarn`, `bun`, `npx`                       | `~/.npmrc`                                                            | `NPM_TOKEN`, `NODE_AUTH_TOKEN`  |
 | `gcp`   | `gcloud`, `gsutil`                                        | `~/.config/gcloud`                                                    | `GOOGLE_*`, `CLOUDSDK_*`        |
 | `azure` | `az`                                                      | `~/.azure`                                                            | `AZURE_*`, `ARM_*`              |
+| `ansible` | `ansible`, `ansible-playbook`, `ansible-inventory`      | `~/.ssh`                                                              | —                               |
 | `talos` | `talosctl`                                                | `~/.talos`                                                            | —                               |
 
 This is a credential-scoping boundary, not a capability sandbox for the group
 binary itself. Once selected, the binary and its subprocesses can read that
 group's paths; for example, a deliberately constructed `git diff` can ask git
-to print a private-key file. The resolver prevents unrelated shell segments,
+to print a private-key file, and tools like `ansible` or `helmfile` can execute
+repository-defined hooks or inventory scripts under their group's credentials. The resolver prevents unrelated shell segments,
 expansions, filters, and injected environment options from inheriting that
 access, but it cannot prove the semantic intent of every argument accepted by
 git, kubectl, helm, and the other credential clients. User intent and OpenCode
