@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import type { CredentialCheck } from "./review-evidence.ts";
 
@@ -57,7 +58,8 @@ function parse(command: string): Parsed | undefined {
     cwd = rest[1];
     rest = rest.slice(2);
   }
-  if (rest[0] !== "push") return undefined;
+  // Lexical normalization can select a different checkout from Git after a symlink.
+  if (rest[0] !== "push" || cwd?.split("/").includes("..")) return undefined;
   const parsed: Parsed = { cwd, force: false, delete: false };
   const positional: string[] = [];
   for (const word of rest.slice(1)) {
@@ -77,6 +79,7 @@ function parse(command: string): Parsed | undefined {
 function run(git: string, cwd: string, args: string[], signal: AbortSignal): Promise<string | undefined> {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "",
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", LC_ALL: "C",
   };
   return new Promise((done) => {
@@ -85,26 +88,70 @@ function run(git: string, cwd: string, args: string[], signal: AbortSignal): Pro
   });
 }
 
+/** Inherited variables that make the shell's push read another repository or configuration than the probes. */
+const SAFE_GIT_ENV = new Set(["GIT_TERMINAL_PROMPT", "GIT_PAGER", "GIT_EDITOR", "GIT_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT"]);
+const overridden = (env: NodeJS.ProcessEnv) => Object.keys(env).some((key) => key.startsWith("GIT_") && !SAFE_GIT_ENV.has(key));
+
+/** Limit config output to the command's remote or, for a bare push, its possible destinations. */
+function pushConfig(remote: string | undefined, current: string | undefined): string {
+  const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // The injected core.fsmonitor ensures even an empty repo has a match on a successful read.
+  const keys = ["core\\.fsmonitor", "push\\.(default|followtags|recursesubmodules)", "submodule\\.recurse"];
+  if (remote) keys.push(`remote\\.${literal(remote)}\\.(push|mirror)`);
+  else {
+    keys.push("remote\\..*\\.(push|mirror|url|pushurl)", "url\\..*\\.(insteadof|pushinsteadof)", "remote\\.pushdefault");
+    if (current) keys.push(`branch\\.${literal(current)}\\.(remote|pushremote|merge)`);
+  }
+  return `^(${keys.join("|")})$`;
+}
+const FALSE = new Set(["false", "no", "off", "0"]);
+
+const fingerprints = new WeakMap<GitEvidence, string>();
+
+/** A private digest of the push destination configuration, for rechecks. Never put it in requests or logs. */
+export function gitDestinationFingerprint(evidence: GitEvidence): string | undefined {
+  return fingerprints.get(evidence);
+}
+
 const branch = (ref: string) => ref.replace(/^refs\/heads\//, "");
 
-export async function gitEvidence(input: { command: string; cwd: string; git: string; signal: AbortSignal; credentials: CredentialCheck }): Promise<GitEvidence | undefined> {
+export async function gitEvidence(input: {
+  command: string; cwd: string; git: string; signal: AbortSignal; credentials: CredentialCheck;
+  /** The environment the shell command inherits; defaults to this process's. */
+  env?: NodeJS.ProcessEnv;
+}): Promise<GitEvidence | undefined> {
   const parsed = parse(input.command);
-  if (!parsed || input.signal.aborted) return undefined;
+  if (!parsed || input.signal.aborted || overridden(input.env ?? process.env)) return undefined;
   const cwd = parsed.cwd ? resolve(input.cwd, parsed.cwd) : input.cwd;
   const clean = (value: string | undefined) => {
     const text = value?.trim();
     return text && text.length <= 256 && !/[\s\x00-\x1f]/.test(text) && !input.credentials.any(text) ? text : undefined;
   };
-  const [head, upstreamRef, remotes] = await Promise.all([
-    run(input.git, cwd, ["symbolic-ref", "-q", "--short", "HEAD"], input.signal),
-    run(input.git, cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], input.signal),
-    run(input.git, cwd, ["remote"], input.signal),
-  ]);
-  if (remotes === undefined) return undefined;
-  const current = clean(head);
-  const upstream = clean(upstreamRef);
-  const remote = parsed.remote && remotes.split("\n").includes(parsed.remote) ? clean(parsed.remote) : undefined;
+  const remote = clean(parsed.remote);
   if (parsed.remote && !remote) return undefined;
+  const head = run(input.git, cwd, ["symbolic-ref", "-q", "--short", "HEAD"], input.signal).then(clean);
+  const configFor = (current?: string) => run(input.git, cwd, ["config", "-z", "--get-regexp", pushConfig(remote, current)], input.signal);
+  const [current, upstreamRef, destinations, config] = await Promise.all([
+    head,
+    run(input.git, cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], input.signal),
+    run(input.git, cwd, remote ? ["remote", "get-url", "--push", "--all", remote] : ["remote"], input.signal),
+    remote ? configFor() : head.then(configFor),
+  ]);
+  if (destinations === undefined || !config || (parsed.remote && !destinations.trim())) return undefined;
+  let recurse: string | undefined;
+  let pushRecurse: string | undefined;
+  for (const entry of config.split("\0")) {
+    if (!entry) continue;
+    const newline = entry.indexOf("\n");
+    const key = newline < 0 ? entry : entry.slice(0, newline);
+    const value = newline < 0 ? "true" : entry.slice(newline + 1).trim().toLowerCase();
+    if (key === "submodule.recurse") recurse = value;
+    if (key === "push.recursesubmodules") pushRecurse = value;
+    if (key === "push.followtags" && !FALSE.has(value)) return undefined;
+    if (/^remote\..*\.push$/.test(key) || (/^remote\..*\.mirror$/.test(key) && !FALSE.has(value))) return undefined;
+  }
+  if (pushRecurse !== "check" && !FALSE.has(pushRecurse ?? recurse ?? "no")) return undefined;
+  const upstream = clean(upstreamRef);
 
   let source: string | undefined;
   let target: string | undefined;
@@ -131,7 +178,7 @@ export async function gitEvidence(input: { command: string; cwd: string; git: st
     if (ref?.startsWith(prefix)) defaultBranch = clean(ref.slice(prefix.length));
   }
 
-  return {
+  const evidence: GitEvidence = {
     kind: "git_push",
     current_branch: current,
     default_branch: defaultBranch,
@@ -144,4 +191,7 @@ export async function gitEvidence(input: { command: string; cwd: string; git: st
     delete: parsed.delete,
     destination_matches_upstream: remote && target && upstream ? upstream === `${remote}/${target}` : undefined,
   };
+  // Bare pushes name no remote. Preserve case and precedence of the settings that select it.
+  fingerprints.set(evidence, createHash("sha256").update(destinations).update("\0").update(config).digest("hex"));
+  return evidence;
 }

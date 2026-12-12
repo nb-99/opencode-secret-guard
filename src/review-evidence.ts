@@ -649,7 +649,7 @@ export interface CoverageEntry {
   characters: number;
 }
 
-/** Text that the state cut or left out, from tiers 2 to 4; the restriction screen reads it. */
+/** Omitted originals and text cut or left out of tiers 2 to 4, for the restriction screen. */
 export interface Leftover {
   readonly source: string;
   readonly order: number;
@@ -828,7 +828,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     user_messages: [], prior_refusals: [], delegated_task: [], compaction_context: [], compaction_recent_user: [], skills: [], attachments: [],
   };
   const coverage: CoverageEntry[] = [];
-  const leftovers: Array<Leftover & { tier: number }> = [];
+  const leftovers: Array<Leftover & { screen: boolean }> = [];
   const state = () => ({
     pending_action: action,
     context_warnings: warnings,
@@ -861,25 +861,23 @@ export function buildEvidence(input: EvidenceInput): Evidence {
       const entry = item.entry(cut.text);
       const size = jsonBytes(entry) + 1;
       const original = item.target === "user_messages" && item.order < 0;
-      if (original) historyRoom -= size;
-      if (original && historyRoom < 0) {
-        coverage.push({ source: item.source, id: safeLabel(item.id), status: "omitted", characters: item.text.length });
-        leftovers.push({ tier, source: label, order: item.order, text: item.text });
-        continue;
-      }
-      if (!blocked && size <= remaining) {
+      if (!blocked && size <= remaining && (!original || size <= historyRoom)) {
         remaining -= size;
-        if (original) restored.add(item.text);
+        if (original) {
+          historyRoom -= size;
+          restored.add(item.text);
+        }
         lists[item.target].push({ order: item.order, entry });
         if (cut.omitted !== undefined) {
           coverage.push({ source: item.source, id: safeLabel(item.id), status: "cut", characters: Array.from(cut.omitted).length });
-          leftovers.push({ tier, source: label, order: item.order, text: cut.omitted });
+          leftovers.push({ screen: tier > 1 || original, source: label, order: item.order, text: cut.omitted });
         }
         continue;
       }
-      blocked = true;
+      if (original) historyRoom = 0;
+      else blocked = true;
       coverage.push({ source: item.source, id: safeLabel(item.id), status: "omitted", characters: Array.from(item.text).length });
-      leftovers.push({ tier, source: label, order: item.order, text: item.text });
+      leftovers.push({ screen: tier > 1 || original, source: label, order: item.order, text: item.text });
     }
   }
   for (const list of Object.values(lists)) list.sort((a, b) => a.order - b.order);
@@ -933,7 +931,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     state: built,
     identity: hash.digest("hex"),
     tags,
-    leftovers: leftovers.filter((leftover) => leftover.tier > 1).map(({ tier: _tier, ...leftover }) => leftover),
+    leftovers: leftovers.filter((item) => item.screen).map(({ screen: _, ...leftover }) => leftover),
     tokens,
   };
 }

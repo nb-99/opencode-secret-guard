@@ -8,9 +8,9 @@
  * Shapes follow OpenCode v2.5.1: `schema/session-event.ts` and
  * `core/session/inbox.ts`, where `inboxID` is the delivered message's id.
  *
- * Only messages whose delivery this record saw are kept. Any doubt, such as a
- * lost delivery, a refusal, a revert or an oversized message, clears the
- * record; later deliveries start a new one. Nothing is read from or written
+ * Only observed deliveries are kept. Lost deliveries, refusals, reverts and
+ * messages that cannot be retained intact invalidate the record. A suffix
+ * could omit a restriction on later consent. Nothing is read from or written
  * to disk here; `persist` only feeds the diagnostic log.
  */
 import type { ReviewContext } from "./permission-review.ts";
@@ -39,8 +39,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 interface Stored { readonly id: string; readonly text: string; readonly at?: number }
 
 interface SessionHistory {
-  /** Captured deliveries, oldest first, with no known gap between them. */
-  entries: Stored[];
+  /** Oldest first. Undefined after a gap: later deliveries are diagnostic only. */
+  entries: Stored[] | undefined;
   /** Delivered ids not yet captured. */
   pending: Set<string>;
   /** Incremented by each reset; a read that started earlier is discarded. */
@@ -87,7 +87,7 @@ export function createReviewHistory(
 
   const reset = (history: SessionHistory) => {
     history.generation++;
-    history.entries = [];
+    history.entries = undefined;
     history.pending.clear();
   };
 
@@ -101,30 +101,40 @@ export function createReviewHistory(
 
   const apply = (sessionID: string, history: SessionHistory, window: unknown[], wanted: Set<string>) => {
     const found = new Map<string, Record<string, unknown>>();
+    const known = new Set(history.entries?.map((entry) => entry.id));
+    // A new cache entry can be a returning session after eviction or a restart.
+    let gap = false;
     for (const message of window) {
-      if (isRecord(message) && typeof message.id === "string" && wanted.has(message.id)) found.set(message.id, message);
+      if (!isRecord(message)) continue;
+      if (typeof message.id === "string" && wanted.has(message.id)) {
+        if (gap) history.entries = undefined;
+        found.set(message.id, message);
+      } else if ((message.type === "compaction" && message.status === "completed" && !known.size) ||
+                 (message.type === "user" && (typeof message.id !== "string" || !known.has(message.id)))) gap = true;
     }
     // Delivered, then compacted or removed before this read: its place in the order is unknown.
     if (found.size !== wanted.size) {
-      history.entries = [];
+      history.entries = undefined;
       return;
     }
-    const known = new Set(history.entries.map((entry) => entry.id));
     for (const [id, message] of found) {
       // Synthetic deliveries, such as a subagent's result, are not user messages.
-      if (known.has(id) || message.type !== "user" || typeof message.text !== "string") continue;
+      if (known.has(id) || message.type !== "user") continue;
+      if (typeof message.text !== "string") {
+        history.entries = undefined;
+        continue;
+      }
       const { text, removed } = credentials.removeLines(message.text);
       const created = isRecord(message.time) ? message.time.created : undefined;
       const entry: Stored = { id, text, ...(typeof created === "number" ? { at: created } : {}) };
-      if (text.length <= MAX_ENTRY_CHARS) persist(sessionID, { index: history.entries.length, ...entry });
-      // A cut message could drop a condition, so it and everything before it are no authority.
-      if (removed || text.length > MAX_ENTRY_CHARS) {
-        history.entries = [];
-        continue;
-      }
-      history.entries.push(entry);
+      if (text.length <= MAX_ENTRY_CHARS) persist(sessionID, { index: history.entries?.length ?? 0, ...entry });
+      if (!history.entries) continue;
+      // Text alone can omit conditions in files or prompt skills.
+      const extras = [message.files, message.skills].some((value) => value !== undefined && (!Array.isArray(value) || value.length > 0));
+      if (removed || extras || text.length > MAX_ENTRY_CHARS || history.entries.length === MAX_ENTRIES) {
+        history.entries = undefined;
+      } else history.entries.push(entry);
     }
-    if (history.entries.length > MAX_ENTRIES) history.entries.splice(0, history.entries.length - MAX_ENTRIES);
   };
 
   const read = async (sessionID: string, history: SessionHistory) => {
@@ -149,7 +159,7 @@ export function createReviewHistory(
         if (generation !== history.generation) continue;
         for (const id of wanted) history.pending.delete(id);
         if (Array.isArray(window)) apply(sessionID, history, window, wanted);
-        else history.entries = [];
+        else history.entries = undefined;
       }
     } finally {
       history.reading = false;
@@ -183,7 +193,7 @@ export function createReviewHistory(
     prior(sessionID, context) {
       const history = histories.get(sessionID);
       // Without a compaction the window is the whole history.
-      if (!history || context.compactions.length === 0) return [];
+      if (!history?.entries || context.compactions.length === 0) return [];
       const visible = new Set(context.users.map((user) => user.id));
       // An uncaptured delivery outside the window has an unknown place in the order.
       if ([...history.pending].some((id) => !visible.has(id))) return [];

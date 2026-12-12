@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createReviewHistory, MAX_ENTRIES, MAX_ENTRY_CHARS, MAX_PENDING } from "../src/review-history.ts";
+import { createReviewHistory, MAX_ENTRIES, MAX_ENTRY_CHARS, MAX_PENDING, MAX_SESSIONS } from "../src/review-history.ts";
 import { credentialCheck, parseContext, type UserEntry } from "../src/review-evidence.ts";
 
 const credentials = credentialCheck({ secretEnvironment: [], secretEnvironmentPatterns: [] });
@@ -14,7 +14,7 @@ function setup(session: Record<string, unknown> = ROOT) {
   const gates: Array<() => void> = [];
   let hold = false;
   const sessions = {
-    get: async () => session,
+    get: async ({ sessionID }: { sessionID: string }) => session === ROOT ? { ...ROOT, id: sessionID } : session,
     context: async () => {
       const seen = window;
       if (hold) await new Promise<void>((resolve) => gates.push(resolve));
@@ -68,20 +68,31 @@ describe("review history", () => {
     expect(h.history.prior("ses_other", parseContext([compaction("c1")]))).toEqual([]);
   });
 
-  test("keeps only deliveries it saw, never the window it found", async () => {
+  test("does not restore a suffix when the first observed delivery follows a compaction", async () => {
     const h = setup();
     h.set([compaction("c1", "[User]: push it"), user("m0", "earlier"), user("m2", "ok")]);
     await h.deliver("m2");
-    expect(h.prior([compaction("c2"), user("m3", "next")])).toEqual(["ok"]);
+    expect(h.prior([compaction("c2"), user("m3", "next")])).toEqual([]);
+    expect(h.persisted.map(([, entry]) => entry.text)).toEqual(["ok"]);
   });
 
-  test("a lost delivery clears earlier consent and keeps later deliveries", async () => {
+  test("a lost delivery prevents replaying a suffix", async () => {
     const h = await pushThenWait();
     h.set([compaction("c1"), user("m4", "go")]);
     await h.deliver("m3");
     expect(h.prior([compaction("c1"), user("m4", "go")])).toEqual([]);
     await h.deliver("m4");
-    expect(h.prior([compaction("c2"), user("m5", "x")])).toEqual(["go"]);
+    expect(h.prior([compaction("c2"), user("m5", "x")])).toEqual([]);
+  });
+
+  test.each(["compacted", "visible"])("a returning session cannot restore consent after eviction of a %s restriction", async (state) => {
+    const h = await pushThenWait();
+    h.set([user("other", "Run tests.")]);
+    for (let i = 0; i < MAX_SESSIONS; i++) await h.deliver("other", `ses_${i}`);
+    const earlier = state === "compacted" ? compaction("c1") : user("m2", "wait, do not push");
+    h.set([earlier, user("m3", "Push the changes.")]);
+    await h.deliver("m3");
+    expect(h.prior([compaction("c2")])).toEqual([]);
   });
 
   test("never captures summaries, synthetic messages or quoted users", async () => {
@@ -118,6 +129,9 @@ describe("review history", () => {
       const h = await pushThenWait();
       h.history.event(type, data);
       expect(h.prior([compaction("c1"), user("m3", "x")])).toEqual([]);
+      h.set([user("m3", "Push the changes.")]);
+      await h.deliver("m3");
+      expect(h.prior([compaction("c2")])).toEqual([]);
     });
   }
 
@@ -168,8 +182,7 @@ describe("review history", () => {
     const window = [user("m1", "a"), ...Array.from({ length: MAX_PENDING + 1 }, (_, i) => user(`p${i}`, `t${i}`))];
     h.set(window);
     await h.release();
-    // Only the delivery after the reset remains.
-    expect(h.prior([compaction("c1"), user("px", "x")])).toEqual([`t${MAX_PENDING}`]);
+    expect(h.prior([compaction("c1"), user("px", "x")])).toEqual([]);
   });
 
   test("an oversized message clears itself and everything before it", async () => {
@@ -179,20 +192,48 @@ describe("review history", () => {
     await h.deliver("m3");
     expect(h.prior([compaction("c1")])).toEqual([]);
     await h.deliver("m4");
-    expect(h.prior([compaction("c1")])).toEqual(["after"]);
+    expect(h.prior([compaction("c1")])).toEqual([]);
   });
 
-  test("keeps the newest entries within the cap and logs each delivery once", async () => {
+  test("overflow never replays newer consent without an evicted restriction, even after another delivery", async () => {
     const h = setup();
-    const all = Array.from({ length: MAX_ENTRIES + 2 }, (_, i) => user(`m${i}`, `t${i}`));
+    const all = [user("m0", "never push without asking"), ...Array.from({ length: MAX_ENTRIES }, (_, i) => user(`m${i + 1}`, `t${i}`)), user("last", "push it")];
     for (let i = 0; i < all.length; i++) {
       h.set(all.slice(0, i + 1));
-      await h.deliver(`m${i}`);
+      await h.deliver(all[i]!.id);
+      if (i === MAX_ENTRIES - 1) expect(h.prior([compaction("c1")])).toHaveLength(MAX_ENTRIES);
+      if (i >= MAX_ENTRIES) expect(h.prior([compaction("c1")])).toEqual([]);
     }
-    const result = h.prior([compaction("c1"), user("mx", "x")]);
-    expect(result).toHaveLength(MAX_ENTRIES);
-    expect(result[0]).toBe("t2");
     expect(h.persisted.map(([, entry]) => entry.id)).toEqual(all.map((message) => message.id));
+    h.history.event("session.revert.committed", { sessionID: "ses_root" });
+    h.set([user("new", "run tests")]);
+    await h.deliver("new");
+    expect(h.prior([compaction("c2")])).toEqual([]);
+  });
+
+  for (const [label, extra] of [
+    ["files", { files: [{ name: "rules.md", mime: "text/plain", source: { type: "file", path: "rules.md" } }] }],
+    ["skills", { skills: [{ name: "ask-first", text: "Ask first." }] }],
+  ] as const) {
+    test(`a message with ${label} clears itself and everything before it`, async () => {
+      const h = setup();
+      h.set([user("m1", "be careful")]);
+      await h.deliver("m1");
+      h.set([user("m1", "be careful"), { ...user("m2", "push this branch"), ...extra }]);
+      await h.deliver("m2");
+      expect(h.persisted.map(([, entry]) => entry.id)).toEqual(["m1", "m2"]);
+      expect(h.prior([compaction("c1")])).toEqual([]);
+      h.set([user("m3", "Push the changes.")]);
+      await h.deliver("m3");
+      expect(h.prior([compaction("c1")])).toEqual([]);
+    });
+  }
+
+  test("empty files and skills keep the message", async () => {
+    const h = setup();
+    h.set([{ ...user("m1", "a"), files: [], skills: [] }]);
+    await h.deliver("m1");
+    expect(h.prior([compaction("c1")])).toEqual(["a"]);
   });
 
   test("a scrubbed message cannot carry earlier consent across compaction", async () => {

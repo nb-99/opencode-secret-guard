@@ -2,7 +2,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isInside } from "./paths.ts";
-import { within } from "./review-backends.ts";
+import { Ineligible, within } from "./review-backends.ts";
 import type { CredentialCheck } from "./review-evidence.ts";
 
 export interface TargetHost {
@@ -28,15 +28,48 @@ function directory(value: unknown): string | undefined {
   } catch { return; }
 }
 
-/** The lists are local inventories, not instructions to discover or fetch repositories. */
-async function inventory(load: () => Promise<unknown> | undefined, signal: AbortSignal) {
+const LIMIT = 256;
+
+/**
+ * The lists are local inventories, not instructions to discover or fetch repositories.
+ * An absent API is an empty inventory. A failed, malformed, or oversized one is unknown.
+ */
+async function inventory(load: (() => Promise<unknown>) | undefined, signal: AbortSignal) {
+  if (!load) return [];
   try {
     const result = await within(Promise.resolve(load()), signal);
-    return Array.isArray(result) ? result.slice(0, 256) as unknown[] : [];
+    return Array.isArray(result) && result.length <= LIMIT ? result as unknown[] : undefined;
   } catch (error) {
     if (signal.aborted) throw error;
-    return [];
+    return;
   }
+}
+
+/** OpenCode 2.5.1 wraps reference.list in a Location response, unlike worktree.list. */
+function referenceList(result: unknown, location: TargetHost["location"]) {
+  if (Array.isArray(result)) return result;
+  if (!location || !result || typeof result !== "object" || !("location" in result) || !("data" in result)) return;
+  const scope = result.location;
+  if (!scope || typeof scope !== "object" || !("directory" in scope) || scope.directory !== location.directory ||
+      ("workspaceID" in scope ? scope.workspaceID : undefined) !== location.workspaceID) return;
+  return result.data;
+}
+
+/** Every reference can impose a restriction, even when a worktree would also match. */
+function referenceRoots(references: unknown[] | undefined) {
+  if (!references) throw new Ineligible("reference-incomplete");
+  return references.flatMap((ref) => {
+    if (!ref || typeof ref !== "object" || !("path" in ref) || typeof ref.path !== "string" ||
+        !path.isAbsolute(ref.path) || ref.path.split(path.sep).includes("..")) throw new Ineligible("reference-incomplete");
+    try {
+      const root = fs.realpathSync(ref.path);
+      return [{ root, name: "name" in ref ? ref.name : undefined, description: "description" in ref ? ref.description : undefined }];
+    } catch (error) {
+      // OpenCode lists the cache path of a remote reference before cloning it.
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
+      throw new Ineligible("reference-incomplete");
+    }
+  });
 }
 
 export async function relatedTargets(
@@ -44,29 +77,26 @@ export async function relatedTargets(
 ): Promise<RelatedTarget[] | undefined> {
   if (!targets.length) return;
   const projectID = host.location?.project?.id;
+  const worktree = host.worktree, reference = host.reference;
   const [worktrees, references] = await Promise.all([
-    inventory(() => projectID ? host.worktree?.list({ projectID }) : undefined, signal),
-    inventory(() => host.reference?.list(), signal),
+    inventory(projectID && worktree ? () => worktree.list({ projectID }) : undefined, signal),
+    inventory(reference ? async () => referenceList(await reference.list(), host.location) : undefined, signal),
   ]);
+  const roots = referenceRoots(references);
   const result: RelatedTarget[] = [];
   for (const target of new Set(targets)) {
     const dir = directory(target);
     if (!dir || credentials.any(dir)) return;
-    // Prefer the narrowest configured reference. Preserve restrictions in its description.
-    let match: RelatedTarget | undefined;
-    let length = 0;
-    for (const ref of references) {
-      if (!ref || typeof ref !== "object" || !("path" in ref) || typeof ref.path !== "string" || !isInside(dir, ref.path)) continue;
-      const root = directory(ref.path);
-      if (!root || !("name" in ref) || typeof ref.name !== "string" || !/^[\w.-]{1,80}$/.test(ref.name) || credentials.any(ref.name)) return;
-      const description = "description" in ref ? ref.description : undefined;
-      if (description !== undefined && (typeof description !== "string" || description.length > 500 || credentials.any(description))) return;
-      if (root.length === length) return;
-      if (root.length < length) continue;
-      length = root.length;
-      match = { directory: dir, source: "reference", name: ref.name, ...(description ? { description } : {}) };
-    }
-    if (match) result.push(match);
+    const [match, ...parents] = roots.filter(({ root }) => isInside(dir, root)).sort((a, b) => b.root.length - a.root.length);
+    if (match) {
+      const { name, description } = match;
+      if (parents.some((parent) => parent.root === match.root || parent.description !== undefined && parent.description !== "") ||
+          match.root === path.parse(match.root).root || typeof name !== "string" || !/^[\w.-]{1,80}$/.test(name) || credentials.any(name) ||
+          (description !== undefined && (typeof description !== "string" || description.length > 500 || credentials.any(description)))) {
+        throw new Ineligible("reference-incomplete");
+      }
+      result.push({ directory: dir, source: "reference", name, ...(description ? { description } : {}) });
+    } else if (!worktrees) return;
     else if (worktrees.some((item) => {
       if (!item || typeof item !== "object" || !("directory" in item) || typeof item.directory !== "string" || !isInside(dir, item.directory)) return false;
       const root = directory(item.directory);

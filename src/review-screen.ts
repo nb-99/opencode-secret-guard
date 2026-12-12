@@ -3,8 +3,8 @@
  * can still hold rules for the agent. The screen asks the configured review
  * backend which chunks of that text state a rule, and code copies the
  * selected chunks unchanged into `restriction_excerpts`. The model only picks
- * chunk ids, so it can neither paraphrase nor add a rule. User messages and
- * refusals never pass through it, and a failure only loses the extra excerpts.
+ * chunk ids, so it can neither paraphrase nor add a rule. Only originals
+ * omitted after compaction are screened, never active users or refusals.
  */
 import { createHash } from "node:crypto";
 import type { ReviewBackend, ReviewCall, ReviewChannel, ScreenChunk } from "./review-backends.ts";
@@ -85,6 +85,8 @@ export function createScreenCache(limit = SCREEN_CACHE_ENTRIES) {
 export type ScreenCache = ReturnType<typeof createScreenCache>;
 
 export interface ScreenResult {
+  /** Every chunk received a valid answer and all selected excerpts fit. */
+  readonly complete: boolean;
   readonly excerpts: Excerpt[];
   readonly chunks: number;
   readonly cached: number;
@@ -176,6 +178,7 @@ export async function runScreen(input: ScreenInput): Promise<ScreenResult> {
     excerpts.push(excerpt);
   }
   return {
+    complete: probabilities.size === chunks.length && excerpts.length === kept.length,
     excerpts,
     chunks: chunks.length,
     cached,
