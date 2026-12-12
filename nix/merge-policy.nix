@@ -78,5 +78,5 @@ defaultPolicy
   };
   permissionReview =
     (defaultPolicy.permissionReview or { })
-    // lib.filterAttrs (_: value: value != null) permissionReview;
+    // lib.filterAttrsRecursive (_: value: value != null) permissionReview;
 }

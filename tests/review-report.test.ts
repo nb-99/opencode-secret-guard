@@ -15,7 +15,7 @@ test("summarizes decisions by outcome, skip reason, evidence and screen run", ()
     review({ modelCalled: false, reason: "action-unsupported", eligible: false }),
     review({
       modelCalled: true, reason: "model-approved", proposed: "allow", applied: "ask", eligible: true, scores: SCORES,
-      evidence: ["compaction-recent", "screen"], screen: { chunks: 4, cached: 1, asked: 3, selected: 2, failed: false },
+      route: "history-gap", evidence: ["compaction-recent", "screen"], screen: { chunks: 4, cached: 1, asked: 3, selected: 2, failed: false },
       inputTokens: 100, outputTokens: 7, reviewID: "r-evidence", time: "2026-11-19T11:00:00.000Z",
     }),
     review({ modelCalled: true, reason: "model-approved", proposed: "allow", applied: "allow", mode: "auto", eligible: true, scores: SCORES }),
@@ -30,6 +30,7 @@ test("summarizes decisions by outcome, skip reason, evidence and screen run", ()
     starts: 2, versions: [{ guardVersion: "abc1234", hostVersion: "2.3.0", promptVersion: "p1" }],
     reviews: 7, eligible: 6, modelCalls: 5, proposedApprovals: 2, appliedApprovals: 1,
     manual: 2, invalidated: 1, retried: 1, changes: { skill: 1, user: 1 }, failed: 1, skipped: 2,
+    routes: { "history-gap": 1 },
     screens: { runs: 2, failed: 1, selected: 2 }, tokens: { input: 100, output: 7 },
     skips: { "context-rejected-turn": 1, "action-unsupported": 1 },
     evidence: { "compaction-recent": 1, screen: 1 },

@@ -67,7 +67,8 @@ Anything else still reaches you as a normal prompt.
 `permissionReview` requires `configVersion` 5 or later. The `api` keys and
 `opencode.deadlineMs` require `configVersion` 6, `toasts` requires
 `configVersion` 7, and `restrictionScreen` and `maxRequestBytes` require
-`configVersion` 8. Its keys are `mode`, `logPayloads`, `confidenceThreshold`,
+`configVersion` 8. `opencode.complexModel` requires `configVersion` 10.
+The review keys are `mode`, `logPayloads`, `confidenceThreshold`,
 `backend`, `toasts`, `restrictionScreen`, `opencode` and `endpoint`;
 each is optional. `backend` defaults to `jev`. Without `permissionReview` the
 mode is `off`. An invalid `permissionReview` is
@@ -96,7 +97,7 @@ This fragment shows only the relevant keys; merge it into your existing policy.
 | `backend`             | `jev`   | `jev`, `opencode` or `endpoint`; see [Backends](#backends).             |
 | `toasts`              | `all`   | `all` or `attention`; see [Live phase notifications](#live-phase-notifications). |
 | `restrictionScreen`   | `true`  | `false` turns off the [restriction screen](#restriction-screen).        |
-| `opencode`            | none    | `{ "model", "api", "deadlineMs", "maxRequestBytes" }`. `model` is `provider/model` with an optional `#variant`. `api` is `decisions` (default, a decision model) or `text` (a chat model). `deadlineMs` defaults to 10000. Required with `backend` `opencode`, an error otherwise. |
+| `opencode`            | none    | `{ "model", "complexModel", "api", "deadlineMs", "maxRequestBytes" }`. `model` is `provider/model` with an optional `#variant`. [`complexModel`](#choosing-a-judge) is optional. `api` is `decisions` (default, a decision model) or `text` (a chat model). `deadlineMs` defaults to 10000. Required with `backend` `opencode`, an error otherwise. |
 | `endpoint`            | none    | `{ "baseURL", "model", "apiKeyFile", "deadlineMs", "api", "maxRequestBytes" }`. `api` is `text` (default, `/chat/completions`), `decisions` (`/decisions`) or `systemone` (`/systemone`). Required with `backend` `endpoint`, an error otherwise. |
 
 `maxRequestBytes` is `null` (the default) or a whole number from 32000 to
@@ -120,12 +121,9 @@ reasons you can act on, such as a missing OpenCode Zen connection. An
 approval in `auto` adds no message. Negative model judgments in `observe`
 also carry the score suffix described below.
 
-OpenCode V2.0.20 carries this message on the permission request, but neither
-its TUI ([prompt](https://github.com/anomalyco/opencode/blob/84c9be93a56304a108f1a22df0c5d62c26d5b6ca/packages/tui/src/routes/session/permission.tsx),
-[footer](https://github.com/anomalyco/opencode/blob/84c9be93a56304a108f1a22df0c5d62c26d5b6ca/packages/tui/src/mini/footer.permission.tsx)) nor its desktop app
-([dock](https://github.com/anomalyco/opencode/blob/84c9be93a56304a108f1a22df0c5d62c26d5b6ca/packages/app/src/session/requests/session-permission-dock.tsx))
-displays a request's message, so the note does not appear on the prompt
-itself. The note is a text convention, not an authenticated claim: another
+OpenCode 2.5.1 shows the message in the [desktop approval dock](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/app/src/session/requests/session-permission-dock.tsx#L79-L86).
+The [terminal prompt](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/tui/src/routes/session/permission.tsx)
+does not display it. The note is a text convention, not an authenticated claim: another
 plugin you run could write the same text.
 
 ### TUI sidebar and notifications
@@ -423,7 +421,8 @@ tail -n 20 "$log" | jq -c '{time, mode, proposed, applied, reason, modelCalled, 
 Records have one of four `event` values:
 
 - `start`: `time`, `pid`, `mode`, `backend`, `model`, `threshold`, `logPayloads`
-  and `restrictionScreen`, plus `api` for `opencode` and `endpoint`. It also
+  and `restrictionScreen`, plus `api` for `opencode` and `endpoint` and
+  `complexModel` when configured. It also
   records `guardVersion` (the source revision of the installed package, or
   `null` from a checkout), `hostVersion` (the OpenCode version, when the host
   gives it) and `promptVersion` (a hash of every request format, built from the
@@ -453,6 +452,9 @@ Records have one of four `event` values:
   `outsideProject` covers the requested working directory and external access
   reported by OpenCode for the shell call. Both flags can be true in either mode.
   Further optional fields:
+  - `model` and `route`: when routing is enabled and a judge was selected,
+    the selected model and first matching reason. The offline report counts
+    selections by reason. `modelCalled` records whether a request started.
   - `skipDetail`: for a skip because of a refusal, `{ "refusal", "position" }`.
     `refusal` is `declined`, `rejected`, `interrupted`, `unknown-aborted` or
     `live` (a reject seen while the plugin ran); `position` is `after` the latest
@@ -726,6 +728,38 @@ even the pending action and the warnings do not fit, the review keeps the
 prompt with `request-oversize` before it sends anything, including the
 [restriction screen](#restriction-screen).
 
+## Choosing a judge
+
+By default the OpenCode backend uses `model` for every review. To route by
+complexity, set `permissionReview.opencode.complexModel` to a second model
+that supports the same `api`. For example, with `api: "text"`, use
+`github-copilot/gpt-6-luna#low` as `model` and
+`github-copilot/claude-haiku-5.5#low` as `complexModel`. The selected
+provider receives the review evidence. Omit `complexModel` or set it to
+`null` to disable routing.
+
+The reviewer checks these signals in order before making a model request:
+
+- Prior refusals or feedback, a redacted action, or a gap in the root
+  session's history select the complex model. A gap means no original user
+  message from before the latest compaction is visible or in the live cache.
+  The summary and its recent transcript do not count as originals.
+- An outside-project action selects the complex model unless every external
+  target resolves to a single related directory. Two distinct directories
+  count separately even inside one checkout.
+- A push is routine only when the source matches the current branch and
+  the destination matches its upstream, the remote default branch is known
+  and different, and the push does not force, delete or skip hooks.
+- Other commands that require explicit consent, or have multiple steps
+  beyond a leading `cd` and piped filters, select the complex model.
+- The remaining reviews use `model` (`routine`).
+
+The same judge handles the restriction screen, judgment and any retry.
+If new evidence would move a routine review to the complex model, the
+reviewer leaves the prompt instead. A negative answer, error or timeout
+never triggers a second opinion. Both routes use the same consent checks,
+including explicit authorization and a named target for remote writes.
+
 ## Scope
 
 Only eligible `ask` requests from the `shell` tool are sent to the review model.
@@ -763,7 +797,7 @@ context, validates it, and fills it within the backend's evidence limit:
   For simple `git push` commands, `git` adds local facts when available: current
   branch, upstream, remote name, locally recorded default branch, requested
   source and destination, whether they match the current branch and upstream
-  respectively, and force or deletion flags. An unqualified name can also be a tag.
+  respectively, and flags for force, deletion or skipping hooks. An unqualified name can also be a tag.
   The guard does not contact the remote or send its URL. A bare push has no
   verified destination. The judge cannot infer a pull request's head from the
   upstream alone. Unsupported commands omit these facts.

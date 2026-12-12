@@ -19,6 +19,7 @@ export interface GitEvidence {
   readonly requested_target?: string;
   readonly force: boolean;
   readonly delete: boolean;
+  readonly skip_hooks?: true;
   /** Whether the named remote and branch equal the upstream; undefined when either is unknown. */
   readonly destination_matches_upstream?: boolean;
 }
@@ -26,13 +27,14 @@ export interface GitEvidence {
 const WORD = /^[A-Za-z0-9_./:@+^~=%,-]+$/;
 const FORCE = new Set(["-f", "--force", "--force-with-lease", "--force-if-includes"]);
 const DELETE = new Set(["-d", "--delete"]);
-const NEUTRAL = new Set(["-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--no-verify", "--atomic", "--porcelain"]);
+const NEUTRAL = new Set(["-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--atomic", "--porcelain"]);
 const TIMEOUT_MS = 2_000;
 
 interface Parsed {
   cwd?: string;
   force: boolean;
   delete: boolean;
+  skipHooks?: true;
   remote?: string;
   refspec?: string;
 }
@@ -67,6 +69,7 @@ function parse(command: string): Parsed | undefined {
     if (word.startsWith("-")) {
       if (FORCE.has(option) && (word === option || option.startsWith("--force-with-lease"))) parsed.force = true;
       else if (DELETE.has(word)) parsed.delete = true;
+      else if (word === "--no-verify") parsed.skipHooks = true;
       else if (!NEUTRAL.has(word)) return undefined;
     } else positional.push(word);
   }
@@ -189,6 +192,7 @@ export async function gitEvidence(input: {
     requested_target: target,
     force: parsed.force,
     delete: parsed.delete,
+    ...(parsed.skipHooks ? { skip_hooks: true as const } : {}),
     destination_matches_upstream: remote && target && upstream ? upstream === `${remote}/${target}` : undefined,
   };
   // Bare pushes name no remote. Preserve case and precedence of the settings that select it.

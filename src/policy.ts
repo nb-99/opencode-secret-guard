@@ -9,10 +9,10 @@ import { supportsAliasPattern } from "./path-pattern.ts";
  * reader refuses anything else, so a newer policy paired with an older plugin
  * fails by name instead of silently ignoring fields it does not know.
  */
-export const SUPPORTED_CONFIG_VERSION = 9;
+export const SUPPORTED_CONFIG_VERSION = 10;
 
 /** Older formats that still load, with defaults for the fields they predate. */
-export const ACCEPTED_CONFIG_VERSIONS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+export const ACCEPTED_CONFIG_VERSIONS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
 /** Overrides the policy location; otherwise the XDG default path is used. */
 export const CONFIG_ENVIRONMENT = "OPENCODE_SECRET_GUARD_CONFIG";
@@ -117,6 +117,8 @@ export const ENDPOINT_REVIEW_APIS: readonly EndpointReviewApi[] = ["systemone", 
 export interface OpencodeReviewSettings {
   /** A model OpenCode can reach, as `provider/model` with an optional `#variant`. */
   model: string;
+  /** Optional alternate judge for complex reviews, using the same API. */
+  complexModel?: string;
   /** "decisions" by default; "text" for a chat model. */
   api: OpencodeReviewApi;
   deadlineMs: number;
@@ -507,19 +509,21 @@ function requireRequestBytes(value: unknown, key: string, source: string): numbe
   return value;
 }
 
+function requireReviewModel(value: unknown, key: string, source: string): string {
+  if (typeof value !== "string" || !OPENCODE_MODEL.test(value)) {
+    throw configError(source, `"${key}" must be "provider/model" with an optional "#variant", not ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
 function requireOpencodeReview(value: unknown, configVersion: number, source: string): OpencodeReviewSettings {
   const key = "permissionReview.opencode";
   if (!value || typeof value !== "object" || Array.isArray(value)) throw configError(source, `"${key}" must be an object`);
   const record = value as Record<string, unknown>;
-  requireBlockKeys(record, key, { model: 5, api: 6, deadlineMs: 6, maxRequestBytes: 8 }, configVersion, source);
-  if (typeof record.model !== "string" || !OPENCODE_MODEL.test(record.model)) {
-    throw configError(
-      source,
-      `"${key}.model" must be "provider/model" with an optional "#variant", not ${JSON.stringify(record.model)}`,
-    );
-  }
+  requireBlockKeys(record, key, { model: 5, api: 6, deadlineMs: 6, maxRequestBytes: 8, complexModel: 10 }, configVersion, source);
   return {
-    model: record.model,
+    model: requireReviewModel(record.model, `${key}.model`, source),
+    ...(record.complexModel == null ? {} : { complexModel: requireReviewModel(record.complexModel, `${key}.complexModel`, source) }),
     api: requireApi(record.api, key, OPENCODE_REVIEW_APIS, "decisions", source),
     deadlineMs: requireDeadline(record.deadlineMs, key, OPENCODE_DEFAULT_DEADLINE_MS, source),
     maxRequestBytes: requireRequestBytes(record.maxRequestBytes, key, source),

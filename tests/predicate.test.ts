@@ -153,7 +153,7 @@ describe("configuration loading", () => {
   });
 
   test("the generated policy validates", () => {
-    expect(baseConfig.configVersion).toBe(9);
+    expect(baseConfig.configVersion).toBe(10);
     expect(baseConfig.secretPatterns.length).toBeGreaterThan(0);
   });
 
@@ -174,7 +174,7 @@ describe("configuration loading", () => {
   });
 
   test.each([
-    ["a newer configVersion", { configVersion: 10 }, /unsupported configVersion 10/],
+    ["a newer configVersion", { configVersion: 11 }, /unsupported configVersion 11/],
     ["a relative scan exclusion", { scanExcludedRoots: ["go/pkg/mod"] }, /absolute path/],
     [
       "a relative socket",
@@ -236,7 +236,7 @@ describe("configuration loading", () => {
     expect(loaded.secretEnvironmentPatterns).toEqual([]);
     expect(loaded.writeProtectedRoots).toEqual([]);
     expect(loaded.permissionReview).toEqual({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "all", restrictionScreen: true });
-    expect(loaded.configVersion).toBe(9);
+    expect(loaded.configVersion).toBe(10);
     expect(loaded.scanExcludedRoots).toContain(path.join(os.homedir(), "go/pkg/mod"));
   });
 
