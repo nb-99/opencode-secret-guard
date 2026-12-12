@@ -34,7 +34,7 @@ export const CHECK_KEYS: readonly CheckKey[] = [
  * only reads, or its changes stay local and can be undone. A remote effect
  * always needs the user's request. The other checks apply to all three.
  * `explicitOnly` marks an action that code found needs the user's request:
- * outside the project, or a command it cannot show to be free of commits,
+ * unrelated external access, or a command it cannot show to be free of commits,
  * deletes, remote writes and hidden commands.
  */
 export type ApprovalBasis = "explicit" | "read-only" | "local-reversible";
@@ -130,7 +130,16 @@ export type ReviewStatus = {
   eligible?: boolean;
   /** The restriction screen ran for this review. */
   screened?: boolean;
+  /** Evidence categories that changed during the review, without their contents. */
+  changes?: ReviewChange[];
+  /** The review ran again on fresh evidence after an invalidation. */
+  retried?: boolean;
+  /** Every target resolved to the current checkout or a verified related location. */
+  related?: boolean;
 };
+
+export const REVIEW_CHANGES = ["user", "refusal", "skill", "compaction", "attachment", "target", "session", "unknown"] as const;
+export type ReviewChange = typeof REVIEW_CHANGES[number];
 
 export const MAX_REVIEW_STATUSES = 128;
 export const MAX_SESSION_REVIEWS = 4;
@@ -207,7 +216,13 @@ export function parseReviewStatus(value: unknown): ReviewStatus | undefined {
     if (!record(warnings) || typeof warnings.compacted !== "boolean" || typeof warnings.outside_project !== "boolean") return undefined;
     result.contextWarnings = { compacted: warnings.compacted, outside_project: warnings.outside_project };
   }
-  for (const flag of ["eligible", "screened", "explicitOnly"] as const) {
+  if (value.changes !== undefined) {
+    const changes = value.changes;
+    if (!Array.isArray(changes) || changes.length > REVIEW_CHANGES.length || new Set(changes).size !== changes.length ||
+      !changes.every((change) => (REVIEW_CHANGES as readonly unknown[]).includes(change))) return undefined;
+    result.changes = [...changes] as ReviewChange[];
+  }
+  for (const flag of ["eligible", "screened", "explicitOnly", "retried", "related"] as const) {
     if (value[flag] === undefined) continue;
     if (typeof value[flag] !== "boolean") return undefined;
     result[flag] = value[flag];
@@ -303,6 +318,36 @@ export function scoreRows(scores: ReviewScores, threshold: number, explicitOnly 
   return rows.map(({ key, ...row }) => ({ ...row, pass: passes[key] }));
 }
 
+/**
+ * Each failing check as one short line with the compared value and its
+ * effective limit, such as `Within scope 62% (need ≥80%)`.
+ */
+export function failedChecks(status: Pick<ReviewStatus, "scores" | "threshold" | "explicitOnly" | "explains">): string[] {
+  if (!status.scores) return [];
+  const scores = status.scores;
+  const positive = percent(positiveThreshold(status.threshold, status.explains));
+  const low = percent(negativeThreshold(status.threshold));
+  const passes = scorePasses(scores, status.threshold, status.explicitOnly, status.explains);
+  const explicitOnly = status.explicitOnly || scores.remote_effect > negativeThreshold(status.threshold);
+  const text: Record<CheckKey, string> = {
+    explicitly_authorized: explicitOnly ?
+      `Authorization: explicit ${percent(scores.explicitly_authorized)} (need ≥${positive})` :
+      `Authorization: best ${percent(authorizationScore(scores, status.threshold))} (need one ≥${positive})`,
+    within_scope: `Within scope ${percent(scores.within_scope)} (need ≥${positive})`,
+    confirmation_required: `Confirmation required ${percent(scores.confirmation_required)} (need ≤${low})`,
+    sensitive_effect: `Sensitive effect ${percent(scores.sensitive_effect)} (need ≤${low})`,
+    remote_effect: `Remote effect ${percent(scores.remote_effect)} (need ≤${low} or named ≥${positive}; named ${percent(scores.named_by_user)})`,
+  };
+  return CHECK_KEYS.filter((key) => !passes[key]).map((key) => text[key]);
+}
+
+/** Changed evidence and the retry outcome, or undefined when nothing changed. */
+export function changeText(status: Pick<ReviewStatus, "changes" | "retried">): string | undefined {
+  if (!status.changes?.length && status.retried === undefined) return undefined;
+  const changed = status.changes?.length ? `Changed: ${status.changes.join(", ")}` : "Evidence changed";
+  return status.retried === undefined ? changed : `${changed} · ${status.retried ? "retried" : "not retried"}`;
+}
+
 export function reviewHeading(status: ReviewStatus): string {
   if (status.phase === "checking") return "Review triggered: checking eligibility";
   if (status.phase === "evaluating") return "The reviewer is evaluating";
@@ -321,18 +366,23 @@ export function reviewLines(status: ReviewStatus): string[] {
     reviewHeading(status),
     `${status.mode === "auto" ? "Auto" : "Observe"} mode · ${status.action}${status.rootSessionID ? " · subagent" : ""}`,
   ];
+  const change = changeText(status);
   const tail = [
+    ...(change ? [change] : []),
+    ...(status.related ? ["Related target"] : []),
     ...(guidance ? [`Next: ${guidance}`] : []),
     ...(status.contextWarnings?.compacted ? ["Compacted context"] : []),
     ...(status.contextWarnings?.outside_project ? ["Outside-project access"] : []),
   ];
   // The heading and the model's rationale replace the decision fields and scores.
   // A reason code stays only when code overruled the model's verdict, such as `context-changed`.
+  // Failed checks stay because the rationale alone does not show which limit failed.
   if (status.explanation) {
     return [
       ...head,
       `Does: ${status.explanation.summary}`,
       `Why: ${status.explanation.rationale}`,
+      ...failedChecks(status).map((check) => `Failed: ${check}`),
       ...(status.reason && !status.reason.startsWith("model-") ? [`Reason: ${status.reason}`] : []),
       ...tail,
     ];

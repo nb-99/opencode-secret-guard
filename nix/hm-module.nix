@@ -259,7 +259,7 @@ in
       logPayloads = mkOption {
         type = types.bool;
         default = false;
-        description = "Also log review request and response bodies to a private local file.";
+        description = "Log review requests, responses and delivered root user messages locally, even when no review follows.";
       };
 
       confidenceThreshold = mkOption {

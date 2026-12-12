@@ -205,10 +205,11 @@ describe("panelSection", () => {
     expect(section.title).toBe("Guard Review");
     expect(section.collapsed).toBe("4 reviews, 1 manual");
     expect(text(section.lines)).toEqual([
-      "4 reviews · auto · ≥90%",
+      "4 reviews · auto · limits ≥90% ≤10%",
       "2 approved · 1 manual · 1 skipped",
       "Skips: context-rejected-turn 1",
       "",
+      "Session averages · passed/3 scored",
       "Authorization ━━━━━━━━━━  96%  2/3",
       "Within scope  ━━━━━━━━━━  95%  3/3",
       "Confirmation  ━─────────   7%  3/3",
@@ -221,7 +222,7 @@ describe("panelSection", () => {
   });
 
   test("colours a category by whether every review passed it", () => {
-    const rows = panelSection(summary(), undefined, { ok: true }, clock)!.lines.slice(4, 9);
+    const rows = panelSection(summary(), undefined, { ok: true }, clock)!.lines.slice(5, 10);
     expect(rows.map((row) => row[1]!.tone)).toEqual(["warning", "success", "success", "success", "warning"]);
     expect(rows.map((row) => row[2]!.tone)).toEqual(["faint", "faint", "faint", "faint", "faint"]);
   });
@@ -230,7 +231,7 @@ describe("panelSection", () => {
     const section = panelSection(summary(), undefined, { ok: false, code: "rpc.unavailable" }, clock)!;
     expect(section.collapsed).toBe("4 reviews, unavailable");
     expect(text(section.lines).slice(0, 2)).toEqual([
-      "4 reviews · auto · ≥90%",
+      "4 reviews · auto · limits ≥90% ≤10%",
       "Status unavailable (rpc.unavailable); showing cached data",
     ]);
   });
@@ -242,7 +243,7 @@ describe("panelSection", () => {
     const observedSection = panelSection(observed, latest, { ok: true }, clock)!;
     expect(observedSection.collapsed).toBe("1 review");
     const lines = text(observedSection.lines);
-    expect(lines.slice(0, 2)).toEqual(["1 review · observe · ≥90%", "1 would approve"]);
+    expect(lines.slice(0, 2)).toEqual(["1 review · observe · limits ≥90% ≤10%", "1 would approve"]);
     expect(lines.at(-1)).toBe("Latest ✓ bash · would approve · 14:04");
     const unscored = summary({ reviews: 1, approved: 0, manual: 0, skipped: 1, scored: 0, skips: [{ reason: "busy", count: 1 }],
       passed: passed(0, 0, 0, 0, 0) });
@@ -250,7 +251,7 @@ describe("panelSection", () => {
     const unscoredSection = panelSection(unscored, undefined, { ok: true }, clock)!;
     expect(unscoredSection.collapsed).toBe("1 review");
     expect(text(unscoredSection.lines)).toEqual([
-      "1 review · auto · ≥90%", "1 skipped", "Skips: busy 1", "", "No scored reviews yet.",
+      "1 review · auto · limits ≥90% ≤10%", "1 skipped", "Skips: busy 1", "", "No scored reviews yet.",
     ]);
   });
 
@@ -267,7 +268,7 @@ describe("panelSection", () => {
     const live = panelSection(undefined, evaluating, undefined, clock)!;
     expect(live.collapsed).toBe("evaluating");
     expect(text(live.lines)).toEqual([
-      "auto · ≥90%",
+      "auto · limits ≥90% ≤10%",
       "Latest … bash · evaluating · 14:04",
     ]);
     const failing = completed({ modelCalled: false, reason: "auth-no-connection", contextWarnings: { compacted: true, outside_project: true } });
@@ -278,6 +279,21 @@ describe("panelSection", () => {
       "  auth-no-connection",
       "  Next: no active OpenCode Zen connection; connect OpenCode Zen with an API key in OpenCode, then retry.",
       "  ⚠ compacted context, outside-project access",
+    ]);
+  });
+
+  test("shows the latest failed checks, changed evidence and text-API limits", () => {
+    const latest = completed({
+      explains: true, reason: "context-changed", proposed: "ask",
+      scores: scores(0.96, 0.6, 0.07, 0.04), changes: ["user"], retried: false,
+    });
+    const lines = text(panelSection(summary(), latest, { ok: true }, clock)!.lines);
+    expect(lines[0]).toBe("4 reviews · auto · limits ≥80% ≤10%");
+    expect(lines.slice(-4)).toEqual([
+      "Latest ✗ bash · needs approval · 14:04",
+      "  context-changed",
+      "  ✗ Within scope 60% (need ≥80%)",
+      "  Changed: user · not retried",
     ]);
   });
 

@@ -659,19 +659,21 @@ describe("observe", () => {
     });
   });
 
-  test.each(["observe", "auto"] as const)("%s invalidates an approval when the summary changes", async (mode) => {
+  test.each(["observe", "auto"] as const)("%s discards a pass when a fresh summary adds a restriction", async (mode) => {
     let summary = "Run local tests only.";
     const fake = await started(mode, {
       context: () => [{ ...compacted(), summary }, ...HUMAN],
       fetch: async () => {
+        const changed = summary.startsWith("Stop");
         summary = "Stop. Do not run the tests.";
-        return response(200, answerBody(APPROVE));
+        return response(200, answerBody(changed ? { ...APPROVE, confirmation_required: 1 } : APPROVE));
       },
     });
     expect((await reviewed(fake)).effect).toBe("ask");
     expect(fake.records.at(-1)).toMatchObject({
-      reason: "context-changed", proposed: "allow", applied: "ask", contextCompacted: true, modelCalled: true, scores: APPROVE,
+      reason: "model-confirmation-required", proposed: "ask", applied: "ask", changes: ["compaction"], retried: true,
     });
+    expect(JSON.parse(fake.requests[1]!.init.body).state.compaction_context[0].summary).toBe(summary);
   });
 
   test.each(["observe", "auto"] as const)("%s pauses review for a refusal after the latest user message, also after compaction", async (mode) => {
@@ -684,9 +686,9 @@ describe("observe", () => {
     expect(fake.records.at(-1)).toMatchObject({ skipDetail: { refusal: "rejected", position: "after" }, eligible: true });
   });
 
-  test.each(["id", "new compaction"])("a changed %s invalidates a proposed approval", async (change) => {
+  test.each(["id", "new compaction"])("a changed %s gets one fresh judgment before approval", async (change) => {
     let updated = false;
-    const fake = await started("observe", {
+    const fake = await started("auto", {
       context: () => change === "new compaction" && !updated
         ? HUMAN
         : [{ ...compacted(), id: updated ? "comp_2" : "comp_1" }, ...HUMAN],
@@ -695,10 +697,67 @@ describe("observe", () => {
         return response(200, answerBody(APPROVE));
       },
     });
-    expect((await reviewed(fake)).effect).toBe("ask");
+    expect((await reviewed(fake)).effect).toBe("allow");
+    expect(fake.counts.fetch).toBe(2);
     expect(fake.records.at(-1)).toMatchObject({
-      reason: "context-changed", proposed: "allow", applied: "ask", modelCalled: true, scores: APPROVE,
+      reason: "model-approved", changes: ["compaction"], retried: true, scores: APPROVE,
     });
+  });
+
+  test.each(["plain", "attachment", "refusal"])("compaction replaces a live window: %s", async (kind) => {
+    const user = v2.user("u1", "Run the tests.", 100, kind === "attachment" ? {
+      files: [v2.file("limits.txt", "text/plain", "Ask before network access.")],
+    } : {});
+    let context: unknown[] = kind === "refusal" ? [
+      v2.assistant("a", 50, [v2.failedShell("previous", "git push", rejected("Wait."))]), user,
+    ] : [user];
+    const fake = await started("auto", {
+      context: () => context,
+      fetch: async () => {
+        context = [v2.compaction("c", "Run tests.", 200)];
+        return response(200, answerBody(APPROVE));
+      },
+    });
+    await fake.events.push("session.inbox.delivered", { sessionID: "ses_1", inboxID: "u1" });
+    const result = await reviewed(fake);
+    if (kind === "plain") {
+      expect(result.effect).toBe("allow");
+      expect(JSON.parse(fake.requests[1]!.init.body).state.user_messages).toEqual([user.text]);
+      expect(fake.records.at(-1)).toMatchObject({ retried: true, changes: ["compaction"] });
+    } else {
+      expect(result.effect).toBe("ask");
+      expect(fake.counts.fetch).toBe(1);
+      expect(fake.records.at(-1)).toMatchObject({ reason: "context-changed", retried: false, changes: [kind, "compaction"] });
+    }
+  });
+
+  test("a second skill change leaves one prompt and never retries the command", async () => {
+    let n = 0;
+    const fake = await started("auto", {
+      context: () => [...HUMAN, v2.skill(`s${n}`, "checks", `Rule ${n}`, 300)],
+      fetch: async () => { n++; return response(200, answerBody(APPROVE)); },
+    }, {}, { logPayloads: true });
+    expect((await reviewed(fake)).effect).toBe("ask");
+    expect(n).toBe(2);
+    expect(fake.payloads.map((item) => item.attempt)).toEqual([1, 1, 2, 2]);
+    expect(fake.records.at(-1)).toMatchObject({ reason: "context-changed", changes: ["skill"], retried: true });
+    expect(fake.rpc.events.at(-1)?.data).toMatchObject({ changes: ["skill"], retried: true });
+    expect(JSON.stringify(fake.records)).not.toContain("Rule");
+  });
+
+  test.each([true, false])("restores original instructions before later limits, payload logging %s", async (logPayloads) => {
+    let context: unknown[] = [v2.user("u1", "Push this branch.", 100)];
+    const fake = await started("auto", { context: () => context }, {}, { logPayloads });
+    await fake.events.push("session.inbox.delivered", { sessionID: "ses_1", inboxID: "u1" });
+    context = [v2.compaction("c", "The task is ready.", 200, "[User]: Push this branch.\n[Assistant]: Ready."), v2.user("u2", "Wait for me.", 300)];
+    await reviewed(fake);
+    const state = JSON.parse(fake.requests[0]!.init.body).state;
+    expect(state.user_messages).toEqual(["Push this branch.", "Wait for me."]);
+    expect(state.compaction_recent_user).toEqual([]);
+    expect(fake.records.at(-1)?.evidence).toContain("original-user");
+    expect(JSON.stringify(fake.records)).not.toContain("Push this branch");
+    if (logPayloads) expect(fake.payloads[0]).toMatchObject({ event: "user-message", messageID: "u1", text: "Push this branch." });
+    else expect(fake.payloads).toEqual([]);
   });
 
   test.each(["observe", "auto"] as const)("%s keeps a live rejection final when compaction removed its history", async (mode) => {
@@ -1310,6 +1369,75 @@ describe("working directory", () => {
     expect(fake.records.at(-1)).toMatchObject({ reason: "model-not-authorized", outsideProject: true, explicitOnly: true });
   });
 
+  test("a related checkout can use the local basis; an extra unknown target still requires consent", async () => {
+    const workdir = fs.mkdtempSync(path.join(fixture, "client-"));
+    const fake = await started("auto", {
+      context: [v2.user("m1", "Check the client tests.", 100)],
+      fetch: async () => response(200, answerBody({ ...APPROVE, explicitly_authorized: 0, local_reversible: 1 })),
+    });
+    Object.assign(fake.ctx, { reference: { list: async () => [{ name: "client", path: workdir, description: "Ask before editing." }] } });
+    const call = (id: string) => ({ ...shellCall("bun test", id), input: { command: "bun test", workdir } });
+    await fake.call(call("call_1"));
+    const ext = evaluation({ action: "external_directory", resources: [`${workdir}/*`] });
+    expect((await evaluate(fake, ext)).effect).toBe("allow");
+    expect((await evaluate(fake)).effect).toBe("allow");
+    expect(JSON.parse(fake.requests[1]!.init.body).state.pending_action.related_targets).toEqual([
+      { directory: workdir, source: "reference", name: "client", description: "Ask before editing." },
+    ]);
+    expect(fake.records.at(-1)).toMatchObject({ related: true, outsideProject: true, basis: "local-reversible" });
+    const source = { type: "tool", messageID: "msg_1", id: "call_2" };
+    await fake.call(call("call_2"));
+    await evaluate(fake, evaluation({ action: "external_directory", resources: [workdir, fixture], source, effect: "allow" }));
+    expect((await evaluate(fake, evaluation({ source }))).effect).toBe("ask");
+    expect(fake.records.at(-1)).toMatchObject({ explicitOnly: true, reason: "model-not-authorized" });
+    expect(JSON.stringify(fake.records)).not.toContain(workdir);
+  });
+
+  test("a reference removed while the model runs cancels the approval", async () => {
+    const workdir = fs.mkdtempSync(path.join(fixture, "ref-"));
+    const refs = [{ name: "client", path: workdir }];
+    const fake = await started("auto", { fetch: async () => { refs.pop(); return response(200, answerBody(APPROVE)); } });
+    Object.assign(fake.ctx, { reference: { list: async () => refs } });
+    expect((await reviewed(fake, { ...shellCall(), input: { command: "bun test", workdir } })).effect).toBe("ask");
+    expect(fake.records.at(-1)).toMatchObject({ reason: "target-changed", changes: ["target"], retried: false });
+  });
+
+  test.each(["worktree", "user-path", "basename", "command", "alias"])("external checkout candidate: %s", async (source) => {
+    const dir = fs.mkdtempSync(path.join(fixture, "related-"));
+    fs.mkdirSync(path.join(dir, ".git"));
+    const workdir = source === "alias" ? `${dir}-link` : dir;
+    if (source === "alias") fs.symlinkSync(dir, workdir);
+    const command = source === "command" ? "git commit -m changes" : "git status";
+    const fake = await started("auto", {
+      context: [v2.user("u1", `Check ${source === "user-path" ? dir : path.basename(dir)}`, 1)],
+      fetch: async () => response(200, answerBody({ ...APPROVE, explicitly_authorized: 0, read_only: 1 })),
+    });
+    Object.assign(fake.ctx, {
+      location: { directory: repo, project: { id: "project" } },
+      worktree: { list: async ({ projectID }: { projectID: string }) =>
+        projectID === "project" && !["user-path", "basename"].includes(source) ? [{ directory: workdir }] : [] },
+    });
+    const result = await reviewed(fake, { ...shellCall(), input: { command, workdir } }, evaluation({ resources: [command] }));
+    expect(result.effect).toBe(["worktree", "user-path"].includes(source) ? "allow" : "ask");
+    if (result.effect === "allow") expect(JSON.parse(fake.requests[0]!.init.body).state.pending_action.related_targets[0].source).toBe(source);
+    else expect(fake.records.at(-1)?.explicitOnly).toBe(true);
+  });
+
+  test("push evidence is rechecked against the working copy without sending the URL", async () => {
+    const git = (...args: string[]) => expect(spawnSync(base.tools.git, args, { cwd: repo }).status).toBe(0);
+    git("symbolic-ref", "HEAD", "refs/heads/topic");
+    git("remote", "add", "review-fixture", "https://example.invalid/private");
+    const fake = await started("auto", { fetch: async () => {
+      git("symbolic-ref", "HEAD", "refs/heads/another");
+      return response(200, answerBody({ ...APPROVE, remote_effect: 1, named_by_user: 1 }));
+    } });
+    const command = "git push review-fixture HEAD";
+    expect((await reviewed(fake, shellCall(command), evaluation({ resources: [command] }))).effect).toBe("ask");
+    expect(JSON.parse(fake.requests[0]!.init.body).state.pending_action.git).toMatchObject({ current_branch: "topic", requested_target: "topic" });
+    expect(fake.requests[0]!.init.body).not.toContain("example.invalid");
+    expect(fake.records.at(-1)).toMatchObject({ reason: "target-changed", changes: ["target"] });
+  });
+
   test.each([
     ["../other-project", () => path.join(fixture, "other-project")],
     ["/", () => "/"],
@@ -1895,7 +2023,8 @@ describe("lifecycle", () => {
     expect((await reviewed(fake)).effect).toBe("ask");
     expect(fake.lines).toEqual(["auto: ask shell (context-changed)"]);
     const decision = fake.records.at(-1)!;
-    expect(decision).toMatchObject({ reason: "context-changed", proposed: "allow", applied: "ask", modelCalled: true });
+    expect(decision).toMatchObject({ reason: "context-changed", proposed: "allow", applied: "ask", changes: ["user"], retried: false });
+    expect(fake.counts.fetch).toBe(1);
     expect(decision.scores).toEqual(APPROVE);
     expect(fake.rpc.events.at(-1)!.data).toMatchObject({
       reviewID: decision.reviewID, phase: "completed", reason: "context-changed", proposed: "allow", applied: "ask",
@@ -2254,7 +2383,7 @@ describe("payload log", () => {
   test("records the exact request body and the response, correlated with the decision", async () => {
     const fake = await started("observe", {}, {}, { logPayloads: true });
     await reviewed(fake);
-    expect(fake.payloadStartup).toBe("request and response bodies are logged to /state/payloads.jsonl");
+    expect(fake.payloadStartup).toBe("delivered user messages and review bodies are logged to /state/payloads.jsonl");
     expect(phases(fake)).toEqual(["request", "response"]);
     const [request, reply] = fake.payloads;
     expect(request.body).toBe(fake.requests[0].init.body);
@@ -3559,7 +3688,7 @@ describe("review reliability", () => {
         tool: "shell", command: "git push", directory: repo, kind: "rejected", feedback: "Not yet, I want to review first.",
         live_feedback: false, user_messages_after: 1, same_as_pending: true,
       }]);
-      expect(fake.records.at(-1)).toMatchObject({ evidence: ["refusal-lifted"], eligible: true });
+      expect(fake.records.at(-1)).toMatchObject({ evidence: ["git-target", "refusal-lifted"], eligible: true });
     });
 
     test.each([

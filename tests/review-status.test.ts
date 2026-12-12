@@ -7,6 +7,7 @@ import {
   approvalBasis,
   createReviewStatusStore,
   explanationText,
+  failedChecks,
   negativeThreshold,
   parseReviewStatus,
   positiveThreshold,
@@ -591,8 +592,34 @@ describe("reviewHeading and reviewLines", () => {
       "Auto mode · bash",
       "Does: Force-pushes main to origin.",
       "Why: You said to ask before any push.",
+      "Failed: Confirmation required 22% (need ≤10%)",
       "Compacted context",
     ]);
+  });
+
+  test("shows changed evidence, retry and related target without contents", () => {
+    const input = completed({ proposed: "allow", reason: "context-changed", changes: ["skill", "compaction"], retried: false, related: true });
+    expect(parseReviewStatus(input)).toEqual(input);
+    expect(reviewLines(input)).toContain("Changed: skill, compaction · not retried");
+    expect(reviewLines(input)).toContain("Related target");
+    expect(reviewLines(completed({ retried: true }))).toContain("Evidence changed · retried");
+    for (const changes of [["prompt"], ["user", "user"], "user", [1]]) {
+      expect(parseReviewStatus(completed({ changes }))).toBeUndefined();
+    }
+    expect(parseReviewStatus(completed({ retried: "yes" }))).toBeUndefined();
+    expect(parseReviewStatus(completed({ related: 1 }))).toBeUndefined();
+  });
+
+  test("lists each failed check with its value and effective limit", () => {
+    expect(failedChecks(completed({ scores: scores({ explicitly_authorized: 0.4, within_scope: 0.62, remote_effect: 0.5, named_by_user: 0.3 }) }))).toEqual([
+      "Authorization: explicit 40% (need ≥90%)",
+      "Within scope 62% (need ≥90%)",
+      "Confirmation required 22% (need ≤10%)",
+      "Remote effect 50% (need ≤10% or named ≥90%; named 30%)",
+    ]);
+    expect(failedChecks(completed({ scores: scores({ explicitly_authorized: 0.4, confirmation_required: 0 }) })))
+      .toEqual(["Authorization: best 40% (need one ≥90%)"]);
+    expect(failedChecks(completed({}))).toEqual([]);
   });
 
   test("keeps the reason code and remedy when code overrules the model's explained verdict", () => {

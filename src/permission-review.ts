@@ -20,11 +20,14 @@ import { formatNote, LOG_UNAVAILABLE_NOTE, PAYLOAD_LOG_UNAVAILABLE_NOTE } from "
 import { fileReviewLog, PAYLOAD_LOG_LIMITS, payloadLogPath, reviewLogPath, type ReviewLogWriter, type ReviewRecord } from "./review-log.ts";
 import {
   approvalBasis, authorizationScore, explanationText, MAX_RATIONALE_CHARS, MAX_SUMMARY_CHARS, negativeThreshold, positiveThreshold,
-  type ApprovalBasis, type ReviewExplanation, type ReviewScores,
+  type ApprovalBasis, type ReviewChange, type ReviewExplanation, type ReviewScores,
 } from "./review-status.ts";
 import { setupReviewStatus, type ReviewRpcContext } from "./review-rpc.ts";
 import { COMPACTED_QUESTIONS, QUESTION_NAMES, REVIEW_QUESTIONS } from "./review-questions.ts";
 import { needsExplicitConsent } from "./review-consent.ts";
+import { createReviewHistory } from "./review-history.ts";
+import { gitEvidence } from "./review-git.ts";
+import { relatedTargets, type TargetHost } from "./review-targets.ts";
 import {
   createReviewBackend,
   Ineligible,
@@ -45,6 +48,7 @@ import {
   type ActionEvidence,
   type ContextWarnings,
   type CredentialCheck,
+  type EvidenceInput,
   type EvidenceTag,
   type LiveRefusals,
   type ParsedContext,
@@ -52,6 +56,7 @@ import {
   type ReviewAction,
   type SecretNames,
   type SkipDetail,
+  type UserEntry,
 } from "./review-evidence.ts";
 import { createScreenCache, runScreen, SCREEN_DEADLINE_SHARE, SCREEN_MIN_REMAINING_MS } from "./review-screen.ts";
 export { REVIEW_QUESTIONS } from "./review-questions.ts";
@@ -115,6 +120,9 @@ export interface ToolCallBefore extends ToolCallIdentity {
 
 /** The V2 context members the reviewer needs; only touched when it is enabled. */
 export interface ReviewContext extends ReviewRpcContext {
+  readonly location?: TargetHost["location"];
+  readonly reference?: TargetHost["reference"];
+  readonly worktree?: TargetHost["worktree"];
   readonly tool: {
     hook(name: "execute.before", callback: (event: ToolCallBefore) => MaybePromise): Promise<unknown>;
     hook(name: "execute.after", callback: (event: ToolCallIdentity & { tool: string }) => MaybePromise): Promise<unknown>;
@@ -374,7 +382,7 @@ export function createSlots(limit: number) {
 interface PendingCall {
   event: ToolCallBefore;
   seen: number;
-  /** Original scratch resources to recheck; null if any external access was not verified as scratch. */
+  /** Track every external target through the later shell check. Null means unknown. */
   externalResources?: string[] | null;
   /**
    * Each permission action is attempted before its first await. V2 repeats
@@ -464,10 +472,14 @@ const INVALIDATING_EVENTS = new Set([
   "session.inbox.delivered",
   "session.inbox.cancelled",
   "session.inbox.delivery.changed",
+  "session.revert.staged",
+  "session.revert.committed",
+  "session.revert.cleared",
 ]);
 
 interface ActiveReview {
   readonly sessionID: string;
+  readonly info: ReviewInfo;
   /** Set once known: events for the root also cancel reviews in its subagent sessions. */
   rootSessionID?: string;
   readonly controller: AbortController;
@@ -477,6 +489,10 @@ interface ActiveReview {
 /** What a review found, for the decision log and the status; codes and counts only. */
 interface ReviewInfo {
   eligible: boolean;
+  changes?: ReviewChange[];
+  retried?: boolean;
+  related?: boolean;
+  cancelledBy?: string;
   skipDetail?: SkipDetail;
   tags?: Set<EvidenceTag>;
   screen?: { chunks: number; cached: number; asked: number; selected: number; failed: boolean };
@@ -485,6 +501,33 @@ interface ReviewInfo {
   queuedMs?: number;
   /** Size of the judgment request sent to the backend. */
   requestBytes?: number;
+}
+
+interface ReviewWindow {
+  target: ParsedContext;
+  root?: ParsedContext;
+  previousUsers: UserEntry[];
+}
+
+/** Only the category names leave this comparison. A replacement user ID matters even for identical text. */
+function changedEvidence(before: ReviewWindow, after: ReviewWindow): ReviewChange[] {
+  const groups = ({ target, root, previousUsers }: ReviewWindow) => {
+    const contexts = root ? [target, root] : [target];
+    return {
+      user: contexts.map((context) => [
+        ...(context === (root ?? target) ? previousUsers : []), ...context.users,
+      ].map(({ id, text, at }) => [id, text, at])),
+      refusal: contexts.map((context) => context.refusals),
+      attachment: contexts.map((context) => context.attachments),
+      skill: contexts.map((context) => [context.skills, context.ids.filter((id) => Array.isArray(id) && id[0] === "skill")]),
+      compaction: contexts.map((context) => context.compactions),
+      session: contexts.map((context) => context.ids.filter((id) => Array.isArray(id) && id[0] === "restart")),
+    };
+  };
+  const first = groups(before);
+  const next = groups(after);
+  const changed = (Object.keys(first) as (keyof typeof first)[]).filter((key) => JSON.stringify(first[key]) !== JSON.stringify(next[key]));
+  return changed.length ? changed : ["unknown"];
 }
 
 /**
@@ -496,7 +539,7 @@ export async function setupPermissionReview(
   ctx: ReviewContext,
   settings: PermissionReviewSettings & { mode: Exclude<PermissionReviewMode, "off"> },
   location: string | undefined,
-  secrets: SecretNames & { readonly cleanupRoot?: string | null },
+  secrets: SecretNames & { readonly cleanupRoot?: string | null; readonly tools?: { readonly git: string } },
   overrides: Partial<ReviewDependencies> = {},
 ): Promise<ReviewCleanup | undefined> {
   const dependencies = { ...defaultDependencies(), ...overrides };
@@ -562,6 +605,11 @@ export async function setupPermissionReview(
   // A local endpoint can need longer than the 10 second default; see review-backends.ts.
   const deadlineMs = settings.endpoint?.deadlineMs ?? settings.opencode?.deadlineMs ?? dependencies.deadlineMs;
   const credentials = credentialCheck(secrets);
+  const history = createReviewHistory(sessions, location, credentials, (sessionID, entry) => {
+    if (settings.logPayloads) recordPayload({
+      event: "user-message", sessionID: safeID(sessionID), messageID: safeID(entry.id), deliveredAt: entry.at ?? null, text: entry.text,
+    });
+  });
   const inspectScratch = () => {
     try { return secrets.cleanupRoot ? inspectScratchRoot(secrets.cleanupRoot) : undefined; }
     catch { return undefined; }
@@ -655,10 +703,11 @@ export async function setupPermissionReview(
   // instructions could go unnoticed.
   let live = false;
 
-  const cancelSession = (sessionID: string | undefined, reason: string) => {
+  const cancelSession = (sessionID: string | undefined, reason: string, event?: string) => {
     for (const active of reviews) {
       if (sessionID !== undefined && active.sessionID !== sessionID && active.rootSessionID !== sessionID) continue;
       active.cancelled = reason;
+      if (event) active.info.cancelledBy = event;
       active.controller.abort(reason);
     }
     for (const [key, entry] of pending) {
@@ -668,6 +717,7 @@ export async function setupPermissionReview(
 
   const stop = (reason: string) => {
     live = false;
+    history.dispose();
     subscription.abort();
     cancelSession(undefined, reason);
   };
@@ -708,7 +758,7 @@ export async function setupPermissionReview(
     call.attempted.add(evaluation.action);
     if (isUnsafe(callKey!)) return ask("call-ambiguous");
 
-    const active: ActiveReview = { sessionID: evaluation.sessionID, controller: new AbortController() };
+    const active: ActiveReview = { sessionID: evaluation.sessionID, controller: new AbortController(), info };
     reviews.add(active);
     const signal = active.controller.signal;
     const timer = setTimeout(() => active.controller.abort("deadline"), deadlineMs);
@@ -742,7 +792,6 @@ export async function setupPermissionReview(
       const scratch = currentScratch();
       if (scratch && !credentials.any(scratch.root)) action.scratch_directory = scratch.root;
       const outsideProject = outside(scratch);
-      const explicitOnly = outsideProject || needsExplicitConsent(input.command);
       const chain = await resolveSession(sessions, sessionID, location, signal);
       rememberDisplayRoot(sessionID, chain.rootID);
       if (chain.rootID !== undefined) {
@@ -752,47 +801,53 @@ export async function setupPermissionReview(
       // Credentials come before the transcript, so a missing credential never
       // causes the context to be read.
       const channel = await backend.prepare(signal);
-      const read = async (): Promise<{ target: ParsedContext; root?: ParsedContext }> => {
+      const read = async (): Promise<ReviewWindow> => {
         const [target, root] = await Promise.all([
           within(sessions.context({ sessionID }), signal),
           chain.rootID === undefined ? undefined : within(sessions.context({ sessionID: chain.rootID }), signal),
         ]);
-        return { target: parseContext(target), ...(root === undefined ? {} : { root: parseContext(root) }) };
+        const parsed = parseContext(target);
+        const parent = root === undefined ? undefined : parseContext(root);
+        const previousUsers = history.prior(chain.rootID ?? sessionID, parent ?? parsed);
+        return { target: parsed, root: parent, previousUsers };
       };
-      const gateFor = (contexts: { target: ParsedContext; root?: ParsedContext }) => refusalGate({
+      const gateFor = (contexts: ReviewWindow) => refusalGate({
         ...contexts,
         live: liveFor(sessionID),
         ...(chain.rootID === undefined ? {} : { rootLive: liveFor(chain.rootID) }),
         action, location, credentials,
       });
-      const contexts = await read();
+      const external = call.externalResources;
+      const resources = JSON.stringify(evaluation.resources);
+      const collect = async (window: ReviewWindow) => {
+        const current = currentScratch();
+        const targets = (external ?? []).filter((item) => !scratchResource(current, item))
+          .map((item) => item.endsWith("/*") ? item.slice(0, -2) : item);
+        if (externalCwd && !inScratch(current, cwd)) targets.push(cwd);
+        const authority = window.root ?? window.target;
+        const [related, git] = await Promise.all([
+          outsideProject && external !== null && !redacted ? relatedTargets(ctx, targets,
+            [...window.previousUsers, ...authority.users].map((user) => user.text), credentials, signal) : undefined,
+          secrets.tools && !redacted ? gitEvidence({ command: input.command, cwd, git: secrets.tools.git, credentials, signal }) : undefined,
+        ]);
+        return { related_targets: related, git };
+      };
+      let contexts = await read();
       const pausedSince = liveFor(sessionID).pausedSince;
-      const gate = gateFor(contexts);
+      let gate = gateFor(contexts);
       if (gate.skip) {
         info.skipDetail = gate.skip.detail;
         return withWarnings(ask(gate.skip.reason));
       }
       if (gate.lifted) lift(sessionID, pausedSince);
-      const compacted = contexts.target.compactions.length > 0 || (contexts.root?.compactions.length ?? 0) > 0;
-      const questions = compacted ? COMPACTED_QUESTIONS : REVIEW_QUESTIONS;
-      const build = (parsed: { target: ParsedContext; root?: ParsedContext }, ready: typeof gate, budget: number) => buildEvidence({
+      const facts = await collect(contexts);
+      Object.assign(action, facts);
+      if (facts.related_targets) info.related = true;
+      const explicitOnly = (outsideProject && !info.related) || needsExplicitConsent(input.command);
+      const build = (parsed: ReviewWindow, ready: EvidenceInput["gate"], budget: number) => buildEvidence({
         action, ...parsed, gate: ready, budget, credentials,
         warnings: { outside_project: outsideProject, forked: chain.forked, credential_removed: redacted },
       });
-      // Fit the evidence to the backend's limits; the request size is measured, not estimated.
-      let budget = Math.min(backend.stateBytes, backend.maxRequestBytes - backend.requestBytes({ state: {}, questions }));
-      let evidence = build(contexts, gate, budget);
-      for (let attempt = 1; attempt < FIT_ATTEMPTS; attempt++) {
-        const over = backend.requestBytes({ state: evidence.state, questions }) - backend.maxRequestBytes;
-        if (over <= 0) break;
-        budget -= over + 1_024;
-        evidence = build(contexts, gate, budget);
-      }
-      // Nothing is sent, not even the screen, when the evidence cannot fit.
-      if (backend.requestBytes({ state: evidence.state, questions }) > backend.maxRequestBytes) throw new Ineligible("request-oversize");
-      const state = evidence.state;
-      contextWarnings = state.context_warnings;
-      info.tags = evidence.tags;
       const correlation = {
         event: "payload",
         reviewID,
@@ -801,10 +856,11 @@ export async function setupPermissionReview(
         callID: safeID(source.id),
         model: backend.model,
       };
-      const trace = settings.logPayloads ? (fields: ReviewRecord) => recordPayload({ ...correlation, ...fields }) : undefined;
-
-      const remainingMs = deadlineMs - (dependencies.now() - started);
-      if (restrictionScreen && evidence.leftovers.length > 0 && remainingMs >= SCREEN_MIN_REMAINING_MS) {
+      const trace = settings.logPayloads ? (fields: ReviewRecord) => recordPayload({ ...correlation, attempt: info.retried ? 2 : 1, ...fields }) : undefined;
+      const screen = async (evidence: ReturnType<typeof build>, budget: number, questions: ReviewRequest["questions"]) => {
+        const remainingMs = deadlineMs - (dependencies.now() - started);
+        if (!restrictionScreen || !evidence.leftovers.length || remainingMs < SCREEN_MIN_REMAINING_MS) return;
+        const { state } = evidence;
         const screenController = new AbortController();
         const stopScreen = () => screenController.abort(typeof signal.reason === "string" ? signal.reason : "deadline");
         signal.addEventListener("abort", stopScreen, { once: true });
@@ -831,34 +887,68 @@ export async function setupPermissionReview(
           signal.removeEventListener("abort", stopScreen);
         }
         if (signal.aborted) throw new Ineligible("deadline");
-      }
+      };
 
-      const request: ReviewRequest = { state, questions };
-      info.requestBytes = backend.requestBytes(request);
-      const judgment = await channel.judge(request, { signal, trace, onRequest });
-      if (judgment.usage) info.usage = judgment.usage;
-      const explanation = shownExplanation(judgment.explanation, credentials);
-      const outcome = judged = { ...decide(judgment.answers, threshold, explicitOnly, backend.api === "text"), ...(explanation ? { explanation } : {}) };
-      if (outcome.remoteNamed) evidence.tags.add("remote-named");
-      if (!outcome.allow) return withWarnings(outcome);
-      // What was reviewed must still be what runs, in the same session state:
-      // events can be missed, so the sessions and their evidence are read
-      // again within the same deadline.
-      if ((await resolveSession(sessions, sessionID, location, signal)).identity !== chain.identity) {
-        return withWarnings(ask("session-changed"));
+      // Both attempts share one call binding, slot, cancellation signal and deadline.
+      for (;;) {
+        const compacted = contexts.target.compactions.length > 0 || (contexts.root?.compactions.length ?? 0) > 0;
+        const questions = compacted ? COMPACTED_QUESTIONS : REVIEW_QUESTIONS;
+        let budget = Math.min(backend.stateBytes, backend.maxRequestBytes - backend.requestBytes({ state: {}, questions }));
+        let evidence = build(contexts, gate, budget);
+        for (let attempt = 1; attempt < FIT_ATTEMPTS; attempt++) {
+          const over = backend.requestBytes({ state: evidence.state, questions }) - backend.maxRequestBytes;
+          if (over <= 0) break;
+          budget -= over + 1_024;
+          evidence = build(contexts, gate, budget);
+        }
+        const request: ReviewRequest = { state: evidence.state, questions };
+        if (backend.requestBytes(request) > backend.maxRequestBytes) throw new Ineligible("request-oversize");
+        contextWarnings = evidence.state.context_warnings;
+        info.tags = evidence.tags;
+        await screen(evidence, budget, questions);
+        if (signal.aborted) throw new Ineligible("deadline");
+        info.requestBytes = backend.requestBytes(request);
+        const judgment = await channel.judge(request, { signal, trace, onRequest });
+        if (judgment.usage) {
+          const usage = { ...info.usage };
+          for (const key of ["inputTokens", "outputTokens"] as const) {
+            if (judgment.usage[key] !== undefined) usage[key] = (usage[key] ?? 0) + judgment.usage[key];
+          }
+          info.usage = usage;
+        }
+        const explanation = shownExplanation(judgment.explanation, credentials);
+        judged = { ...decide(judgment.answers, threshold, explicitOnly, backend.api === "text"), ...(explanation ? { explanation } : {}) };
+        if (judged.remoteNamed) evidence.tags.add("remote-named");
+        if (!judged.allow) return withWarnings(judged);
+
+        // Events can be missed. Recheck the session, evidence, targets and live call before applying a pass.
+        if ((await resolveSession(sessions, sessionID, location, signal)).identity !== chain.identity) {
+          return withWarnings(ask("session-changed"));
+        }
+        const fresh = await read();
+        const freshGate = gateFor(fresh);
+        if (freshGate.skip) return withWarnings(ask(freshGate.skip.reason));
+        if ((facts.related_targets || facts.git) && JSON.stringify(await collect(fresh)) !== JSON.stringify(facts)) {
+          return withWarnings(ask("target-changed"));
+        }
+        if (signal.aborted) return withWarnings(ask(active.cancelled ?? "deadline"));
+        if (pending.get(callKey!) !== call) return withWarnings(ask("call-ended"));
+        if (isUnsafe(callKey!)) return withWarnings(ask("call-ambiguous"));
+        if (snapshot(call.event).text !== before.text) return withWarnings(ask("call-changed"));
+        if (external !== call.externalResources || resources !== JSON.stringify(evaluation.resources)) return withWarnings(ask("target-changed"));
+        if (!outsideProject && (externalCwd || external !== undefined) && outside(currentScratch())) return withWarnings(ask("scratch-changed"));
+        if (build(fresh, freshGate, budget).identity === evidence.identity) return withWarnings(judged);
+        const changes = changedEvidence(contexts, fresh);
+        info.changes = [...new Set([...(info.changes ?? []), ...changes])];
+        if (info.retried || changes.some((key) => key !== "skill" && key !== "compaction") ||
+            evaluation.effect !== "ask" || dependencies.now() - started >= deadlineMs) {
+          return withWarnings(ask("context-changed"));
+        }
+        info.retried = true;
+        judged = undefined;
+        contexts = fresh;
+        gate = freshGate;
       }
-      const fresh = await read();
-      const freshGate = gateFor(fresh);
-      if (freshGate.skip) return withWarnings(ask(freshGate.skip.reason));
-      if (build(fresh, freshGate, budget).identity !== evidence.identity) return withWarnings(ask("context-changed"));
-      if (signal.aborted) return withWarnings(ask(active.cancelled ?? "deadline"));
-      if (pending.get(callKey!) !== call) return withWarnings(ask("call-ended"));
-      if (isUnsafe(callKey!)) return withWarnings(ask("call-ambiguous"));
-      if (snapshot(call.event).text !== before.text) return withWarnings(ask("call-changed"));
-      if (!outsideProject && (externalCwd || call.externalResources !== undefined) && outside(currentScratch())) {
-        return withWarnings(ask("scratch-changed"));
-      }
-      return withWarnings(outcome);
     } catch (error) {
       if (active.cancelled) return withWarnings(ask(active.cancelled));
       if (error instanceof Ineligible) return withWarnings(ask(error.message));
@@ -909,6 +999,7 @@ export async function setupPermissionReview(
           if (!isRecord(event) || typeof event.type !== "string") continue;
           const data = isRecord(event.data) ? event.data : undefined;
           const sessionID = typeof data?.sessionID === "string" ? data.sessionID : undefined;
+          if (data) history.event(event.type, data);
           // v2.0.20 schema permission.ts: ephemeral `permission.asked` {id, sessionID, action, resources, source}.
           if (event.type === "permission.asked") {
             const source = isRecord(data?.source) ? data.source : undefined;
@@ -944,7 +1035,7 @@ export async function setupPermissionReview(
             else displayRoots.delete(sessionID);
           }
           // An event the reviewer cannot attribute could concern any session.
-          cancelSession(sessionID, "session-event");
+          cancelSession(sessionID, "session-event", event.type);
         }
       } catch {
         // Reported below.
@@ -981,10 +1072,13 @@ export async function setupPermissionReview(
           if (call.externalResources !== null) {
             const previous = call.externalResources ?? [];
             const resources = evaluation.resources;
-            const scratch = currentScratch();
-            call.externalResources = scratch && resources.length > 0 && previous.length + resources.length <= MAX_RESOURCES &&
-              resources.every((resource) => typeof resource === "string" && resource.length <= MAX_COMMAND_CHARS && scratchResource(scratch, resource))
-              ? [...previous, ...resources] : null;
+            if (!resources.length || resources.length > MAX_RESOURCES ||
+                !resources.every((resource) => typeof resource === "string" && resource.length <= MAX_COMMAND_CHARS)) {
+              call.externalResources = null;
+            } else {
+              const all = new Set([...previous, ...resources]);
+              if (all.size !== previous.length) call.externalResources = all.size <= MAX_RESOURCES ? [...all] : null;
+            }
           }
         }
       }
@@ -1034,6 +1128,15 @@ export async function setupPermissionReview(
         rootSessionID = safeID(await lookupDisplayRoot(evaluation.sessionID)) ?? undefined;
       }
       const verdict = outcome.proposed ?? (outcome.allow ? "allow" : "ask");
+      const category = info.cancelledBy ? (info.cancelledBy.startsWith("session.inbox.") ? "user" : "session") :
+        ["target-changed", "call-changed", "scratch-changed"].includes(outcome.reason) ? "target" :
+        ["session-changed", "session-location"].includes(outcome.reason) ? "session" :
+        ["session-rejected", "context-rejected-turn"].includes(outcome.reason) && modelCalled ? "refusal" : undefined;
+      if (category) info.changes = [...new Set<ReviewChange>([...(info.changes ?? []), category])];
+      const details = {
+        ...(info.changes ? { changes: info.changes, retried: info.retried === true } : {}),
+        ...(info.related ? { related: true } : {}),
+      };
       say(`${mode}: ${outcome.allow ? "allow" : "ask"} ${action} (${outcome.reason})`);
       // Preserve a decision changed while review was pending.
       const stillAsk = evaluation.effect === "ask";
@@ -1041,6 +1144,8 @@ export async function setupPermissionReview(
       // Recorded first, so the notes below reflect this write.
       record({
         event: "review",
+        ...details,
+        ...(info.cancelledBy ? { cancelledBy: info.cancelledBy } : {}),
         action,
         proposed: verdict,
         applied: evaluation.effect,
@@ -1071,7 +1176,7 @@ export async function setupPermissionReview(
         callID: safeID(evaluation.source?.id),
       });
       statuses.publish({
-        ...identity, ...withRoot(), phase: "completed", modelCalled, elapsedMs: Math.max(0, dependencies.now() - started),
+        ...identity, ...withRoot(), ...details, phase: "completed", modelCalled, elapsedMs: Math.max(0, dependencies.now() - started),
         proposed: verdict, applied: evaluation.effect, reason: outcome.reason,
         eligible: info.eligible, screened: info.screen !== undefined,
         ...(outcome.scores ? { scores: outcome.scores } : {}),
@@ -1109,6 +1214,6 @@ export async function setupPermissionReview(
     guardVersion: GUARD_REVISION, hostVersion: safeVersion(ctx.app?.version), promptVersion: PROMPT_VERSION,
   });
   say(`${mode} with ${backend.model}, threshold ${threshold}; decision log: ${dependencies.logPath}`);
-  if (settings.logPayloads) say(`request and response bodies are logged to ${dependencies.payloadLogPath}`);
+  if (settings.logPayloads) say(`delivered user messages and review bodies are logged to ${dependencies.payloadLogPath}`);
   return () => { stop("unloaded"); statuses.dispose(); };
 }

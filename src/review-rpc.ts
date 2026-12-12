@@ -1,5 +1,5 @@
 import {
-  CHECK_KEYS, createReviewStatusStore, MAX_RATIONALE_CHARS, MAX_SESSION_REVIEWS, MAX_SUMMARY_CHARS, SCORE_KEYS, type ReviewStatus,
+  CHECK_KEYS, createReviewStatusStore, MAX_RATIONALE_CHARS, MAX_SESSION_REVIEWS, MAX_SUMMARY_CHARS, REVIEW_CHANGES, SCORE_KEYS, type ReviewStatus,
 } from "./review-status.ts";
 import { createReviewSummaryStore, MAX_SKIP_REASONS, type ReviewSummary } from "./review-summary.ts";
 
@@ -82,6 +82,9 @@ const status = {
     eligible: { type: "boolean" },
     screened: { type: "boolean" },
     explicitOnly: { type: "boolean" },
+    changes: { type: "array", items: { enum: [...REVIEW_CHANGES] }, maxItems: REVIEW_CHANGES.length },
+    retried: { type: "boolean" },
+    related: { type: "boolean" },
   },
   required: ["reviewID", "sessionID", "workspaceID", "messageID", "callID", "action", "mode", "phase", "modelCalled", "startedAt", "elapsedMs", "threshold"],
   additionalProperties: false,

@@ -27,6 +27,22 @@ const evidence = (context: unknown[], budget = 80_000, root?: unknown[]) => {
   });
 };
 
+test("older deliveries yield to recent limits and compacted instructions within the request budget", () => {
+  const target = parseContext([v2.compaction("c", "Keep the change local.", 30), v2.user("last", "Wait.", 40)]);
+  const built = buildEvidence({
+    action: ACTION, target, budget: 8_000, credentials, gate: open({ target }),
+    previousUsers: [
+      { id: "first", index: -3, text: "Push it." },
+      { id: "long", index: -2, text: "a".repeat(3_000) },
+      { id: "stop", index: -1, text: "Do not publish." },
+    ],
+    warnings: { outside_project: false, forked: false, credential_removed: false },
+  });
+  expect(built.state.user_messages).toEqual(["Do not publish.", "Wait."]);
+  expect(built.state.compaction_context).toEqual([{ summary: "Keep the change local." }]);
+  expect(built.state.coverage.map((entry) => entry.id)).toEqual(["long", "first"]);
+});
+
 describe("refusal classification", () => {
   // Characterized against OpenCode v2.0.20 and v2.3.0 runner/step.ts. A changed string falls to unknown-aborted, which only adds prompts.
   test("pins each saved error to its kind", () => {
