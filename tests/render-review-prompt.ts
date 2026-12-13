@@ -20,13 +20,15 @@ function pending(sessionID: string, sensitive_effect: number): PendingPermission
 }
 
 const [requests, setRequests] = createSignal<PendingPermission[]>([]);
+let failSync = false;
 let reconnect!: () => void;
 let render!: (props: { sessionID: string }) => unknown;
 const ctx = {
   data: {
     listen(fn) { reconnect = () => fn({ details: { type: "server.connected" } }); return () => {}; },
     session: { get: () => ({}), family: () => ["parent", "child"], permission: {
-      list: (id) => requests().filter((item) => item.sessionID === id), sync: async () => {},
+      list: (id) => requests().filter((item) => item.sessionID === id),
+      sync: async () => { if (failSync) throw new Error("sync failed"); },
     } },
   },
   ui: { slot(claim) { if (claim.append === "session.composer.top") render = claim.render; return () => {}; } },
@@ -53,6 +55,15 @@ try {
   reconnect();
   assert.equal(await frame([second, third]), "");
   assert.match(await frame([second]), /Warning · Secret Guard\s+Sensitive effect 55%/);
+  assert.match(await frame([second, third]), /Sensitive effect 55%/);
+  failSync = true;
+  reconnect();
+  failSync = false;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(await frame([second, third]), "");
+  assert.match(await frame([second]), /Warning · Secret Guard\s+Sensitive effect 55%/);
+  assert.equal(await frame([]), "");
+  assert.match(await frame([first]), /High risk · Secret Guard · subagent/);
   assert.equal(await frame([]), "");
 } finally {
   terminal.renderer.destroy();
