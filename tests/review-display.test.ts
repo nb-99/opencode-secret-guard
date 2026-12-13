@@ -162,8 +162,8 @@ describe("review RPC boundary", () => {
       anyOf: [{ type: "string", minLength: 1, maxLength: 80 }, { type: "null" }],
     });
     expect(Object.keys(JevRpc.events.review.schema.properties).sort()).toEqual([
-      "action", "applied", "callID", "changes", "consentUnverified", "contextWarnings", "elapsedMs", "eligible", "explains", "explanation", "explicitOnly", "messageID", "mode", "modelCalled",
-      "phase", "proposed", "reason", "related", "retried", "reviewID", "rootSessionID", "scores", "screened", "sessionID", "startedAt", "threshold", "toasts", "workspaceID",
+      "action", "applied", "callID", "changes", "consentUnverified", "contextWarnings", "elapsedMs", "eligible", "explains", "explanation", "explicitOnly", "judge", "messageID", "mode", "modelCalled",
+      "phase", "proposed", "pushWarning", "reason", "related", "retried", "reviewID", "rootSessionID", "scores", "screened", "sessionID", "startedAt", "threshold", "toasts", "workspaceID",
     ]);
     publisher.dispose();
   });
@@ -410,7 +410,7 @@ describe("review display boundary", () => {
     const ui = displayHarness();
     const checking = status();
     const evaluating = status({ phase: "evaluating", modelCalled: true, elapsedMs: 50 });
-    const done = completed({ scores: { ...reviewedScores }, contextWarnings: { compacted: true, outside_project: true } });
+    const done = completed({ reason: "model-confirmation-required", scores: { ...reviewedScores }, contextWarnings: { compacted: true, outside_project: true } });
     const updates: ReviewStatus[][] = [];
     ui.display.subscribe(() => { updates.push(ui.display.snapshot("session-1")); });
     ui.emit(checking);
@@ -427,10 +427,10 @@ describe("review display boundary", () => {
         message: "The reviewer is evaluating\nAuto mode · bash\nScores: pending",
       },
       {
-        title: "Permission review", sessionID: "session-1", variant: "warning", duration: 10_000,
+        title: "Confirmation needed · Secret Guard", sessionID: "session-1", variant: "warning", duration: 10_000,
         message: [
           "Manual approval required", "Auto mode · bash", "Proposed: ask · Applied: ask",
-          "Reason: confirmation-required", ...reviewedScoreLines, "Compacted context", "Outside-project access",
+          "Reason: model-confirmation-required", ...reviewedScoreLines, "Compacted context", "Outside-project access",
         ].join("\n"),
       },
     ]);
@@ -494,7 +494,7 @@ describe("review display boundary", () => {
       scores: { ...reviewedScores, confirmation_required: 0.02 },
     }));
     expect(ui.toasts[0]).toEqual({
-      title: "Permission review", sessionID: "session-1", variant: "warning", duration: 10_000,
+      title: "Would approve · Secret Guard", sessionID: "session-1", variant: "warning", duration: 10_000,
       message: [
         "Would approve; manual approval required", "Observe mode · bash", "Proposed: allow · Applied: ask",
         "Reason: model-approved", "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)", "Within scope: 95% (≥90%; pass)",
@@ -518,7 +518,7 @@ describe("review display boundary", () => {
     ui.display.dispose();
   });
 
-  test("a text-API explanation replaces the score rows in the toast", () => {
+  test("a text-API explanation stays out of the toast", () => {
     const ui = displayHarness();
     ui.emit(completed({
       proposed: "allow", applied: "allow", reason: "model-approved",
@@ -528,8 +528,7 @@ describe("review display boundary", () => {
     expect(ui.toasts[0]).toMatchObject({
       variant: "success",
       message: [
-        "Automatically approved", "Auto mode · bash", "Does: Runs the test suite.",
-        "Why: You asked to run the tests; it changes nothing.",
+          "Reviewer approved", "Auto mode · bash",
       ].join("\n"),
     });
     ui.display.dispose();
@@ -545,7 +544,7 @@ describe("review display boundary", () => {
     expect(ui.toasts.map((toast) => ({ message: toast.message, variant: toast.variant }))).toEqual([
       {
         message: [
-          "Automatically approved", "Auto mode · bash", "Proposed: allow · Applied: allow", "Reason: model-approved",
+          "Reviewer approved", "Auto mode · bash", "Proposed: allow · Applied: allow", "Reason: model-approved",
           "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)", "Within scope: 95% (≥90%; pass)",
           "Confirmation required: 2% (≤10%; pass)", "Sensitive effect: 5% (≤10%; pass)", "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
         ].join("\n"),
@@ -573,18 +572,11 @@ describe("review display boundary", () => {
         reason: "approval-cancelled", scores: passing,
       }));
     }
-    expect(ui.toasts.map((toast) => toast.message)).toEqual([
-      [
-        "Review scores passed; approval cancelled", "Auto mode · bash", "Proposed: allow · Applied: ask",
-        "Reason: approval-cancelled", "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)", "Within scope: 95% (≥90%; pass)",
-        "Confirmation required: 2% (≤10%; pass)", "Sensitive effect: 5% (≤10%; pass)", "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
-      ].join("\n"),
-      [
-        "Review scores passed; approval cancelled", "Observe mode · bash", "Proposed: allow · Applied: ask",
-        "Reason: approval-cancelled", "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)", "Within scope: 95% (≥90%; pass)",
-        "Confirmation required: 2% (≤10%; pass)", "Sensitive effect: 5% (≤10%; pass)", "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
-      ].join("\n"),
-    ]);
+    for (const toast of ui.toasts) {
+      expect(toast.title).toContain("Review unavailable");
+      expect(toast.message).toContain("Reason: approval-cancelled");
+      expect(toast.message).not.toContain("%");
+    }
     expect(ui.toasts.map((toast) => toast.variant)).toEqual(["warning", "warning"]);
     ui.display.dispose();
   });

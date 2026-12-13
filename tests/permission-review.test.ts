@@ -450,13 +450,13 @@ describe("observe", () => {
     expect(fake.counts.fetch).toBe(1);
     expect(fake.lines).toEqual(["observe: allow shell (model-approved)"]);
     expect(fake.lines.join("")).not.toContain("bun test");
-    expect((event as { message?: string }).message).toBe("secret-guard review: would allow (model-approved)");
+    expect((event as { message?: string }).message).toMatch(/^Would approve · All checks passed\. You decide\. · Judge: jev-1\.13-free · Secret Guard #[\da-f]{16}\nsecret-guard review: would allow \(model-approved\)$/);
   });
 
   test("appends its verdict to an existing prompt message", async () => {
     const fake = await started("observe");
     const event = await reviewed(fake, shellCall(), evaluation({ message: "Run tests?", agent: "plan" }));
-    expect((event as { message?: string }).message).toBe("Run tests?\nsecret-guard review: manual approval (agent-mismatch)");
+    expect((event as { message?: string }).message).toMatch(/^Review unavailable · The requesting agent changed · Secret Guard #[\da-f]{16}\nRun tests\?\nsecret-guard review: manual approval \(agent-mismatch\)$/);
   });
 
   test("ordinary requests carry no context warnings", async () => {
@@ -1688,7 +1688,7 @@ describe("lifecycle", () => {
       { name: "review", data: { ...identity, phase: "checking", modelCalled: false, elapsedMs: 0 } },
       { name: "review", data: { ...identity, phase: "evaluating", modelCalled: true } },
       { name: "review", data: {
-        ...identity, phase: "completed", modelCalled: true, proposed: "allow", applied: "allow", reason: "model-approved",
+        ...identity, phase: "completed", modelCalled: true, judge: "jev-1.13-free", proposed: "allow", applied: "allow", reason: "model-approved",
         scores: APPROVE, contextWarnings: { compacted: false, outside_project: false }, eligible: true, screened: false,
       } },
     ]);
@@ -2344,7 +2344,7 @@ describe("observability", () => {
     const fake = await started(mode, { connection: null });
     const event = await reviewed(fake, shellCall(), evaluation({ message: "Run tests?" }));
     expect((event as { message?: string }).message).toMatch(
-      /^Run tests\?\nsecret-guard review: manual approval \(auth-no-connection\): no active OpenCode Zen connection; connect/,
+      /^Review unavailable [^\n]+\nRun tests\?\nsecret-guard review: manual approval \(auth-no-connection\): no active OpenCode Zen connection; connect/,
     );
   });
 
@@ -2419,7 +2419,8 @@ describe("a failing decision log on the prompt", () => {
     const shown: any[] = [];
     return { shown, listen: createTuiListener({ toast: { show: (options) => shown.push(options) } }) };
   };
-  const asked = (message: unknown, id = "per_1") => ({ data: { id, sessionID: "ses_1", message } });
+  const asked = (message: unknown, id = "per_1") => ({ data: { id, sessionID: "ses_1", action: "shell",
+    source: { type: "tool", messageID: "msg_1", id: "call_1" }, message } });
 
   test("with an auth reason, both warnings show and the prompt stays", async () => {
     const log = failing();
@@ -2427,6 +2428,7 @@ describe("a failing decision log on the prompt", () => {
     const event = (await reviewed(fake)) as { effect: string; message?: string };
     expect(event.effect).toBe("ask");
     expect(event.message!.split("\n")).toEqual([
+      expect.stringMatching(/^Review unavailable · No active OpenCode Zen connection/),
       expect.stringMatching(/^secret-guard review: manual approval \(auth-no-connection\)/),
       "secret-guard log: unavailable",
     ]);
@@ -2628,10 +2630,11 @@ describe("payload log", () => {
     const observe = await started("observe", {}, { recordPayload: fail }, { logPayloads: true });
     const event = (await reviewed(observe)) as { effect: string; message?: string };
     expect(event.effect).toBe("ask");
-    expect(event.message!.split("\n")).toEqual([expect.stringMatching(/would allow/), "secret-guard log: payloads unavailable"]);
+    expect(event.message!.split("\n")).toEqual([expect.stringMatching(/^Would approve/), expect.stringMatching(/would allow/), "secret-guard log: payloads unavailable"]);
     expect(observe.lines.filter((line) => line.startsWith("payload log unavailable at /state/payloads.jsonl"))).toHaveLength(1);
     const shown: any[] = [];
-    createTuiListener({ toast: { show: (options) => shown.push(options) } })({ data: { id: "per_9", sessionID: "ses_1", message: event.message } });
+    createTuiListener({ toast: { show: (options) => shown.push(options) } })({ data: { id: "per_9", sessionID: "ses_1", action: "shell",
+      source: { type: "tool", messageID: "msg_1", id: "call_1" }, message: event.message } });
     expect(shown.map((toast) => toast.message)).toEqual([expect.stringMatching(/^The payload log/), expect.stringMatching(/^Observe mode/)]);
     expect(JSON.stringify([shown, observe.lines])).not.toMatch(/EACCES|secret\/path/);
   });
@@ -2816,6 +2819,17 @@ describe("TUI companion", () => {
     expect(shown[0].message).toBe("Observe mode: the reviewer would allow this request. You are still asked.");
   });
 
+  test("a mismatched tool cannot inherit a warning through the legacy observe suffix", async () => {
+    const message = await serverNote("observe", { fetch: async () => response(200, answerBody({ ...APPROVE, sensitive_effect: 0.99 })) });
+    const { shown, listen } = toasts();
+    const other = asked(message, "per_2");
+    other.data.source.id = "different";
+    listen(other);
+    expect(shown).toHaveLength(0);
+    listen(asked(message));
+    expect(shown).toMatchObject([{ title: "High risk · Secret Guard", variant: "error", message: "Sensitive effect 99% (max 10%)" }]);
+  });
+
   test("a repeated auth warning is quiet for a while, then returns", () => {
     const { shown, listen, advance } = toasts();
     const note = "secret-guard review: manual approval (auth-rejected): anything";
@@ -2863,14 +2877,16 @@ describe("TUI companion", () => {
   });
 });
 
-describe("observe score warnings", () => {
+describe("legacy observe score warnings", () => {
   const judged = (answers: Answers, mode: PermissionReviewMode = "observe", confidenceThreshold = 0.9) =>
     started(mode, { fetch: async () => response(200, answerBody(answers)) }, {}, { confidenceThreshold });
   const toasts = () => {
     const shown: any[] = [];
     return { shown, listen: createTuiListener({ toast: { show: (options) => shown.push(options) } }) };
   };
-  const asked = (message: unknown, id = "per_1") => ({ data: { id, sessionID: "ses_1", message } });
+  // Older servers send the diagnostic note alone, without a request-bound first line.
+  const asked = (message: unknown, id = "per_1") => ({ data: { id, sessionID: "ses_1",
+    message: typeof message === "string" ? message.split("\n").at(-1) : message } });
 
   test.each([
     ["model-confirmation-required", "confirmation", { ...APPROVE, confirmation_required: 0.28 }, "72%"],
@@ -2881,7 +2897,7 @@ describe("observe score warnings", () => {
     const fake = await judged(answers);
     const event = (await reviewed(fake)) as { effect: string; message?: string };
     expect(event.effect).toBe("ask");
-    expect(event.message).toMatch(new RegExp(`^secret-guard review: manual approval \\(${reason}\\); observe score=0\\.\\d+ threshold=0\\.9$`));
+    expect(event.message).toMatch(new RegExp(`\nsecret-guard review: manual approval \\(${reason}\\); observe score=0\\.\\d+ threshold=0\\.9$`));
     expect(fake.records.find((entry) => entry.event === "review")).toMatchObject({ reason, threshold: 0.9, score: expect.any(Number) });
     const { shown, listen } = toasts();
     listen(asked(event.message));
@@ -2907,7 +2923,7 @@ describe("observe score warnings", () => {
 
   test("a positive judgment keeps its informational toast", async () => {
     const event = (await reviewed(await judged(APPROVE))) as { message?: string };
-    expect(event.message).toBe("secret-guard review: would allow (model-approved)");
+    expect(event.message).toEndWith("\nsecret-guard review: would allow (model-approved)");
     const { shown, listen } = toasts();
     listen(asked(event.message));
     expect(shown.map((toast) => toast.variant)).toEqual(["info"]);
@@ -2916,7 +2932,8 @@ describe("observe score warnings", () => {
   test("auto mode carries no observe score and shows no toast", async () => {
     const event = (await reviewed(await judged({ ...APPROVE, sensitive_effect: 0.4 }, "auto"))) as { effect: string; message?: string };
     expect(event.effect).toBe("ask");
-    expect(event.message).toBe("secret-guard review: manual approval (model-sensitive-effect)");
+    expect(event.message).toStartWith("Warning · Sensitive effect 40% (max 10%)");
+    expect(event.message).toEndWith("\nsecret-guard review: manual approval (model-sensitive-effect)");
     const { shown, listen } = toasts();
     listen(asked(event.message));
     expect(shown).toEqual([]);
@@ -2970,11 +2987,19 @@ describe("observe score warnings", () => {
     expect(shown[1].message).toContain("Approval score: ≈90%; threshold: 90%.");
   });
 
+  test("the desktop note displays a decimal complement without subtraction noise", async () => {
+    const fake = await judged({ ...APPROVE, sensitive_effect: 0.55 });
+    const event = await reviewed(fake) as { message?: string };
+    expect(event.message).toContain("Sensitive effect 55% (max 10%)");
+    expect(event.message).toEndWith("; observe score=0.45 threshold=0.9");
+    expect(parseNote(event.message)?.observed).toEqual({ score: 0.45, threshold: 0.9 });
+  });
+
   test("a threshold just above one half reaches the toast unrounded", async () => {
     const fake = await judged({ ...APPROVE, within_scope: 0.49 }, "observe", 0.5000001);
     const event = (await reviewed(fake)) as { effect: string; message?: string };
     expect(event.effect).toBe("ask");
-    expect(event.message).toBe("secret-guard review: manual approval (model-out-of-scope); observe score=0.49 threshold=0.5000001");
+    expect(event.message).toEndWith("\nsecret-guard review: manual approval (model-out-of-scope); observe score=0.49 threshold=0.5000001");
     const { shown, listen } = toasts();
     listen(asked(event.message));
     expect(shown.map((toast) => toast.message)).toEqual([
@@ -3425,7 +3450,7 @@ describe("consent evidence and verification effects", () => {
     await request(fake, "git push");
     const { reviews, summary } = await fake.rpc.registrations[0]!.handlers.snapshot({ sessionID: "ses_1" });
     expect(reviews[0]!.reason).toBe("model-confirmation-required");
-    expect(failedChecks(reviews[0]!)).toEqual(["Authorization: explicit consent not verified", "Confirmation required 100% (need ≤10%)"]);
+    expect(failedChecks(reviews[0]!)).toEqual(["Authorization: explicit consent not verified", "Confirmation required 100% (max 10%)"]);
     expect(reviewLines(reviews[0]!).some((line) => line.includes("explicit consent not verified; fail"))).toBe(true);
     expect(summary?.passed).toMatchObject({ explicitly_authorized: 0, confirmation_required: 0 });
   });
@@ -3565,8 +3590,11 @@ describe("deterministic judge routing", () => {
       calls.push(input);
       return { text: answersJSON({ ...APPROVE, sensitive_effect: 0.99 }) };
     } }, {}, settings);
-    expect((await reviewed(fake, shellCall(command), evaluation({ resources: [command] }))).effect).toBe("ask");
+    const request = await reviewed(fake, shellCall(command), evaluation({ resources: [command] }));
+    expect(request.effect).toBe("ask");
     const selected = route === "routine" ? model : complexModel;
+    expect(request.message).toStartWith("High risk · Sensitive effect 99% (max 10%)");
+    expect(request.message).toContain(`Judge: ${selected.split("/")[1]}`);
     const id = route === "routine" ? "gpt-6-luna" : "claude-haiku-5.5";
     expect(calls).toEqual([expect.objectContaining({ model: { providerID: "github-copilot", id, variant: "low" } })]);
     expect(reviewRecord(fake)).toMatchObject({ route, model: selected, reason: "model-sensitive-effect" });
@@ -3583,12 +3611,19 @@ describe("deterministic judge routing", () => {
     git("update-ref", "refs/remotes/origin/main", "HEAD");
     git("remote", "set-head", "origin", "main");
     git("branch", "--set-upstream-to=origin/topic");
-    for (const [args, route] of [["origin HEAD", "routine"], ["--force origin HEAD", "git-target"],
-      ["--no-verify origin HEAD", "git-target"], ["origin HEAD:main", "git-target"]]) {
+    for (const [args, route, warning] of [["origin HEAD", "routine", "Confirmation needed"],
+      ["--force origin HEAD", "git-target", "High risk · Force push may discard"],
+      ["--force origin HEAD:main", "git-target", "High risk · Force push to the default branch"],
+      ["--delete origin topic", "git-target", "High risk · Deletes a remote ref"],
+      ["--no-verify origin HEAD", "git-target", "Confirmation needed"],
+      ["origin HEAD:main", "git-target", "Warning · Push destination differs"]]) {
       const fake = await started("auto", { text: async () => ({ text: answersJSON({ ...APPROVE, remote_effect: 1, named_by_user: 0 }) }) }, {}, settings);
       const command = `git push ${args}`;
       const call = { ...shellCall(), input: { command, workdir } };
-      expect((await reviewed(fake, call, evaluation({ resources: [command] }))).effect).toBe("ask");
+      const result = await reviewed(fake, call, evaluation({ resources: [command] }));
+      expect(result.effect).toBe("ask");
+      expect(result.message).toStartWith(warning);
+      expect(result.message).not.toContain("example.invalid");
       expect(reviewRecord(fake)).toMatchObject({ route, explicitOnly: true, reason: "model-remote-unnamed" });
     }
   });

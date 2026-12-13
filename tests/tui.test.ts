@@ -152,7 +152,7 @@ describe("supported TUI setup", () => {
         message: "The reviewer is evaluating\nAuto mode · bash\nScores: pending",
       },
       {
-        title: "Permission review", sessionID: "session-1", variant: "warning", duration: 10_000,
+        title: "Confirmation needed · Secret Guard", sessionID: "session-1", variant: "warning", duration: 10_000,
         message: completedMessage,
       },
     ]);
@@ -214,7 +214,7 @@ describe("supported TUI setup", () => {
     expect(ui.slots).toEqual([]);
     ui.emit(completed({ scores }));
     expect(ui.toasts).toEqual([loaderWarning, {
-      title: "Permission review", sessionID: "session-1", variant: "warning", duration: 10_000,
+      title: "Confirmation needed · Secret Guard", sessionID: "session-1", variant: "warning", duration: 10_000,
       message: completedMessage,
     }]);
     expect(ui.rpc).not.toHaveBeenCalled();
@@ -276,7 +276,7 @@ describe("supported TUI setup", () => {
     ui.permission("secret-guard review: manual approval (auth-no-connection)");
     ui.emit(done);
     expect(ui.toasts).toEqual([{
-      title: "Permission review", sessionID: "session-1", variant: "warning", duration: 10_000,
+      title: "Review unavailable · Secret Guard", sessionID: "session-1", variant: "warning", duration: 10_000,
       message: [
         "Review skipped; manual approval required", "Auto mode · bash", "Proposed: ask · Applied: ask",
         "Reason: auth-no-connection", "Scores: not evaluated",

@@ -1,5 +1,6 @@
 /** Per-session review totals and the sidebar layout built from them. */
 import { guidanceFor } from "./review-notes.ts";
+import { currentJudgment, historyExplanation, reviewPrompt } from "./review-prompt.ts";
 import {
   authorizationScore, changeText, CHECK_KEYS, failedChecks, formatPercent, MAX_REVIEW_STATUSES, negativeThreshold, parseReviewStatus,
   parseScores, positiveThreshold, SCORE_KEYS, scorePasses,
@@ -201,7 +202,7 @@ function clockTime(ms: number): string {
 function latestMeta(status: ReviewStatus): [string, Tone, string] {
   const outcome = reviewOutcome(status);
   if (outcome === "approved") return ["✓", "success", status.mode === "auto" ? "approved" : "would approve"];
-  if (outcome === "manual") return ["✗", "warning", "needs approval"];
+  if (outcome === "manual") return ["✗", "warning", "manual"];
   if (outcome === "skipped") return ["–", "muted", "skipped"];
   if (outcome === "failed") return ["!", "error", "failed"];
   return ["…", "info", status.phase];
@@ -218,8 +219,18 @@ function latestLines(status: ReviewStatus, clock: (ms: number) => string): Panel
       { text: clock(status.startedAt), tone: "muted" },
     ]),
   ]];
-  if (status.reason && status.reason !== "model-approved") lines.push([{ text: `  ${status.reason}`, tone: "muted" }]);
-  for (const check of failedChecks(status)) lines.push([{ text: `  ✗ ${check}`, tone: "warning" }]);
+  if (status.phase === "completed") {
+    const prompt = reviewPrompt(status);
+    if (status.judge || status.applied === "ask" || status.pushWarning) {
+      lines.push([{ text: `  ${prompt.label}${status.judge ? ` · ${status.judge}` : ""}`, tone: prompt.tone }]);
+    }
+    if (status.pushWarning) lines.push([{ text: `  ${prompt.lines[0]}`, tone: prompt.tone }]);
+    if (currentJudgment(status)) {
+      for (const check of failedChecks(status)) lines.push([{ text: `  ✗ ${check}`, tone: "warning" }]);
+      const explanation = historyExplanation(status);
+      if (explanation) lines.push([{ text: `  ${explanation}`, tone: "muted" }]);
+    } else if (status.reason) lines.push([{ text: `  ${status.reason}`, tone: "muted" }]);
+  }
   const change = changeText(status);
   if (change) lines.push([{ text: `  ${change}`, tone: "muted" }]);
   if (status.related) lines.push([{ text: "  related target", tone: "muted" }]);

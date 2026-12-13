@@ -2,6 +2,7 @@
 import { guidanceFor, hasLogUnavailableNote, hasPayloadLogUnavailableNote, parseNote } from "./review-notes.ts";
 import { createReviewDisplay, type ReviewDisplayContext } from "./review-display.ts";
 import type { ReviewPanelContext } from "./review-panel.ts";
+import { permissionReview, type PendingPermission } from "./review-prompt.ts";
 
 type ToastVariant = "info" | "success" | "warning" | "error";
 
@@ -81,6 +82,16 @@ export function createTuiListener(ui: TuiContext["ui"], now: () => number = Date
       if (payloadLogFailing) warn(PAYLOAD_LOG_KEY, PAYLOAD_LOG_WARNING);
       if (warningsOnly) return;
       if (!note) return;
+      const review = permissionReview(data as PendingPermission);
+      // A failed request binding must not fall through to the unbound legacy score suffix.
+      if (!review && typeof data.message === "string" && data.message.includes(" · Secret Guard #")) return;
+      const guidance = guidanceFor(note.reason);
+      // Keep the dedicated observe reminder and rate-limited remedies on older hosts.
+      if (review && review.label !== "Would approve" && !(review.label === "Review unavailable" && guidance)) {
+        ui.toast.show({ title: `${review.label} · Secret Guard`, message: review.lines.join("\n"),
+          variant: review.tone, duration: 8_000, sessionID });
+        return;
+      }
       if (note.proposal === "would allow") {
         ui.toast.show({ title: TITLE, message: "Observe mode: the reviewer would allow this request. You are still asked.", variant: "info", duration: 4_000, sessionID });
         return;
@@ -98,7 +109,6 @@ export function createTuiListener(ui: TuiContext["ui"], now: () => number = Date
         });
         return;
       }
-      const guidance = guidanceFor(note.reason);
       // Other reasons are ordinary prompts and stay quiet; the log has them.
       if (guidance) warn(note.reason, `Manual approval required: ${guidance}`);
     } catch {

@@ -1,34 +1,32 @@
 import { JevRpc } from "./review-rpc.ts";
-import { createReviewStatusStore, MAX_REVIEW_STATUSES, MAX_SESSION_REVIEWS, parseReviewStatus, reviewLines, statusForSession, wantsToast, type ReviewAvailability, type ReviewStatus } from "./review-status.ts";
+import { matchesReview, reviewPrompt, type PendingPermission } from "./review-prompt.ts";
+import { createReviewStatusStore, MAX_REVIEW_STATUSES, parseReviewStatus, reviewLines, statusForSession, wantsToast, type ReviewAvailability, type ReviewStatus } from "./review-status.ts";
+import { readReviewSnapshot, type ReviewClient } from "./review-snapshot.ts";
 import { parseReviewSummary, type ReviewSummary } from "./review-summary.ts";
 
 type Location = { directory: string; workspaceID?: string };
 export interface ReviewDisplayContext {
   readonly location?: Location;
   readonly data: {
+    session?: {
+      get(id: string): { parentID?: string } | undefined;
+      family(id: string): string[];
+      permission: { list(id: string): PendingPermission[] | undefined; sync(id: string): Promise<void> };
+    };
     location?: { default(): Location };
     listen(listener: (event: { details: { type: string; location?: { directory: string }; data?: unknown } }) => void): () => void;
   };
-  readonly client: {
-    rpc(definition: typeof JevRpc): {
-      snapshot(input: { sessionID: string }, options: { location: Location; signal: AbortSignal }): Promise<unknown>;
-    };
-  };
+  readonly client: ReviewClient;
   readonly ui: {
     readonly toast: { show(options: {
-      title: string; message: string; variant: "info" | "success" | "warning"; duration: number; sessionID: string;
+      title: string; message: string; variant: "info" | "success" | "warning" | "error"; duration: number; sessionID: string;
     }): void };
   };
 }
 
-const record = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 /** Fixed codes only: host error messages never reach the display. */
 export type RefreshResult = NonNullable<ReviewAvailability>;
 const failed = (code: string): RefreshResult => ({ ok: false, code });
-const rpcErrorCode = (error: unknown) =>
-  record(error) && typeof error.type === "string" && /^rpc\.[a-z_]{1,40}$/.test(error.type) ? error.type : "error";
 
 /** Live updates notify. Snapshots only restore the display, without replaying old notifications. */
 export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs = 4_000) {
@@ -46,6 +44,26 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
   };
   const listeners = new Set<(sessionID?: string) => void>();
   const reconnectListeners = new Set<() => void>();
+  const visible = new Set<PendingPermission>();
+  const deferred = new Set<ReturnType<typeof setTimeout>>();
+  const clearNotices = () => {
+    visible.clear();
+    for (const timer of deferred) clearTimeout(timer);
+    deferred.clear();
+  };
+  const notify = (status: ReviewStatus) => {
+    try {
+      if ([...visible].some((request) => matchesReview(request, status))) return;
+      const prompt = status.phase === "completed" && (status.applied === "ask" || status.pushWarning) ? reviewPrompt(status) : undefined;
+      ctx.ui.toast.show({
+        title: prompt ? `${prompt.label} · Secret Guard` : "Permission review",
+        message: [...(status.pushWarning && prompt ? [prompt.lines[0]] : []), ...reviewLines(status)].join("\n"),
+        variant: prompt?.tone === "error" ? "error" : status.phase !== "completed" ? "info" : status.applied === "allow" ? "success" : "warning",
+        duration: status.phase === "completed" ? 10_000 : 4_000,
+        sessionID: status.rootSessionID ?? status.sessionID,
+      });
+    } catch { /* Display only. */ }
+  };
   const requests = new Set<{ controller: AbortController; sessionID: string; live: ReturnType<typeof createReviewStatusStore> }>();
   let disposed = false;
   const location = () => ctx.location ?? ctx.data.location?.default();
@@ -58,6 +76,7 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
   const stop = ctx.data.listen(({ details: event }) => {
     if (disposed) return;
     if (event.type === "server.connected") {
+      clearNotices();
       for (const request of requests) request.controller.abort();
       store.clear();
       summaries.clear();
@@ -88,17 +107,16 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
     }
     // Snapshots cannot consume a live phase's notification.
     if (!notified.update(status) || !wantsToast(status)) return;
-    try {
-      ctx.ui.toast.show({
-        title: "Permission review",
-        message: reviewLines(status).join("\n"),
-        variant: status.phase !== "completed" ? "info" : status.applied === "allow" ? "success" : "warning",
-        duration: status.phase === "completed" ? 10_000 : 4_000,
-        sessionID: status.rootSessionID ?? status.sessionID,
-      });
-    } catch { /* Display only. */ }
+    // The server emits completion before OpenCode publishes permission.asked. Give the mounted slot one turn to render.
+    if (!ctx.data.session?.permission || status.phase !== "completed" || status.applied !== "ask") return notify(status);
+    const timer = setTimeout(() => { deferred.delete(timer); notify(status); }, 150);
+    deferred.add(timer);
   });
   return {
+    showing(request: PendingPermission) {
+      visible.add(request);
+      return () => { visible.delete(request); };
+    },
     snapshot(sessionID: string): ReviewStatus[] { return store.snapshot(sessionID); },
     summary(sessionID: string): ReviewSummary | undefined {
       const summary = summaries.get(sessionID);
@@ -111,42 +129,15 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
       const controller = new AbortController();
       const request = { controller, sessionID, live: createReviewStatusStore() };
       requests.add(request);
-      let timedOut = false;
-      const timer = setTimeout(() => { timedOut = true; controller.abort(); }, refreshTimeoutMs);
-      const interrupted = new Promise<never>((_, reject) => {
-        controller.signal.addEventListener("abort", () => reject(new Error("review-status-unavailable")), { once: true });
-      });
-      try {
-        const result = await Promise.race([
-          ctx.client.rpc(JevRpc).snapshot({ sessionID }, { location: current, signal: controller.signal }), interrupted,
-        ]);
-        if (disposed) return failed("disposed");
-        if (!record(result) || !Array.isArray(result.reviews) || result.reviews.length > MAX_SESSION_REVIEWS) return failed("invalid-response");
-        const statuses: ReviewStatus[] = [];
-        for (const value of result.reviews) {
-          if (!record(value) || typeof value.sessionID !== "string") return failed("invalid-response");
-          if (value.sessionID !== sessionID && value.rootSessionID !== sessionID) continue;
-          const status = parseReviewStatus(value);
-          if (!status) return failed("invalid-response");
-          if (status.workspaceID !== (current.workspaceID ?? null)) return failed("invalid-response");
-          statuses.push(status);
-        }
-        let summary: ReviewSummary | undefined;
-        if (result.summary !== undefined) {
-          summary = parseReviewSummary(result.summary);
-          if (!summary || summary.sessionID !== sessionID || summary.workspaceID !== (current.workspaceID ?? null)) {
-            return failed("invalid-response");
-          }
-        }
-        if (summary) keepSummary(summary);
-        store.reconcile(sessionID, [...statuses, ...request.live.snapshot(sessionID)]);
-        changed(sessionID);
-        return { ok: true };
-      } catch (error) {
-        if (timedOut) return failed("timeout");
-        return failed(controller.signal.aborted ? "cancelled" : rpcErrorCode(error));
-      }
-      finally { clearTimeout(timer); requests.delete(request); }
+      const result = await readReviewSnapshot(ctx.client, sessionID, current, controller, refreshTimeoutMs);
+      requests.delete(request);
+      if (!result.ok) return result;
+      if (disposed) return failed("disposed");
+      if (controller.signal.aborted) return failed("cancelled");
+      if (result.summary) keepSummary(result.summary);
+      store.reconcile(sessionID, [...result.reviews, ...request.live.snapshot(sessionID)]);
+      changed(sessionID);
+      return { ok: true };
     },
     subscribe(listener: (sessionID?: string) => void): () => void {
       listeners.add(listener);
@@ -158,6 +149,7 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
     },
     dispose() {
       disposed = true;
+      clearNotices();
       for (const request of requests) request.controller.abort();
       requests.clear();
       stop();

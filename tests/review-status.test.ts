@@ -552,9 +552,9 @@ describe("reviewHeading and reviewLines", () => {
       "Sensitive effect: 5% (≤10%; pass)",
       "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
     ]);
-    expect(reviewHeading(approved)).toBe("Automatically approved");
+    expect(reviewHeading(approved)).toBe("Reviewer approved");
     expect(reviewLines(approved)).toEqual([
-      "Automatically approved",
+      "Reviewer approved",
       "Auto mode · bash",
       "Proposed: allow · Applied: allow",
       "Reason: model-approved",
@@ -579,7 +579,7 @@ describe("reviewHeading and reviewLines", () => {
   test("does not present a cancelled passing judgment as an observe approval", () => {
     const cancelled = completed({ mode: "observe", proposed: "allow", applied: "ask", reason: "context-changed", scores: scores({ confirmation_required: 0.02 }) });
     expect(reviewHeading(cancelled)).toBe("Review scores passed; approval cancelled");
-    expect(reviewLines(cancelled)).toContain("Proposed: allow · Applied: ask");
+    expect(reviewLines(cancelled).join(" ")).not.toContain("%");
     expect(reviewLines(cancelled)).toContain("Reason: context-changed");
     expect(reviewHeading(completed({ mode: "observe", proposed: "ask", applied: "allow", reason: "model-not-authorized", scores: scores() }))).toBe("Permission allowed; observe mode did not apply approval");
   });
@@ -590,15 +590,13 @@ describe("reviewHeading and reviewLines", () => {
     );
   });
 
-  test("shows the model's explanation instead of the decision fields and score rows", () => {
+  test("shows only failed checks instead of model prose in notifications", () => {
     const explanation = { summary: "Force-pushes main to origin.", rationale: "You said to ask before any push." };
     const input = completed({ reason: "model-confirmation-required", scores: scores(), explanation, contextWarnings: { compacted: true, outside_project: false } });
     expect(reviewLines(input)).toEqual([
       "Manual approval required",
       "Auto mode · bash",
-      "Does: Force-pushes main to origin.",
-      "Why: You said to ask before any push.",
-      "Failed: Confirmation required 22% (need ≤10%)",
+      "Failed: Confirmation required 22% (max 10%)",
       "Compacted context",
     ]);
   });
@@ -618,13 +616,13 @@ describe("reviewHeading and reviewLines", () => {
 
   test("lists each failed check with its value and effective limit", () => {
     expect(failedChecks(completed({ scores: scores({ explicitly_authorized: 0.4, within_scope: 0.62, remote_effect: 0.5, named_by_user: 0.3 }) }))).toEqual([
-      "Authorization: explicit 40% (need ≥90%)",
-      "Within scope 62% (need ≥90%)",
-      "Confirmation required 22% (need ≤10%)",
-      "Remote effect 50% (need ≤10% or named ≥90%; named 30%)",
+      "Explicit consent 40% (need 90%)",
+      "Within scope 62% (need 90%)",
+      "Confirmation required 22% (max 10%)",
+      "Remote effect 50% (max 10%) or named target 30% (need 90%)",
     ]);
     expect(failedChecks(completed({ scores: scores({ explicitly_authorized: 0.4, confirmation_required: 0 }) })))
-      .toEqual(["Authorization: best 40% (need one ≥90%)"]);
+      .toEqual(["Authorization 40% (need 90%)"]);
     expect(failedChecks(completed({}))).toEqual([]);
   });
 
@@ -634,8 +632,6 @@ describe("reviewHeading and reviewLines", () => {
     expect(reviewLines(completed({ proposed: "allow", reason: "context-changed", scores: passing, explanation }))).toEqual([
       "Review scores passed; approval cancelled",
       "Auto mode · bash",
-      "Does: Runs the tests.",
-      "Why: You asked for a local test run.",
       "Reason: context-changed",
     ]);
     expect(reviewLines(completed({ proposed: "allow", reason: "deadline", scores: passing, explanation })).slice(-2)).toEqual([

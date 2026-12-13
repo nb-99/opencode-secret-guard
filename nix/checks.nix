@@ -411,6 +411,8 @@ in
     test -f ${package}/lib/bubblewrap.ts
     test -f ${package}/lib/access-plan.ts
     test -f ${package}/lib/tui.ts
+    test -f ${package}/lib/gui.ts
+    test -f ${package}/lib/gui-experimental.cjs
     test -f ${package}/lib/review-panel.ts
     test -f ${package}/lib/review-display.ts
     test -f ${package}/lib/review-rpc.ts
@@ -439,6 +441,35 @@ in
       if (tui.id !== "opencode-secret-guard.tui" || typeof tui.setup !== "function") {
         throw new Error("lib/tui.ts must default-export { id, setup }");
       }
+      // OpenCode 2.5.1+ Desktop evaluates <plugin directory>/gui-experimental.cjs in both main and window processes.
+      const guiCode = await Bun.file("${package}/lib/gui-experimental.cjs").text();
+      const evalGui = (req) => {
+        const mod = { exports: {} };
+        new Function("require", "module", "exports", guiCode)(req, mod, mod.exports);
+        return "default" in mod.exports ? mod.exports.default : mod.exports;
+      };
+      const mainGui = evalGui((name) => {
+        throw new Error("gui-experimental.cjs must not require at module scope: " + name);
+      });
+      if (!mainGui || typeof mainGui.setup !== "function") {
+        throw new Error("lib/gui-experimental.cjs must default-export { setup }");
+      }
+      const tokens = { ComposerPill: Symbol("ComposerPill"), Panel: Symbol("Panel"), Style: Symbol("Style") };
+      const registered = [];
+      const windowGui = evalGui((name) => {
+        if (name === "@opencode/plugin/gui") return tokens;
+        if (name === "solid-js") return { createComponent: () => null, createEffect: () => {}, createSignal: (v) => [() => v, () => v], onCleanup: () => {} };
+        if (name === "solid-js/web") return { Dynamic: () => null };
+        throw new Error("gui-experimental.cjs required unshared module: " + name);
+      });
+      const stopGui = windowGui.setup({
+        id: "opencode-secret-guard",
+        add: (registry) => { registered.push(registry); return () => {}; },
+      });
+      if (!registered.includes(tokens.ComposerPill) || !registered.includes(tokens.Panel)) {
+        throw new Error("lib/gui-experimental.cjs did not register ComposerPill and Panel");
+      }
+      if (typeof stopGui === "function") stopGui();
       const { expectedShell } = await import("${package}/lib/shell.ts");
       const expected = expectedShell("${package}/lib");
       if (expected !== "${package}/bin/opencode-secret-guard") {

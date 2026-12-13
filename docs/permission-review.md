@@ -112,19 +112,85 @@ reads the policy at startup, so restart OpenCode after a change.
 | `observe` | Each `ask` is logged and noted; eligible `shell`-tool asks (`shell` and `external_directory`) are sent to the review model. You still decide. |
 | `auto`    | A request that meets every approval condition is allowed once; otherwise asked.   |
 
-When review leaves a prompt in place, in `observe` and in `auto`, the
-reviewer appends one line to the permission request's message, after any
-message already there:
+### Permission warnings
+
+When the reviewer leaves a request pending, read the first line before deciding.
+It shows the strongest warning, any verified Git push risk, failed checks with
+their effective limits and the selected judge when available. For example:
+
+```text
+High risk · Force push to the default branch may discard commits. · Sensitive effect 98% (max 10%) · Explicit consent 24% (need 80%)
+Confirmation needed · Explicit consent 72% (need 80%)
+```
+
+The reviewer uses existing evidence and scores. A low approval score alone
+does not mean an action is dangerous. The labels do not change approval rules.
+
+| Label | Meaning |
+| --- | --- |
+| High risk | Sensitive effect is at least `confidenceThreshold`, or Git evidence shows a force push or remote deletion. |
+| Warning | Sensitive effect exceeds `1 - confidenceThreshold`, or the push destination differs from the tracked upstream. |
+| Confirmation needed | Authorization, scope, confirmation or naming the remote target needs attention. |
+| Review unavailable | The review was skipped, failed, timed out or lost its supporting evidence. The prompt omits invalidated scores. Verified Git warnings can still appear. |
+| Would approve | The checks passed in `observe`. You still decide. |
+
+The first line ends with a short reference to the review and its tool call.
+The reviewer preserves any existing message and appends a machine-readable note:
 `secret-guard review: would allow (<reason>)` (`observe` only) or
 `secret-guard review: manual approval (<reason>)`, followed by a remedy for
 reasons you can act on, such as a missing OpenCode Zen connection. An
 approval in `auto` adds no message. Negative model judgments in `observe`
 also carry the score suffix described below.
 
-OpenCode 2.5.1 shows the message in the [desktop approval dock](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/app/src/session/requests/session-permission-dock.tsx#L79-L86).
-The [terminal prompt](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/tui/src/routes/session/permission.tsx)
-does not display it. The note is a text convention, not an authenticated claim: another
-plugin you run could write the same text.
+The reference and note are display conventions, not authentication. Another
+plugin you run could write the same text. OpenCode can also require approval
+after the reviewer returns `allow`. A reviewer approval describes the hook's
+decision. Answer any native prompt that remains.
+
+On OpenCode 2.5.1:
+
+- **Terminal:** The plugin reads the pending permission from OpenCode and adds
+  the warning above the prompt in [`session.composer.top`](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/tui/src/routes/session/index.tsx#L1825-L1856), even with the sidebar closed.
+  It follows the pinned request across overlapping asks, including subagents.
+  If several requests arrive together or remain after switching sessions or
+  reconnecting, the plugin hides the section until it can identify the active
+  request. Live toasts remain available. Replies on any
+  client remove the request. The [native prompt](https://github.com/anomalyco/opencode/issues/67437)
+  currently omits the message. Recheck the slot if [#60907](https://github.com/anomalyco/opencode/pull/60907) lands.
+- **Desktop and web:** The [native approval dock](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/app/src/session/requests/session-permission-dock.tsx#L79-L86)
+  shows the request message. For the [experimental desktop plugin](https://opencode.ai/docs/build/plugins/gui),
+  list the package's `lib` directory in the desktop server's global
+  `opencode.json(c)`. Expand the colored composer pill for the checks and
+  judge. With multiple pending requests the pill shows
+  labels without scores. Open **Guard Review** from the session panel menu
+  for totals and up to four recent reviews. Select **Refresh** to update them.
+  Mini omits the message and has no supported permission slot.
+- **iOS:** The tested iPhone app showed only the command before approval.
+  Use the TUI or desktop app to see the review before deciding.
+
+### iPhone verification
+
+On December 13, 2026, we tested two harmless shell requests from an iPhone
+against OpenCode server 2.5.1 on macOS. The iPhone app version was not recorded.
+The short review said **Warning** (55% sensitive effect). The longer review
+said **High risk** (98%) and listed five failed checks. Neither review appeared
+in the approval dialog. Both requests produced only a "New activity" alert
+after approval. There was no pending notification, so we could not check
+truncation or approval actions.
+
+The app used [opencode-mobile-notifications 0.1.2](https://www.npmjs.com/package/opencode-mobile-notifications/v/0.1.2)
+with notification generation off. This plugin sends completion alerts and
+custom messages. It does not send pending permission requests. The test server
+had no devices registered for OpenCode's separate native push service.
+
+For clients that register for native push, OpenCode [copies the request message](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/push/watcher.ts#L220-L242)
+into the permission notification. When the experimental hook matches the
+review, it sets the body and `data.message` to a summary of up to 180 characters.
+The summary excludes commands and model prose. OpenCode still supplies the
+resources and reply actions. If the summary omits a check or another note,
+the hook marks it as truncated so the phone can fetch the full request before
+approval. [Payload limits](https://github.com/anomalyco/opencode/blob/v2.5.1/specs/v2/push.md#size)
+can shorten the message further. We verified this hook in tests only.
 
 ### TUI sidebar and notifications
 
@@ -155,6 +221,7 @@ Sensitive     ──────────   4%  8/9
 Remote        ━━────────  22%  9/9
 
 Latest – shell · skipped · 14:04
+  Review unavailable
   context-rejected-turn
 ```
 
@@ -206,14 +273,15 @@ The plugin does not bundle a separate UI runtime.
 
 #### Live phase notifications
 
-With `toasts` `all`, the default, every unique live phase update produces a
-toast, in both `auto` and `observe`:
+With `toasts` `all`, the default, each live phase can produce a toast in
+both modes. If the composer already shows the matching review, the TUI
+suppresses its completion toast.
 
 | Phase | Meaning | Toast |
 | ----- | ------- | ----- |
 | `checking` | Review started; eligibility checks run before a model call. | Informational. |
 | `evaluating` | The reviewer starts the model request. Skipped reviews do not reach this phase. | Informational. |
-| `completed` | Review ended, including approvals, negative judgments, skipped requests and failures. | Success for applied `allow`; warning otherwise. |
+| `completed` | Review ended, including approvals, negative judgments, skipped requests and failures. | Error for high risk, otherwise success for applied `allow` or warning. |
 
 Duplicate or older live phase updates do not produce another toast.
 Automatic approvals and negative `auto` judgments therefore have notifications,
@@ -229,8 +297,8 @@ automatic approval review, which shows progress in its status line and
 reports approvals silently. Every status carries the setting, so the TUI
 applies it without reading the policy.
 
-When the model returns a valid judgment, the phase toast shows one row per
-check. Each row shows its threshold, comparison direction and pass/fail result:
+For a valid judgment, the full toast shows a row per check. Each row shows
+its threshold, comparison direction and pass/fail result:
 
 - Authorization and scope must each be at least `confidenceThreshold`.
 - Confirmation and sensitive effect must each be at most `1 - confidenceThreshold`.
@@ -243,31 +311,19 @@ The display does not replace the [per-answer approval rules](#how-a-request-is-a
 It does not invent missing scores. It shows `not evaluated` before a model call,
 `pending` during evaluation, and `unavailable` after a call without a valid judgment.
 
-With the `text` API, the model also writes a short `summary` of what the action
-does and a `rationale` for why it should or should not run without asking you.
-When both are present, the completion toast shows them as `Does:` and `Why:`
-lines, right after the mode line. Only failed checks follow, with their scores and limits.
-A `Reason:` line remains only when code overruled the model's verdict, for
-example `context-changed` or `deadline`; `model-*` reasons are left out:
+When a `text` response includes a valid explanation, the toast shows only the
+failed checks and their limits. It omits the model's prose, which can repeat
+private content. For example:
 
 ```text
 Manual approval required
 Auto mode · shell
-Does: Force-pushes local main to origin.
-Why: You asked to confirm before any push.
-Failed: Confirmation required 99% (need ≤10%)
+Failed: Confirmation required 99% (max 10%)
 ```
 
-This follows Codex's automatic approval review, which shows the verdict and one
-concise rationale sentence.
-
-The explanation is display-only. Code checks the scores and consent evidence.
-The sidebar and decision log show the scores. The text is the model's own claim
-and is not verified. The plugin flattens it to one line, replaces control,
-format, private-use and unassigned characters with spaces, and cuts it with `…`
-at 100 characters for the summary and 140 for the rationale. These limits keep
-plain text within a few lines of OpenCode's 60-column toast; wide characters
-take more space.
+The review history shows the model's explanation for context. The plugin
+limits the summary to 100 characters and the rationale to 140 characters.
+Approval depends on the scores and consent evidence, not the explanation.
 An explanation that is missing, blank, not text or credential-like is dropped,
 and the toast shows the score rows. Other APIs return no explanation.
 With the `text` API, every status also carries `explains: true`. Its toasts
@@ -342,7 +398,9 @@ keys, host error text or model response bodies. They use identifiers, fixed code
 validated scores and context-warning flags. Status follows the same rule, with
 one exception: the `text` API's bounded `explanation`. That model-written text
 can repeat parts of the command or its paths. It stays in the server's memory,
-the RPC events and snapshots, and the toast; it is never written to the decision log.
+the RPC events and snapshots. The TUI sidebar and desktop history show the
+judge's explanation for valid judgments. It stays out of the decision log,
+permission messages and notifications.
 With `logPayloads: true`, the payload log also keeps it as part of the response body.
 Neither display recovery nor raw score
 logging requires `logPayloads: true` or reads the private payload log.
@@ -358,9 +416,10 @@ and no fallback notification. It has no persistent review section or snapshot re
 With review `off`, the reviewer emits no status or notes. Another trusted plugin
 can still write matching notes, because the note format is not authenticated.
 
-The fallback shows proposed approvals in `observe` once per request.
+The fallback shows the request's warning once per request in either mode.
 It reads no status, so it ignores the `toasts` setting.
-For negative `observe` judgments, it names the first failed check and displays
+For older notes without a warning line, it reports proposed approvals in `observe`.
+For negative `observe` judgments in those notes, it names the first failed check and displays
 the weakest score and threshold. The score is
 `min(authorization, within_scope, 1 - confirmation_required, 1 - sensitive_effect, max(1 - remote_effect, named_by_user))`,
 where `authorization` is the highest of `explicitly_authorized`, `read_only` and
@@ -368,7 +427,7 @@ where `authorization` is the highest of `explicitly_authorized`, `read_only` and
 effect or marked `explicitOnly`.
 It may describe a different answer than the first failed check.
 The note carries unrounded values, for example `; observe score=0.72 threshold=0.9`.
-Negative `auto` judgments have no scored fallback toast.
+Older `auto` notes have no scored fallback toast.
 
 Fallback credential/remedy warnings use fixed text, at most once per reason every
 10 minutes. See [Credential reasons](#credential-reasons). Remedies also cover
@@ -385,8 +444,6 @@ Review status notifications do not close that warning gap.
 
 Startup and unavailability notices go to the decision log and stderr.
 After the server event stream ends, later prompts carry `events-unavailable`.
-The inspected V2.0.20 desktop source offers server plugins no notification API;
-these TUI slots and toasts do not add a desktop review display.
 
 Headless native panel rendering, reactive updates and cleanup have been verified.
 This does not verify live OpenCode RPC, reconnection or TUI presentation.
@@ -676,7 +733,7 @@ The `opencode` and `endpoint` blocks also select an `api`.
     Jev returns, `{"answers": {"<question>": {"type": "noul", "noul": <probability>}}}`,
     with no other text. Other replies fail closed with `response-json` or `response-shape`.
     The plugin also asks for `summary` and `rationale` strings for the
-    [toast](#live-phase-notifications), plus `consent_message` and `consent_quote`
+    review history, plus `consent_message` and `consent_quote`
     for [explicit consent](#how-a-request-is-approved). A missing citation
     rules out explicit consent. A missing explanation does not affect approval.
   - With `api` `decisions`, the server must provide the OpenAI Decisions API

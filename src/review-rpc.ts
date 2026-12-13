@@ -1,5 +1,5 @@
 import {
-  CHECK_KEYS, createReviewStatusStore, MAX_RATIONALE_CHARS, MAX_SESSION_REVIEWS, MAX_SUMMARY_CHARS, REVIEW_CHANGES, SCORE_KEYS, type ReviewStatus,
+  CHECK_KEYS, createReviewStatusStore, MAX_RATIONALE_CHARS, MAX_SESSION_REVIEWS, MAX_SUMMARY_CHARS, PUSH_WARNINGS, REVIEW_CHANGES, SCORE_KEYS, type ReviewStatus,
 } from "./review-status.ts";
 import { createReviewSummaryStore, MAX_SKIP_REASONS, type ReviewSummary } from "./review-summary.ts";
 
@@ -57,6 +57,8 @@ const status = {
     mode,
     phase: { enum: ["checking", "evaluating", "completed"] },
     modelCalled: { type: "boolean" },
+    judge: { type: "string", minLength: 1, maxLength: 48 },
+    pushWarning: { enum: [...PUSH_WARNINGS] },
     startedAt: { type: "number", minimum: 0 },
     elapsedMs: { type: "number", minimum: 0 },
     threshold,
@@ -151,6 +153,7 @@ export async function setupReviewStatus(ctx: ReviewRpcContext) {
     }
   })();
   return {
+    match: store.match,
     publish(value: ReviewStatus) {
       if (disposed) return;
       const data = store.update(value);
