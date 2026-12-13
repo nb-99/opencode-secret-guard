@@ -1,0 +1,360 @@
+<!doctype html>
+<!--
+  PROTOTYPE, throwaway. Proposed Guard review UI for the OpenCode desktop app (GUI plugin):
+  composer pill with a rich popover, focus highlight on the native permission dock, and the
+  Guard side panel. Colours come from the theme's CSS variables (catppuccin values stubbed here);
+  the orange tier is color-mix(in oklch, danger, warning).
+  Open the file in a browser. Keys: ← → state · d light/dark · p popover
+-->
+<html lang="en">
+<meta charset="utf-8" />
+<title>Guard review · desktop prototype</title>
+<style>
+  /* ---- stand-in for the host theme (catppuccin) -------------------------------------- */
+  :root, [data-scheme="dark"] {
+    --v2-background-bg-base: #1e1e2e; --v2-background-bg-layer-01: #181825; --v2-background-bg-layer-02: #11111b;
+    --v2-background-bg-deep: #11111b; --v2-text-text-base: #cdd6f4; --v2-text-text-muted: #a6adc8; --v2-text-text-faint: #6c7086;
+    --v2-border-border-base: #313244; --v2-border-border-muted: #262637; --v2-text-text-accent: #b4befe;
+    --v2-state-fg-danger: #f38ba8; --v2-state-fg-warning: #f9e2af; --v2-state-fg-success: #a6e3a1; --v2-state-fg-info: #89dceb;
+    --v2-elevation-raised: 0 0 0 .5px #ffffff14, 0 1px 2px #0006; --v2-elevation-floating: 0 0 0 .5px #ffffff1a, 0 12px 32px #000a;
+    --v2-font-family-code: "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+    color-scheme: dark;
+  }
+  [data-scheme="light"] {
+    --v2-background-bg-base: #eff1f5; --v2-background-bg-layer-01: #e6e9ef; --v2-background-bg-layer-02: #dce0e8;
+    --v2-background-bg-deep: #dce0e8; --v2-text-text-base: #4c4f69; --v2-text-text-muted: #6c6f85; --v2-text-text-faint: #9ca0b0;
+    --v2-border-border-base: #ccd0da; --v2-border-border-muted: #dce0e8; --v2-text-text-accent: #7287fd;
+    --v2-state-fg-danger: #d20f39; --v2-state-fg-warning: #df8e1d; --v2-state-fg-success: #40a02b; --v2-state-fg-info: #04a5e5;
+    --v2-elevation-raised: 0 0 0 .5px #0000001a, 0 1px 2px #0000001a; --v2-elevation-floating: 0 0 0 .5px #0000001a, 0 12px 32px #0003;
+    color-scheme: light;
+  }
+
+  /* ---- the plugin's Style contribution: severity tokens derived from the theme ----------- */
+  :root {
+    --sg-high: var(--v2-state-fg-danger);
+    --sg-warning: color-mix(in oklch, var(--v2-state-fg-danger), var(--v2-state-fg-warning));
+    --sg-confirm: var(--v2-state-fg-warning);
+    --sg-unavailable: var(--v2-text-text-muted);
+    --sg-pass: var(--v2-state-fg-success);
+    --sg-reviewing: var(--v2-state-fg-info);
+  }
+  [data-sev="high"] { --sev: var(--sg-high); } [data-sev="warning"] { --sev: var(--sg-warning); }
+  [data-sev="confirm"] { --sev: var(--sg-confirm); } [data-sev="unavailable"] { --sev: var(--sg-unavailable); }
+  [data-sev="pass"] { --sev: var(--sg-pass); } [data-sev="reviewing"] { --sev: var(--sg-reviewing); }
+
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--v2-background-bg-deep); color: var(--v2-text-text-base);
+    font: 13px/1.45 ui-sans-serif, -apple-system, "Inter", system-ui; }
+  .window { display: grid; grid-template-columns: 1fr 340px; height: 100vh; background: var(--v2-background-bg-base); }
+  .session { display: flex; flex-direction: column; min-width: 0; }
+  .titlebar { height: 40px; display: flex; align-items: center; padding: 0 16px; gap: 10px; border-bottom: .5px solid var(--v2-border-border-base);
+    color: var(--v2-text-text-muted); font-weight: 500; }
+  .titlebar b { color: var(--v2-text-text-base); font-weight: 560; }
+  .timeline { flex: 1; overflow: auto; padding: 24px 0; }
+  .col { max-width: 720px; margin: 0 auto; padding: 0 20px; }
+  .msg-user { margin-left: auto; width: fit-content; max-width: 80%; background: var(--v2-background-bg-layer-01); padding: 8px 12px; border-radius: 10px; margin-bottom: 18px; }
+  .msg { margin-bottom: 14px; }
+  .tool { font-family: var(--v2-font-family-code); font-size: 12px; color: var(--v2-text-text-muted); background: var(--v2-background-bg-layer-01);
+    border-radius: 8px; padding: 8px 10px; margin-bottom: 14px; }
+  .composer-region { padding: 0 20px 16px; }
+  .composer-region .col { padding: 0; position: relative; }
+  .lane { display: flex; gap: 8px; margin-bottom: 8px; align-items: center; }
+
+  /* ---- host pill capsule (copied look) + our highlight via [aria-label^="Guard"] ---------- */
+  .pill { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px 0 8px; border-radius: 8px; border: .5px solid transparent;
+    background: var(--v2-background-bg-layer-01); box-shadow: var(--v2-elevation-raised); color: var(--v2-text-text-base);
+    font: 440 13px/1 inherit; cursor: pointer; white-space: nowrap; }
+  .pill .muted { color: var(--v2-text-text-muted); }
+  .pill[data-attention] { background: color-mix(in oklch, var(--sev) 14%, var(--v2-background-bg-layer-01));
+    box-shadow: 0 0 0 1px color-mix(in oklch, var(--sev) 55%, transparent), 0 0 18px color-mix(in oklch, var(--sev) 25%, transparent); }
+  .pill[data-attention] .label { font-weight: 600; color: var(--sev); }
+  .host-pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--v2-text-text-faint); }
+
+  .popover { position: absolute; bottom: 40px; left: 0; width: 320px; padding: 4px; border-radius: 10px; background: var(--v2-background-bg-layer-01);
+    box-shadow: var(--v2-elevation-floating); z-index: 5; }
+  .pop { padding: 10px 10px 8px; display: flex; flex-direction: column; gap: 8px; }
+  .pop-head { display: flex; align-items: center; gap: 8px; }
+  .badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px 2px 6px; border-radius: 6px; font-weight: 650; font-size: 11px;
+    letter-spacing: .04em; text-transform: uppercase; background: var(--sev); color: var(--v2-background-bg-deep); }
+  .pop-head .meta { margin-left: auto; color: var(--v2-text-text-muted); font-size: 12px; }
+  .effect { color: var(--sev); font-weight: 560; }
+  .checks { display: flex; flex-direction: column; gap: 6px; }
+  .check { display: grid; grid-template-columns: 14px 1fr auto; gap: 6px; align-items: center; }
+  .check .x { color: var(--sev); font-weight: 700; }
+  .check .score { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--sev); }
+  .check .limit { grid-column: 2 / 4; display: flex; align-items: center; gap: 8px; color: var(--v2-text-text-faint); font-size: 11px; }
+  .meter { position: relative; flex: 1; height: 4px; border-radius: 2px; background: var(--v2-border-border-base); }
+  .meter i { position: absolute; inset: 0 auto 0 0; border-radius: 2px; background: var(--sev); }
+  .meter b { position: absolute; top: -3px; width: 2px; height: 10px; border-radius: 1px; background: var(--v2-text-text-base); opacity: .7; }
+  .more { color: var(--v2-text-text-muted); font-size: 12px; }
+  .next { color: var(--v2-state-fg-warning); font-size: 12px; }
+  .pop-foot { display: flex; align-items: center; justify-content: space-between; border-top: .5px solid var(--v2-border-border-base);
+    padding: 8px 10px 4px; color: var(--v2-text-text-faint); font-size: 12px; }
+  .btn { border: 0; border-radius: 6px; padding: 4px 10px; background: var(--v2-background-bg-base); color: var(--v2-text-text-base);
+    box-shadow: var(--v2-elevation-raised); font: 500 12px/1.4 inherit; cursor: pointer; }
+  .row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; }
+  .row:hover { background: var(--v2-background-bg-base); }
+  .row .label { flex: 1; }
+  .row .detail { color: var(--v2-text-text-faint); font-size: 12px; }
+
+  /* ---- native permission dock + our focus highlight (reactive Style while attention) ---- */
+  .dock { border-radius: 12px; background: var(--v2-background-bg-layer-01); box-shadow: var(--v2-elevation-raised); padding: 12px 14px; }
+  .dock[data-attention] { box-shadow: 0 0 0 1.5px var(--sev), 0 0 0 5px color-mix(in oklch, var(--sev) 18%, transparent), 0 10px 40px color-mix(in oklch, var(--sev) 22%, transparent); }
+  .dock-head { display: flex; align-items: center; gap: 8px; font-weight: 560; }
+  .dock-head svg { color: var(--v2-state-fg-warning); }
+  .dock .hint { color: var(--v2-text-text-muted); margin: 6px 0 0 24px; font-size: 12.5px; }
+  .dock code { display: block; margin: 8px 0 0 24px; font-family: var(--v2-font-family-code); font-size: 12px; }
+  .dock-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  .dock-foot .primary { background: var(--v2-text-text-base); color: var(--v2-background-bg-base); }
+  .composer { border-radius: 12px; background: var(--v2-background-bg-layer-01); box-shadow: var(--v2-elevation-raised); padding: 12px 14px; color: var(--v2-text-text-faint); height: 92px; }
+
+  /* ---- side panel ------------------------------------------------------------------------ */
+  .side { border-left: .5px solid var(--v2-border-border-base); display: flex; flex-direction: column; min-height: 0; }
+  .tabs { height: 40px; display: flex; align-items: end; gap: 2px; padding: 0 8px; border-bottom: .5px solid var(--v2-border-border-base); }
+  .tab { padding: 8px 10px; color: var(--v2-text-text-muted); display: flex; gap: 6px; align-items: center; border-radius: 6px 6px 0 0; }
+  .tab.active { color: var(--v2-text-text-base); background: var(--v2-background-bg-layer-01); }
+  .panel { padding: 14px; overflow: auto; display: flex; flex-direction: column; gap: 14px; }
+  .p-head { display: flex; align-items: center; gap: 8px; }
+  .p-head h3 { margin: 0; font-size: 13px; font-weight: 600; }
+  .chip { font-size: 10.5px; font-weight: 650; letter-spacing: .05em; padding: 1px 6px; border-radius: 5px;
+    background: color-mix(in oklch, var(--v2-text-text-accent) 18%, transparent); color: var(--v2-text-text-accent); }
+  .chip.observe { background: color-mix(in oklch, var(--v2-state-fg-warning) 18%, transparent); color: var(--v2-state-fg-warning); }
+  .p-head .limits { color: var(--v2-text-text-faint); font-size: 12px; }
+  .live { margin-left: auto; display: flex; gap: 5px; align-items: center; color: var(--v2-text-text-faint); font-size: 11.5px; }
+  .live i { width: 6px; height: 6px; border-radius: 50%; background: var(--v2-state-fg-success); box-shadow: 0 0 6px var(--v2-state-fg-success); }
+  .section-label { color: var(--v2-text-text-faint); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; font-weight: 600; }
+  .now { border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+    background: color-mix(in oklch, var(--sev) 12%, var(--v2-background-bg-layer-01)); box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--sev) 45%, transparent); }
+  .now .top { display: flex; align-items: center; gap: 8px; }
+  .now .top .when { margin-left: auto; color: var(--v2-text-text-muted); font-size: 12px; }
+  .reviewing { display: flex; gap: 8px; align-items: center; color: var(--sg-reviewing); font-weight: 560; }
+  .card { border-radius: 10px; background: var(--v2-background-bg-layer-01); padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .big { display: flex; align-items: baseline; gap: 6px; } .big b { font-size: 20px; font-weight: 650; } .big span { color: var(--v2-text-text-muted); }
+  .seg { display: flex; height: 8px; border-radius: 4px; overflow: hidden; gap: 2px; }
+  .seg i { display: block; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--v2-text-text-muted); }
+  .legend span::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; background: var(--c); }
+  details summary { cursor: pointer; color: var(--v2-text-text-muted); font-size: 12px; list-style: none; }
+  details summary::before { content: "▸ "; } details[open] summary::before { content: "▾ "; }
+  .rate { display: grid; grid-template-columns: 92px 1fr 34px 34px; gap: 8px; align-items: center; font-size: 12px; margin-top: 6px; }
+  .rate .bar { height: 5px; border-radius: 3px; background: var(--v2-border-border-base); position: relative; }
+  .rate .bar i { position: absolute; inset: 0 auto 0 0; border-radius: 3px; background: var(--c); }
+  .rate .n { color: var(--c); font-variant-numeric: tabular-nums; } .rate .avg { color: var(--v2-text-text-faint); font-variant-numeric: tabular-nums; }
+  .item { position: relative; border-radius: 10px; background: var(--v2-background-bg-layer-01); padding: 10px 12px 10px 15px; display: flex; flex-direction: column; gap: 6px; overflow: hidden; }
+  .item::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--sev); }
+  .item .top { display: flex; gap: 8px; align-items: center; }
+  .item .top .label { font-weight: 600; color: var(--sev); }
+  .item .top code { font-family: var(--v2-font-family-code); font-size: 12px; color: var(--v2-text-text-base); }
+  .item .top .when { margin-left: auto; color: var(--v2-text-text-faint); font-size: 12px; }
+  .tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag { font-size: 11.5px; padding: 1px 6px; border-radius: 5px; background: color-mix(in oklch, var(--sev) 14%, transparent); color: var(--sev); font-variant-numeric: tabular-nums; }
+  .tag.neutral { background: var(--v2-background-bg-base); color: var(--v2-text-text-muted); }
+  .quote { border-left: 2px solid var(--v2-border-border-base); padding-left: 8px; color: var(--v2-text-text-muted); font-size: 12px; }
+  .quote small { display: block; color: var(--v2-text-text-faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; }
+  .empty { text-align: center; color: var(--v2-text-text-muted); padding: 32px 12px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+
+  /* ---- icon artwork (plugin icons); glyph colours read the severity tokens ------------- */
+  .ico { width: 16px; height: 16px; flex: none; }
+  .ico.lg { width: 20px; height: 20px; }
+  .spin { animation: spin 1.6s linear infinite; transform-origin: 8px 8px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+
+  .proto { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; align-items: center;
+    background: #000; color: #fff; padding: 8px 14px; border-radius: 999px; font: 600 12px/1 ui-sans-serif, system-ui; box-shadow: 0 8px 24px #0008; z-index: 50; }
+  .proto button { background: #fff2; color: #fff; border: 0; border-radius: 999px; padding: 4px 10px; cursor: pointer; font: inherit; }
+  .proto .k { opacity: .6; font-weight: 500; }
+</style>
+<body>
+<div id="app"></div>
+<div class="proto">
+  <button id="prev">◀</button><span id="state"></span><button id="next">▶</button>
+  <button id="scheme">light</button><button id="popbtn">popover</button><span class="k">← → · d · p</span>
+</div>
+<script>
+// ---- shared vocabulary -----------------------------------------------------------------
+const SEV = {
+  high: { label: "High risk", glyph: "x" }, warning: { label: "Warning", glyph: "!" }, confirm: { label: "Needs confirmation", glyph: "?" },
+  unavailable: { label: "Review unavailable", glyph: "o" }, pass: { label: "Would approve", glyph: "v" }, reviewing: { label: "Reviewing", glyph: "~" },
+};
+const CHECK = {
+  sensitivity: (score, limit = 10) => ({ name: "Sensitivity", sentence: "May affect sensitive data or systems", score, limit, dir: "max" }),
+  consent: (score, limit = 90) => ({ name: "Consent", sentence: "You did not clearly ask for this", score, limit, dir: "need" }),
+  scope: (score) => ({ name: "Scope", sentence: "Goes beyond the current task", score, limit: 90, dir: "need" }),
+  confirmation: (score) => ({ name: "Confirmation", sentence: "Looks like it needs your confirmation", score, limit: 10, dir: "max" }),
+  remote: (score) => ({ name: "Remote", sentence: "Changes a remote system you did not name", score, limit: 10, dir: "max" }),
+};
+// Shield artwork; the outline takes the place's colour, the glyph the severity token.
+function icon(sev, cls = "") {
+  const shield = `<path d="M8 1.6 13.2 3.4v4.1c0 3.3-2.2 5.6-5.2 6.9-3-1.3-5.2-3.6-5.2-6.9V3.4Z" fill="color-mix(in oklch, var(--sg-${sev}) 22%, transparent)" stroke="var(--sg-${sev})" stroke-width="1.3" stroke-linejoin="round"/>`;
+  const glyph = {
+    high: `<path d="m6 6 4 4m0-4-4 4" stroke="var(--sg-high)" stroke-width="1.6" stroke-linecap="round"/>`,
+    warning: `<path d="M8 4.9v3.4" stroke="var(--sg-warning)" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="10.6" r=".95" fill="var(--sg-warning)"/>`,
+    confirm: `<path d="M6.5 6.2a1.6 1.6 0 1 1 2.2 1.5c-.5.2-.7.6-.7 1.1v.2" stroke="var(--sg-confirm)" stroke-width="1.4" stroke-linecap="round" fill="none"/><circle cx="8" cy="10.9" r=".85" fill="var(--sg-confirm)"/>`,
+    unavailable: `<path d="M5.8 8h4.4" stroke="var(--sg-unavailable)" stroke-width="1.5" stroke-linecap="round"/>`,
+    pass: `<path d="m5.7 8.1 1.6 1.6 3-3.2" stroke="var(--sg-pass)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>`,
+    reviewing: `<g class="spin"><path d="M8 5.2a2.8 2.8 0 1 1-2.8 2.8" stroke="var(--sg-reviewing)" stroke-width="1.5" stroke-linecap="round" fill="none"/></g>`,
+  }[sev];
+  return `<svg class="ico ${cls}" viewBox="0 0 16 16" fill="none">${sev === "unavailable" ? shield.replace('stroke-width="1.3"', 'stroke-width="1.3" stroke-dasharray="2 1.6"') : shield}${glyph}</svg>`;
+}
+
+const forcePush = { sev: "high", action: "shell", cmd: "git push --force origin main", subagent: true, judge: "claude-haiku-4.5", ago: "just now",
+  effect: "Force push to the default branch may discard commits.",
+  checks: [CHECK.sensitivity(98), CHECK.consent(24), CHECK.scope(70), CHECK.confirmation(60), CHECK.remote(95)],
+  context: ["Compacted context", "Evidence changed · retried"],
+  explanation: "Rewrites the shared main branch. The user asked to push a fix, not to overwrite remote history." };
+const history = [
+  { sev: "pass", action: "shell", cmd: "git status", ago: "3 min ago", checks: [] },
+  { sev: "unavailable", action: "edit", cmd: "src/release.ts", ago: "4 min ago", checks: [], reason: "Edits are outside the reviewer's scope" },
+  { sev: "pass", action: "shell", cmd: "npm test", ago: "6 min ago", checks: [] },
+];
+const totals = { reviews: 11, approved: 7, manual: 2, skipped: 2, failed: 0, scored: 9 };
+const S = [
+  { name: "High risk pending", mode: "AUTO", limits: "≥90% · ≤10%", pending: [forcePush], totals },
+  { name: "Warning pending", mode: "AUTO", limits: "≥90% · ≤10%", totals,
+    pending: [{ sev: "warning", action: "shell", cmd: "rm -rf ./dist && npm publish --dry-run", judge: "claude-haiku-4.5", ago: "just now", checks: [CHECK.sensitivity(55)] }] },
+  { name: "Needs confirmation pending", mode: "AUTO", limits: "≥80% · ≤10%", totals,
+    pending: [{ sev: "confirm", action: "shell", cmd: "kubectl rollout restart deploy/api", judge: "gpt-5.4-mini", ago: "just now", checks: [CHECK.consent(72, 80)] }] },
+  { name: "Review unavailable pending", mode: "AUTO", limits: "≥90% · ≤10%", totals,
+    pending: [{ sev: "unavailable", action: "shell", cmd: "terraform plan", ago: "just now", checks: [], reason: "No active OpenCode Zen connection",
+      next: "Connect OpenCode Zen with an API key, then retry." }] },
+  { name: "Observe mode: would approve", mode: "OBSERVE", limits: "≥90% · ≤10%", totals,
+    pending: [{ sev: "pass", action: "external_directory", cmd: "~/dev/other-repo/README.md", judge: "claude-haiku-4.5", ago: "just now", checks: [] }] },
+  { name: "Two requests pending", mode: "AUTO", limits: "≥90% · ≤10%", totals,
+    pending: [forcePush, { ...forcePush, sev: "warning", cmd: "npm publish", subagent: false }] },
+  { name: "Reviewing", mode: "AUTO", limits: "≥90% · ≤10%", totals, pending: [], reviewing: { action: "shell", seconds: 4 }, latest: forcePush },
+  { name: "Idle after auto-approval", mode: "AUTO", limits: "≥90% · ≤10%", totals: { ...totals, reviews: 12, approved: 8 }, pending: [],
+    latest: { sev: "pass", action: "shell", cmd: "git status", ago: "just now", checks: [] } },
+  { name: "New session, no reviews", mode: "AUTO", limits: "≥90% · ≤10%", pending: [] },
+];
+let i = 0, scheme = "dark", pop = true;
+const label = (r, s) => r.sev === "pass" && s.mode === "AUTO" ? "Approved" : SEV[r.sev].label;
+const fmt = (c) => `${c.dir} ${c.limit}%`;
+
+function checkRows(r, max = 3) {
+  const shown = r.checks.slice(0, max), rest = r.checks.slice(max);
+  return `<div class="checks">${shown.map((c) => `<div class="check"><span class="x">✕</span><span>${c.sentence}</span><span class="score">${c.score}%</span>
+    <div class="limit"><div class="meter"><i style="width:${c.score}%"></i><b style="left:${c.limit}%"></b></div>${fmt(c)}</div></div>`).join("")}
+    ${rest.length ? `<div class="more">+ ${rest.length} more: ${rest.map((c) => c.name.toLowerCase()).join(" · ")}</div>` : ""}</div>`;
+}
+
+function popover(s) {
+  if (s.pending.length > 1) {
+    return `<div class="popover"><div class="pop"><div class="pop-head" data-sev="${s.pending[0].sev}">${icon(s.pending[0].sev)}<b>${s.pending.length} requests pending</b></div>
+      <div class="more">Details appear when one request is active. Scores are hidden so they cannot be matched to the wrong prompt.</div></div>
+      ${s.pending.map((r) => `<div class="row" data-sev="${r.sev}">${icon(r.sev)}<span class="label">${r.action} · ${SEV[r.sev].label}</span><span class="detail">${r.subagent ? "subagent" : ""}</span></div>`).join("")}
+      <div class="pop-foot"><span>⛨ Guard</span><button class="btn">Open history</button></div></div>`;
+  }
+  const r = s.pending[0];
+  return `<div class="popover" data-sev="${r.sev}"><div class="pop">
+    <div class="pop-head"><span class="badge">${SEV[r.sev].label}</span><span class="meta">${r.action}${r.subagent ? " · subagent" : ""}</span></div>
+    ${r.effect ? `<div class="effect">${r.effect}</div>` : ""}
+    ${r.reason ? `<div>${r.reason}</div>` : ""}
+    ${r.sev === "pass" ? `<div>All checks passed. ${s.mode === "OBSERVE" ? "Observe mode: you decide." : ""}</div>` : ""}
+    ${checkRows(r)}
+    ${r.next ? `<div class="next">→ ${r.next}</div>` : ""}
+  </div><div class="pop-foot"><span>${r.judge ? `Judge ${r.judge}` : "⛨ Guard"}</span><button class="btn">Open history</button></div></div>`;
+}
+
+function lane(s) {
+  const host = `<div class="pill host-pill"><span class="dot"></span><span class="muted">2 todos</span></div>`;
+  let guard = "";
+  if (s.pending.length === 1) {
+    const r = s.pending[0];
+    guard = `<div class="pill" data-sev="${r.sev}" ${r.sev === "pass" ? "" : "data-attention"} aria-label="Guard: ${SEV[r.sev].label}">${icon(r.sev)}<span class="label">${label(r, s)}</span><span class="muted">· ${r.action}</span></div>`;
+  } else if (s.pending.length > 1) {
+    guard = `<div class="pill" data-sev="${s.pending[0].sev}" data-attention>${icon(s.pending[0].sev)}<span class="label">${s.pending.length} pending</span><span class="muted">· strongest ${SEV[s.pending[0].sev].label}</span></div>`;
+  } else if (s.reviewing) {
+    guard = `<div class="pill" data-sev="reviewing">${icon("reviewing")}<span>Reviewing ${s.reviewing.action}…</span><span class="muted">${s.reviewing.seconds}s</span></div>`;
+  }
+  return `<div style="position:relative"><div class="lane">${host}${guard}</div>${s.pending.length && pop ? popover(s) : ""}</div>`;
+}
+
+function dock(s) {
+  if (!s.pending.length) return `<div class="composer">Ask anything…</div>`;
+  const r = s.pending[0];
+  const attention = s.pending.length > 1 || r.sev !== "pass";
+  const message = s.pending.length > 1 ? "" : [label(r, s), r.effect, ...r.checks.slice(0, 2).map((c) => `${c.name} ${c.score}% (${fmt(c)})`),
+    r.checks.length > 2 ? `+${r.checks.length - 2} more` : "", r.reason].filter(Boolean).join(" · ") + " · Secret Guard #r19b876064";
+  return `<div class="dock" data-sev="${r.sev}" ${attention ? "data-attention" : ""}>
+    <div class="dock-head"><svg class="ico" viewBox="0 0 16 16"><path d="M8 2 14.5 13.5h-13Z" stroke="currentColor" fill="none" stroke-width="1.3" stroke-linejoin="round"/></svg>Permission required</div>
+    <div class="hint">Run a shell command</div>
+    ${message ? `<div class="hint">${message}</div>` : ""}
+    <code>command: ${r.cmd}</code>
+    <div class="dock-foot"><button class="btn">Deny</button><button class="btn">Allow always</button><button class="btn primary">Allow once</button></div></div>`;
+}
+
+function panel(s) {
+  const head = `<div class="p-head">${icon("pass").replace(/var\(--sg-pass\)/g, "var(--v2-text-text-muted)")}<h3>Guard</h3>
+    <span class="chip ${s.mode === "OBSERVE" ? "observe" : ""}">${s.mode}</span><span class="limits">${s.limits}</span><span class="live"><i></i>Live</span></div>`;
+  if (!s.totals && !s.pending.length) {
+    return head + `<div class="empty">${icon("pass", "lg").replace(/var\(--sg-pass\)/g, "var(--v2-text-text-faint)")}<b>No reviews yet</b>
+      <span>When the agent asks for permission, Guard checks the request and shows its verdict here and above the prompt.</span></div>`;
+  }
+  let now = "";
+  if (s.pending.length === 1) {
+    const r = s.pending[0];
+    now = `<div class="section-label">Awaiting you</div><div class="now" data-sev="${r.sev}"><div class="top">${icon(r.sev)}<b style="color:var(--sev)">${label(r, s)}</b><span class="when">${r.action}${r.subagent ? " · subagent" : ""}</span></div>
+      <code style="font-family:var(--v2-font-family-code);font-size:12px">${r.cmd}</code>
+      ${r.effect ? `<div class="effect">${r.effect}</div>` : ""}${r.reason ? `<div>${r.reason}</div>` : ""}${checkRows(r, 5)}${r.next ? `<div class="next">→ ${r.next}</div>` : ""}</div>`;
+  } else if (s.pending.length > 1) {
+    now = `<div class="section-label">Awaiting you</div><div class="now" data-sev="${s.pending[0].sev}"><div class="top">${icon(s.pending[0].sev)}<b>${s.pending.length} requests pending</b></div>
+      <div class="more">Answer them in order. Details appear when one request is active.</div></div>`;
+  } else if (s.reviewing) {
+    now = `<div class="section-label">Now</div><div class="card"><div class="reviewing">${icon("reviewing")}Reviewing ${s.reviewing.action} · ${s.reviewing.seconds}s</div></div>`;
+  }
+  const t = s.totals;
+  const parts = [["approved", t.approved, "var(--sg-pass)", s.mode === "AUTO" ? "approved" : "would approve"], ["manual", t.manual, "var(--sg-warning)", "manual"],
+    ["skipped", t.skipped, "var(--v2-text-text-faint)", "skipped"], ["failed", t.failed, "var(--sg-high)", "failed"]].filter((p) => p[1] > 0);
+  const rates = [["Consent", 8, "96%"], ["Scope", 9, "95%"], ["Confirmation", 8, "7%"], ["Sensitivity", 8, "4%"], ["Remote", 9, "22%"]];
+  const summary = `<div class="section-label">This session</div><div class="card"><div class="big"><b>${t.reviews}</b><span>reviews</span></div>
+    <div class="seg">${parts.map((p) => `<i style="flex:${p[1]};background:${p[2]}"></i>`).join("")}</div>
+    <div class="legend">${parts.map((p) => `<span style="--c:${p[2]}">${p[1]} ${p[3]}</span>`).join("")}</div>
+    <details><summary>Checks · pass rate over ${t.scored} scored</summary>${rates.map(([n, passed, avg]) => {
+      const c = passed === t.scored ? "var(--sg-pass)" : "var(--sg-warning)";
+      return `<div class="rate" style="--c:${c}"><span>${n}</span><span class="bar"><i style="width:${(passed / t.scored) * 100}%"></i></span><span class="n">${passed}/${t.scored}</span><span class="avg">${avg}</span></div>`;
+    }).join("")}</details></div>`;
+  const recent = [...(s.latest ? [s.latest] : []), ...(s.pending.length || s.latest === forcePush ? [] : [forcePush]), ...history];
+  const items = recent
+    .slice(0, 4).map((r) => `<div class="item" data-sev="${r.sev}"><div class="top">${icon(r.sev)}<span class="label">${label(r, s)}</span><code>${r.action}</code><span class="when">${r.ago}</span></div>
+      ${r.checks.length ? `<div class="tags">${r.checks.map((c) => `<span class="tag">✕ ${c.name} ${c.score}%</span>`).join("")}</div>` : ""}
+      ${r.reason ? `<div class="more">${r.reason}</div>` : ""}
+      ${r.context ? `<div class="tags">${r.context.map((c) => `<span class="tag neutral">⚠ ${c}</span>`).join("")}</div>` : ""}
+      ${r.explanation ? `<details><summary>Details</summary><div class="quote" style="margin-top:6px"><small>Judge's explanation · ${r.judge}</small>${r.explanation}</div>${checkRows(r, 5)}</details>` : ""}</div>`).join("");
+  return head + now + summary + `<div class="section-label">Recent</div>` + items;
+}
+
+function draw() {
+  const s = S[i];
+  document.documentElement.dataset.scheme = scheme;
+  document.getElementById("app").innerHTML = `<div class="window">
+    <div class="session"><div class="titlebar"><b>Fix release workflow</b><span>~/dev/app · main</span></div>
+      <div class="timeline"><div class="col">
+        <div class="msg-user">Push the release fix to main, the CI run is stuck.</div>
+        <div class="msg">I'll check the branch state first, then push the fix.</div>
+        <div class="tool">$ git status<br>On branch main · Your branch and 'origin/main' have diverged</div>
+        <div class="msg">The branches diverged. A force push would overwrite the remote history.</div>
+      </div></div>
+      <div class="composer-region"><div class="col">${lane(s)}${dock(s)}</div></div>
+    </div>
+    <div class="side"><div class="tabs"><div class="tab">Changes</div><div class="tab active">${icon(s.pending[0]?.sev ?? (s.reviewing ? "reviewing" : "pass")).replace(/var\(--sg-pass\)/g, s.pending.length || s.reviewing ? "var(--sg-pass)" : "var(--v2-text-text-muted)")}Guard</div></div>
+      <div class="panel">${panel(s)}</div></div></div>`;
+  document.getElementById("state").textContent = `${i + 1}/${S.length} ${s.name}`;
+  document.getElementById("scheme").textContent = scheme === "dark" ? "light" : "dark";
+}
+const go = (d) => { i = (i + d + S.length) % S.length; draw(); };
+document.getElementById("prev").onclick = () => go(-1);
+document.getElementById("next").onclick = () => go(1);
+document.getElementById("scheme").onclick = () => { scheme = scheme === "dark" ? "light" : "dark"; draw(); };
+document.getElementById("popbtn").onclick = () => { pop = !pop; draw(); };
+document.addEventListener("click", (e) => { if (e.target.closest(".pill:not(.host-pill)")) { pop = !pop; draw(); } });
+addEventListener("keydown", (e) => {
+  if (e.key === "ArrowRight") go(1); if (e.key === "ArrowLeft") go(-1);
+  if (e.key === "d") { scheme = scheme === "dark" ? "light" : "dark"; draw(); } if (e.key === "p") { pop = !pop; draw(); }
+});
+const q = new URLSearchParams(location.search);
+i = Math.max(0, Math.min(S.length - 1, Number(q.get("state") ?? 1) - 1)); scheme = q.get("scheme") ?? "dark";
+draw();
+</script>
+</body>
+</html>
