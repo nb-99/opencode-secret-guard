@@ -479,6 +479,12 @@ describe("scoreRows", () => {
 });
 
 describe("reviewHeading and reviewLines", () => {
+  test("a passing score cannot hide missing consent evidence", () => {
+    const review = completed({ reason: "consent-unverified", scores: scores({ confirmation_required: 0 }), explicitOnly: true });
+    expect(failedChecks(review)).toEqual(["Authorization: explicit consent not verified"]);
+    expect(reviewLines(review)).toContain("Authorization: explicit 98%, read-only 0%, undoable 0% (explicit consent not verified; fail)");
+  });
+
   test("shows checking and evaluating without fabricated scores", () => {
     expect(reviewHeading(status())).toBe("Review triggered: checking eligibility");
     expect(reviewLines(status())).toEqual([

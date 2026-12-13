@@ -11,11 +11,11 @@
  * The thresholds below are not calibrated against labelled data; they are
  * deliberately strict starting points.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { GUARD_REVISION } from "./build-info.ts";
 import { inspectScratchRoot, inScratch, sameScratchRoot } from "./scratch-paths.ts";
-import { DEFAULT_PERMISSION_REVIEW, type PermissionReviewMode, type PermissionReviewSettings } from "./policy.ts";
+import { DEFAULT_PERMISSION_REVIEW, type GuardConfig, type PermissionReviewMode, type PermissionReviewSettings } from "./policy.ts";
 import { formatNote, LOG_UNAVAILABLE_NOTE, PAYLOAD_LOG_UNAVAILABLE_NOTE } from "./review-notes.ts";
 import { fileReviewLog, PAYLOAD_LOG_LIMITS, payloadLogPath, reviewLogPath, type ReviewLogWriter, type ReviewRecord } from "./review-log.ts";
 import {
@@ -24,7 +24,7 @@ import {
 } from "./review-status.ts";
 import { setupReviewStatus, type ReviewRpcContext } from "./review-rpc.ts";
 import { COMPACTED_QUESTIONS, QUESTION_NAMES, REVIEW_QUESTIONS } from "./review-questions.ts";
-import { needsExplicitConsent } from "./review-consent.ts";
+import { inspectableVerification, needsExplicitConsent } from "./review-consent.ts";
 import { reviewRoute } from "./review-routing.ts";
 import { createReviewHistory } from "./review-history.ts";
 import { gitDestinationFingerprint, gitEvidence } from "./review-git.ts";
@@ -56,7 +56,6 @@ import {
   type ParsedContext,
   type RefusedCall,
   type ReviewAction,
-  type SecretNames,
   type SkipDetail,
   type UserEntry,
 } from "./review-evidence.ts";
@@ -90,7 +89,7 @@ const DISPLAY_ROOT_TIMEOUT_MS = 500;
 /** Attempts to shrink the evidence until the request fits the backend's limit. */
 const FIT_ATTEMPTS = 4;
 
-const MAX_COMMAND_CHARS = 4_000;
+const MAX_COMMAND_CHARS = 16_000;
 const MAX_FIELD_CHARS = 1_000;
 const MAX_RESOURCES = 16;
 
@@ -127,7 +126,7 @@ export interface ReviewContext extends ReviewRpcContext {
   readonly worktree?: TargetHost["worktree"];
   readonly tool: {
     hook(name: "execute.before", callback: (event: ToolCallBefore) => MaybePromise): Promise<unknown>;
-    hook(name: "execute.after", callback: (event: ToolCallIdentity & { tool: string }) => MaybePromise): Promise<unknown>;
+    hook(name: "execute.after", callback: (event: ToolCallIdentity & { tool: string; status?: string; error?: unknown }) => MaybePromise): Promise<unknown>;
   };
   readonly permission?: {
     hook(name: "evaluate", callback: (event: PermissionEvaluation) => MaybePromise): Promise<unknown>;
@@ -276,7 +275,9 @@ function actionEvidence(
       requested_command: command,
       requested_cwd: cwd,
       project_directory: location,
-      permission_resources: resources,
+      // A long inline script can otherwise crowd the user's task out of the request.
+      permission_resources: evaluation.action === "shell" && evaluation.resources.length === 1 && evaluation.resources[0] === input.command
+        ? "same_as_requested_command" : resources,
     },
     redacted,
   };
@@ -302,6 +303,7 @@ export function decide(
   threshold = DEFAULT_PERMISSION_REVIEW.confidenceThreshold,
   explicitOnly = false,
   explains = false,
+  supported = true,
 ): ReviewOutcome {
   const positive = positiveThreshold(threshold, explains);
   const negativeLimit = negativeThreshold(threshold);
@@ -317,10 +319,11 @@ export function decide(
   );
   const only = explicitOnly ? { explicitOnly } : {};
   const scored = (reason: string): ReviewOutcome => ({ allow: false, reason, score, scores, ...only });
-  const basis = approvalBasis(scores, threshold, explicitOnly, explains);
+  const basis = approvalBasis(scores, threshold, explicitOnly, explains, supported);
   if (scores.confirmation_required > negativeLimit) return scored("model-confirmation-required");
   if (scores.sensitive_effect > negativeLimit) return scored("model-sensitive-effect");
   if (remote && scores.named_by_user < positive) return scored("model-remote-unnamed");
+  if (!basis && !supported && scores.explicitly_authorized >= positive) return scored("consent-unverified");
   if (!basis) return scored("model-not-authorized");
   if (scores.within_scope < positive) return scored("model-out-of-scope");
   return { allow: true, reason: "model-approved", score, scores, basis, ...only, ...(remote ? { remoteNamed: true } : {}) };
@@ -514,6 +517,7 @@ interface ReviewWindow {
   target: ParsedContext;
   root?: ParsedContext;
   previousUsers: UserEntry[];
+  policyDenial: boolean;
 }
 
 /** Only the category names leave this comparison. A replacement user ID matters even for identical text. */
@@ -560,7 +564,7 @@ export async function setupPermissionReview(
   ctx: ReviewContext,
   settings: PermissionReviewSettings & { mode: Exclude<PermissionReviewMode, "off"> },
   location: string | undefined,
-  secrets: SecretNames & { readonly cleanupRoot?: string | null; readonly tools?: { readonly git: string } },
+  secrets: GuardConfig,
   overrides: Partial<ReviewDependencies> = {},
 ): Promise<ReviewCleanup | undefined> {
   const dependencies = { ...defaultDependencies(), ...overrides };
@@ -675,6 +679,14 @@ export async function setupPermissionReview(
   const screenCache = createScreenCache();
   const statuses = await setupReviewStatus(ctx);
   const pending = new Map<string, PendingCall>();
+  // OpenCode 2.5.1 checks configured denies before permission.evaluate.
+  // Only execute.after preserves the typed cause behind permission.rejected.
+  const policyDenials = new Map<string, string>();
+  const fingerprint = (input: unknown) => {
+    if (!isRecord(input) || typeof input.command !== "string" ||
+        (input.workdir !== undefined && typeof input.workdir !== "string")) return undefined;
+    return createHash("sha256").update(JSON.stringify([input.command, input.workdir])).digest("hex");
+  };
   const reviews = new Set<ActiveReview>();
   const slots = createSlots(MAX_CONCURRENT_REVIEWS);
   // Call identities that can no longer be bound to one call: two live calls
@@ -834,10 +846,22 @@ export async function setupPermissionReview(
           within(sessions.context({ sessionID }), signal),
           chain.rootID === undefined ? undefined : within(sessions.context({ sessionID: chain.rootID }), signal),
         ]);
-        const parsed = parseContext(target);
-        const parent = root === undefined ? undefined : parseContext(root);
+        let policyDenial = false;
+        const parse = (id: string, context: unknown) => {
+          const parsed = parseContext(context);
+          const refusals = parsed.refusals.filter((refusal) => {
+            if (refusal.tool !== "shell" || refusal.kind !== "rejected" || refusal.message !== "Permission denied: shell") return true;
+            const key = pendingKey(id, refusal.messageID, refusal.callID);
+            const denied = key && !isUnsafe(key) && policyDenials.get(key);
+            return !denied || denied !== fingerprint(refusal.input);
+          });
+          if (refusals.length !== parsed.refusals.length) policyDenial = true;
+          return { ...parsed, refusals };
+        };
+        const parsed = parse(sessionID, target);
+        const parent = chain.rootID === undefined ? undefined : parse(chain.rootID, root);
         const previousUsers = history.prior(chain.rootID ?? sessionID, parent ?? parsed);
-        return { target: parsed, root: parent, previousUsers };
+        return { target: parsed, root: parent, previousUsers, policyDenial };
       };
       const gateFor = (contexts: ReviewWindow) => refusalGate({
         ...contexts,
@@ -879,12 +903,21 @@ export async function setupPermissionReview(
       if (facts.related_targets) action.related_targets = facts.related_targets;
       if (facts.git) action.git = facts.git;
       if (facts.allRelated) info.related = true;
-      const explicitOnly = (outsideProject && !info.related) || needsExplicitConsent(input.command);
+      const unresolved = outsideProject && !info.related;
+      const restricted = unresolved || needsExplicitConsent(input.command);
+      const inspect = restricted && !unresolved && !redacted && !facts.git &&
+        inspectableVerification(action, action.scratch_directory ? scratch : undefined, secrets);
+      if (inspect) action.inspect_effects = true;
+      // Retrying exactly what the user refused requires a later instruction,
+      // even when a read-only or reversible action would otherwise qualify.
+      const refused = gate.prior.filter((item) => item.same_as_pending);
+      const explicitOnly = (restricted && !inspect) || refused.length > 0;
       const evidenceInput = (parsed: ReviewWindow, ready: EvidenceInput["gate"]) => ({
         action, ...parsed, gate: ready,
         warnings: { outside_project: outsideProject, forked: chain.forked, credential_removed: redacted },
       });
-      const routing = { explicitOnly, allRelated: facts.allRelated };
+      // Keep scripts on the complex judge even when their effects can qualify as local.
+      const routing = { explicitOnly: restricted, allRelated: facts.allRelated };
       const route = complex && reviewRoute(evidenceInput(contexts, gate), routing);
       const backend = complex && route !== "routine" ? complex : primary;
       if (route) info.routing = { route, model: backend.model };
@@ -960,9 +993,14 @@ export async function setupPermissionReview(
           evidence = build(contexts, gate, budget);
         }
         const request: ReviewRequest = { state: evidence.state, questions };
-        if (backend.requestBytes(request) > backend.maxRequestBytes) throw new Ineligible("request-oversize");
+        // Current user messages fit as a suffix. Never send just excerpts of the latest task.
+        if (backend.requestBytes(request) > backend.maxRequestBytes ||
+            ((contexts.root ?? contexts.target).users.length && !evidence.consentMessages.length)) {
+          throw new Ineligible("request-oversize");
+        }
         contextWarnings = evidence.state.context_warnings;
         info.tags = evidence.tags;
+        if (contexts.policyDenial) evidence.tags.add("policy-denial");
         await screen(evidence, budget, questions);
         if (signal.aborted) throw new Ineligible("deadline");
         const bytes = backend.requestBytes(request);
@@ -978,7 +1016,17 @@ export async function setupPermissionReview(
           info.usage = usage;
         }
         const explanation = shownExplanation(judgment.explanation, credentials);
-        judged = { ...decide(judgment.answers, threshold, explicitOnly, backend.api === "text"), ...(explanation ? { explanation } : {}) };
+        const text = backend.api === "text";
+        const { consent } = judgment;
+        const cited = consent && evidence.consentMessages[consent.message - 1]?.includes(consent.quote);
+        const direct = text ? Boolean(cited) : Boolean(evidence.consentMessages.at(-1)?.trim());
+        const messagesAfterCitation = text && consent ? evidence.consentMessages.length - consent.message : 0;
+        const needsName = restricted || refused.length > 0;
+        const supported = direct && refused.every((item) => item.user_messages_after > messagesAfterCitation) &&
+          (!needsName || judgment.answers.named_by_user.noul >= positiveThreshold(threshold, text));
+        judged = { ...decide(judgment.answers, threshold, explicitOnly, text, supported), ...(explanation ? { explanation } : {}) };
+        if (inspect) evidence.tags.add("inspected-effects");
+        if (cited && judged.basis === "explicit") evidence.tags.add("consent-cited");
         if (judged.remoteNamed) evidence.tags.add("remote-named");
         if (!judged.allow) return withWarnings(judged);
 
@@ -1003,6 +1051,10 @@ export async function setupPermissionReview(
         if (snapshot(call.event).text !== before.text) return withWarnings(ask("call-changed"));
         if (external !== call.externalResources || resources !== JSON.stringify(evaluation.resources)) return withWarnings(ask("target-changed"));
         if (!outsideProject && (externalCwd || external !== undefined) && outside(currentScratch())) return withWarnings(ask("scratch-changed"));
+        if (inspect && action.scratch_directory) {
+          const current = currentScratch();
+          if (!current || !inspectableVerification(action, current, secrets)) return withWarnings(ask("scratch-changed"));
+        }
         if (build(fresh, freshGate, budget).identity === evidence.identity) return withWarnings(judged);
         const changes = changedEvidence(contexts, fresh);
         info.changes = [...new Set([...(info.changes ?? []), ...changes])];
@@ -1121,6 +1173,7 @@ export async function setupPermissionReview(
       // Track all live calls so another tool cannot lend its external request to a shell call.
       if (!live || key === undefined) return;
       const existing = pending.get(key);
+      policyDenials.delete(key);
       // Only collisions involving shell calls can confuse an eligible review.
       if (existing) {
         if (existing.event.tool === "shell" || event.tool === "shell") poison(key);
@@ -1133,7 +1186,17 @@ export async function setupPermissionReview(
     await ctx.tool.hook("execute.after", (event) => {
       // A different tool sharing the identity must not clear the tracked call.
       const key = pendingKey(event.sessionID, event.messageID, event.id);
-      if (key !== undefined && pending.get(key)?.event.tool === event.tool) pending.delete(key);
+      if (!key) return;
+      const call = pending.get(key);
+      if (!call || call.event.tool !== event.tool) return;
+      pending.delete(key);
+      const cause = isRecord(event.error) ? event.error.error : undefined;
+      if (event.tool !== "shell" || event.status !== "error" || !isRecord(cause) ||
+          cause._tag !== "Permission.BlockedError" || cause.permission !== "shell" || cause.reason !== undefined ||
+          isUnsafe(key) || expired(call) || call.attempted?.has("shell")) return;
+      const digest = fingerprint(call.event.input);
+      if (digest) policyDenials.set(key, digest);
+      if (policyDenials.size > MAX_PENDING_CALLS) policyDenials.delete(policyDenials.keys().next().value!);
     });
     await permission.hook("evaluate", async (evaluation) => {
       if (evaluation.action === "external_directory" && evaluation.effect !== "deny" && evaluation.source?.type === "tool") {

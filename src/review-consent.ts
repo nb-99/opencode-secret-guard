@@ -1,10 +1,16 @@
 /**
  * A deterministic floor under the model's `read_only` and `local_reversible`
  * answers. It is an allow list: a command passes only when every segment runs
- * a program named here, with arguments its rule checked. Any other command
- * needs the user's own request, whatever the model answers. The floor only
- * removes the two relaxed bases, so it can only cause more prompts.
+ * a program named here, with arguments its rule checked. Visible verification
+ * scripts and disposable scratch operations have a separate eligibility check.
  */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { isInside } from "./paths.ts";
+import type { GuardConfig } from "./policy.ts";
+import { classifyPath } from "./predicate.ts";
+import type { ActionEvidence } from "./review-evidence.ts";
+import { inScratch, type ScratchRoot } from "./scratch-paths.ts";
 import {
   analyzeSegments, AWK_ESCAPES, expandedNames, hasOpaqueConstruct, shellWords, stripHeredocs,
 } from "./command-policy.ts";
@@ -42,6 +48,7 @@ function program(segment: string): { name: string; args: string } | null {
     if (!token || !PLAIN_NAME.test(token)) return null;
     rest = rest.slice(token.length).trimStart();
     if (token === "rtk") {
+      if (/^read(?:\s|$)/.test(rest)) return { name: "cat", args: rest.slice(4).trimStart() };
       if (!RTK_TOOLS.has(/^\S+/.exec(rest)?.[0] ?? "")) return null;
       continue;
     }
@@ -625,7 +632,140 @@ function allows(command: string, depth: number): boolean {
   return segments !== null && segments.length > 0 && segments.every((segment) => segmentAllows(segment.command, depth));
 }
 
-/** True when the command needs the user's own request, whatever the model answers. */
+/** True when the command falls outside the routine allow list. */
 export function needsExplicitConsent(command: string): boolean {
   return !allows(command, 0);
+}
+
+const TEST_POLICY = /^OPENCODE_SECRET_GUARD_CONFIG=\/nix\/store\/[\w.+-]+\.json\s+/;
+
+/** A literal --run argument exposes the program and its arguments to the judge. */
+function verificationCommand(line: string): string | undefined {
+  const command = line.replace(TEST_POLICY, "").replace(/^env -u XDG_CONFIG_HOME\s+/, "");
+  if (!command.startsWith("nix-shell ")) return command;
+  const wrapper = shellWords(command);
+  if (wrapper?.length !== 5 || wrapper[1] !== "-p" || !/^[\w.+-]+$/.test(wrapper[2]!) || wrapper[3] !== "--run") return;
+  const inner = wrapper[4]!.replace(TEST_POLICY, "");
+  if (hasOpaqueConstruct(inner) || expandedNames(inner).length || expands(inner) || /[^\S \t\n]|\\\n/.test(inner)) return;
+  return inner;
+}
+
+function scratchMutation(tool: string, args: string[], disposable: (file: string, child?: string) => boolean, readable: (file: string) => boolean): boolean {
+  switch (tool) {
+    case "rm":
+    case "rmdir": {
+      let start = 0;
+      while (/^-[rfR]+$/.test(args[start] ?? "")) start++;
+      if (args[start] === "--") start++;
+      return start < args.length && args.slice(start).every((file) => !file.startsWith("-") && disposable(file));
+    }
+    case "cp":
+    case "mv":
+      return args.length === 2 && !args.some((arg) => arg.startsWith("-")) &&
+        disposable(args[1]!, path.basename(args[0]!)) && (tool === "cp" ? readable(args[0]!) : disposable(args[0]!));
+    case "sed": {
+      // BSD sed requires a separate empty backup suffix; GNU sed omits it.
+      const edit = args.slice(args[1] === "" ? 2 : 1);
+      return args[0] === "-i" && edit.length === 2 && disposable(edit[1]!) && sed(edit);
+    }
+    case "perl":
+      return /^-0?pi$/.test(args[0] ?? "") && args[1] === "-e" && args.length > 3 &&
+        args.slice(3).every((file) => !file.startsWith("-") && disposable(file));
+    default:
+      return false;
+  }
+}
+
+/**
+ * A second lane for commands the ordinary allow list cannot decide. Only
+ * expose the local bases when the judge sees the code, or the extra file
+ * operations target disposable scratch paths. Never load a script from disk.
+ * Re-run the path checks before applying a pass.
+ */
+export function inspectableVerification(action: ActionEvidence, scratch: ScratchRoot | undefined, config: GuardConfig): boolean {
+  const { requested_command: command, project_directory: project, related_targets: related = [] } = action;
+  let cwd = action.requested_cwd;
+  const stripped = stripHeredocs(command);
+  if (!stripped || hasOpaqueConstruct(stripped) || /[^\S \t\n]|\\\n/.test(stripped)) return false;
+  const steps = analyzeSegments(stripped);
+  if (!steps?.length) return false;
+  const disposable = (word: string, child?: string) => {
+    if (!scratch || !/^[\w./+-]+$/.test(word) || word.split("/").includes("..")) return false;
+    const target = path.resolve(cwd, word);
+    if (!inScratch(scratch, target, true)) return false;
+    // cp and mv append the source basename when the destination is a directory.
+    return !child || !fs.statSync(target, { throwIfNoEntry: false })?.isDirectory() || inScratch(scratch, path.join(target, child), true);
+  };
+  const readable = (word: string) => {
+    if (!/^[\w./+-]+$/.test(word) || word.split("/").includes("..")) return false;
+    const source = path.resolve(cwd, word);
+    if (!disposable(word) && !isInside(source, project) && !related.some(({ directory }) => isInside(source, directory))) return false;
+    try {
+      // A scratch destination says nothing about the file being copied into it.
+      return fs.realpathSync(source) === source && classifyPath(source, config) === "allow";
+    } catch { return false; }
+  };
+  const initial = cwd;
+  let rest = stripped;
+  let generated: { file: string; guarded: boolean } | undefined;
+  let changedDirectory = false;
+  for (const step of steps) {
+    const start = rest.indexOf(step.command);
+    const operator = rest.slice(0, start);
+    rest = rest.slice(start + step.command.length);
+    // A failed cd can leave the next statement in the original directory.
+    // Only an immediate script invocation can cross that statement boundary.
+    const uncertain = changedDirectory && operator.trim() !== "&&" && !step.receivesPipe;
+    if (uncertain && !generated) return false;
+    if (step.command.startsWith("cd ")) {
+      const dir = shellWords(step.command);
+      if (changedDirectory || step.receivesPipe || !/^\s*&&/.test(rest) || dir?.length !== 2 || !path.isAbsolute(dir[1]!) ||
+          (!inScratch(scratch, dir[1]!) && !related.some((target) => target.directory === dir[1]))) return false;
+      cwd = dir[1]!;
+      changedDirectory = true;
+      continue;
+    }
+    const previous = generated;
+    generated = undefined;
+    const outer = step.command.replace(/\s+2>&1$/, "");
+    if (expandedNames(outer).length || expands(outer)) return false;
+    const heredoc = /\s+<<-?\s*(?:'\w+'|"\w+"|\w+)(?=$|\s+>)/.exec(outer);
+    let line = verificationCommand(heredoc ? outer.replace(heredoc[0], "") : outer);
+    if (!line) return false;
+    if (previous && /^(?:python3?|node|bun) [\w./+-]+$/.test(line)) {
+      const file = line.split(" ")[1]!;
+      if (!disposable(file) || previous.file !== path.resolve(cwd, file) || step.receivesPipe) return false;
+      // A separate invocation after a failed write must not run an old file.
+      if (!previous.guarded && (!absent(previous.file) || (uncertain && !absent(path.resolve(initial, file))))) return false;
+      continue;
+    }
+    if (uncertain || ["cd", "pushd", "popd"].includes(program(line)?.name ?? "")) return false;
+    if (analyzeSegments(line)?.length !== 1) {
+      if (allows(line, 1)) continue;
+      return false;
+    }
+    const output = /\s+(>{1,2})\s*([\w./+-]+)$/.exec(line);
+    if (output) {
+      if (output[2] !== "/dev/null" && !disposable(output[2]!)) return false;
+      line = line.slice(0, output.index);
+      if (heredoc && line === "cat" && output[1] === ">" && !step.receivesPipe) {
+        generated = { file: path.resolve(cwd, output[2]!), guarded: /^\s*&&/.test(rest) };
+      }
+    }
+    if (segmentAllows(line, 0)) continue;
+    const words = shellWords(line);
+    if (!words?.length || writesFile(line)) return false;
+    const [tool, ...args] = words;
+    if (/^(?:python3?|node|bun)$/.test(tool!)) {
+      if (heredoc && !step.receivesPipe && (args.length === 0 || (args.length === 1 && args[0] === "-"))) continue;
+      if (args.length === 2 && args[0] === (tool!.startsWith("python") ? "-c" : "-e") && args[1]) continue;
+    }
+    if (!scratchMutation(tool!, args, disposable, readable)) return false;
+  }
+  return true;
+}
+
+function absent(file: string): boolean {
+  try { return fs.lstatSync(file, { throwIfNoEntry: false }) === undefined; }
+  catch { return false; }
 }

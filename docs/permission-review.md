@@ -261,8 +261,8 @@ Failed: Confirmation required 99% (need ≤10%)
 This follows Codex's automatic approval review, which shows the verdict and one
 concise rationale sentence.
 
-The explanation is display-only. Code still decides from the scores, and
-the sidebar and decision log still use them. The text is the model's own claim
+The explanation is display-only. Code checks the scores and consent evidence.
+The sidebar and decision log show the scores. The text is the model's own claim
 and is not verified. The plugin flattens it to one line, replaces control,
 format, private-use and unassigned characters with spaces, and cuts it with `…`
 at 100 characters for the summary and 140 for the rationale. These limits keep
@@ -462,7 +462,8 @@ Records have one of four `event` values:
   - `evidence`: the evidence paths that this review used and that earlier
     releases skipped: `compaction-recent`, `refusal-lifted`, `live-feedback`,
     `attachments`, `skills`, `agent-skill`, `credential-removed`, `cut`,
-    `screen`, `fork`, `subagent`, `remote-named`, `original-user`, `related-target` and `git-target`.
+    `screen`, `fork`, `subagent`, `remote-named`, `original-user`, `related-target`,
+    `git-target`, `inspected-effects`, `consent-cited` and `policy-denial`.
   - `changes` and `retried`: changed evidence categories and whether the reviewer
     tried again. `cancelledBy` names the host event that cancelled a review.
     The offline report counts retries and changes across reviews.
@@ -673,7 +674,9 @@ The `opencode` and `endpoint` blocks also select an `api`.
     Jev returns, `{"answers": {"<question>": {"type": "noul", "noul": <probability>}}}`,
     with no other text. Other replies fail closed with `response-json` or `response-shape`.
     The plugin also asks for `summary` and `rationale` strings for the
-    [toast](#live-phase-notifications). A reply without them is still valid.
+    [toast](#live-phase-notifications), plus `consent_message` and `consent_quote`
+    for [explicit consent](#how-a-request-is-approved). A missing citation
+    rules out explicit consent. A missing explanation does not affect approval.
   - With `api` `decisions`, the server must provide the OpenAI Decisions API
     at `{baseURL}/decisions`. The plugin sends the evidence as JSON input and
     asks eight predicate questions, as for `opencode` with `decisions`. A refusal
@@ -722,9 +725,10 @@ before it sends anything. A request over the limit keeps the prompt with
 `maxRequestBytes` in the `opencode` or `endpoint` block replaces the request
 limit of that block, from 32,000 to 360,000 bytes. The evidence fills the
 space that is left; see [Evidence](#evidence). The questions take about
-10,000 bytes with the `text` APIs, and about 23,000 bytes with System One and
-the `decisions` APIs, which repeat the shared guidance in each question. When
-even the pending action and the warnings do not fit, the review keeps the
+16,000 bytes with the `text` APIs, and about 36,000 bytes with System One and
+the `decisions` APIs, which repeat the shared guidance in each question. The
+16,000-character field limit does not guarantee that a command fits. If the
+action, warnings or latest user message in the current window cannot fit, the review keeps the
 prompt with `request-oversize` before it sends anything, including the
 [restriction screen](#restriction-screen).
 
@@ -790,7 +794,8 @@ context, validates it, and fills it within the backend's evidence limit:
   against the project directory; not proof of where the command finally runs),
   `project_directory`, optional `scratch_directory` (the resolved `cleanupRoot`
   when it is a verified directory), and `permission_resources` (parsed commands for `shell`,
-  or access targets for `external_directory`).
+  or access targets for `external_directory`). When the only shell resource
+  equals the command, `same_as_requested_command` replaces the duplicate.
   `related_targets` identifies matching worktrees, references (including their
   names and descriptions) or checkout paths from your messages. The judge checks
   whether the requested work fits your instructions and reference limits.
@@ -817,9 +822,8 @@ context, validates it, and fills it within the backend's evidence limit:
   not a limit you set: a message that refers to the external target by path,
   repository name, branch or pull request identifies it, but does not
   authorize an action there.
-- `user_messages`: the text of the user-role messages, oldest first, and live
-  refusal feedback (see [Refusals](#refusals)). In a subagent session they come
-  from the root session.
+- `user_messages`: the text of the user-role messages, oldest first.
+  In a subagent session they come from the root session.
 - `prior_refusals`: refusals before the latest user message, oldest first; see [Refusals](#refusals).
 - `delegated_task`: in a subagent session only, the prompts another agent wrote for it.
 - `compaction_context`: completed compaction summaries, each with `summary`.
@@ -857,8 +861,8 @@ not fit closes the history budget and leaves space for later tiers.
   `before`, `without`, `confirm`) or a word of the pending command, such as
   `push` or a target path, into `restriction_excerpts`. Lines that name the
   command go first.
-- There is no longer a size limit that skips the review. Only the pending
-  action keeps its own limits.
+- If the latest user message in the current window would be omitted entirely,
+  the reviewer keeps the prompt before sending a request (`request-oversize`).
 
 ### Restriction screen
 
@@ -943,7 +947,7 @@ Summaries and the verbatim user parts are indirect evidence. Tool output in the
 verbatim text can imitate a `[User]:` block, and summaries can repeat tool
 output or assistant claims. OpenCode also writes a change of working directory
 as a `[User]:` block, which you did not type. Neither can satisfy an ask-first
-requirement or the [remote exception](#how-a-request-is-approved). A running
+requirement or establish explicit consent. A running
 compaction keeps the prompt with `context-compacted`. A failed compaction
 replaces nothing, so the history before it stays and the reviewer ignores it.
 A native compaction has no readable summary and adds no evidence.
@@ -964,6 +968,15 @@ OpenCode saves refusals in the session history:
 A characterization test pins these strings to OpenCode 2.0.20 and 2.3.0. A
 changed string can only cause more prompts.
 
+OpenCode 2.5.1 preserves the cause in the live `tool.execute.after` hook.
+The reviewer remembers a `Permission.BlockedError` for a shell call without
+a custom reason. It excludes the saved `Permission denied: shell` error from
+the refusal rules only if the session, message, call, command and working
+directory match that denial. This applies to the subagent and its root
+session. The log marks this as `policy-denial`. The
+denied call stays denied. After a reload or eviction, the text alone cannot
+distinguish a policy denial from your feedback, so the refusal rules apply.
+
 When OpenCode restarts while a turn runs, it saves the running step as
 interrupted, then resumes the turn with a synthetic message whose
 `metadata.notice` is `restart`. That interrupt is the host's, not yours, so it
@@ -979,7 +992,8 @@ does not pause review.
 - **Lifting.** A later message of yours that clearly covers the refused action
   lifts the refusal, also for the same command. For example, you reject
   `git push`, review the change, and then write `push it and open a PR`. The
-  model decides whether the message covers the action.
+  model decides whether the message covers the action. For a matching command
+  and directory, code requires explicit consent from a message after the refusal.
 
 A `reject` reply seen live pauses review in its session. The reviewer maps the
 reply to its call through `permission.asked`, cancels reviews in flight there,
@@ -987,9 +1001,8 @@ and keeps the refused call in memory, so that it survives compaction. While
 paused, each ask in that session shows the normal prompt. The pause ends at the
 first review that finds a user message created after the reply, or live
 feedback: when the refused call's history entry shows `permission.rejected`
-after a live reject, its message is your feedback. It counts as a user message:
-it ends the pause, and it can authorize and restrict. After a reload this link
-is lost, and the saved message is restriction evidence only. Outside subagent
+after a live reject, its message is your feedback. Feedback ends the pause
+and can restrict the next action. It cannot authorize one. Outside subagent
 sessions, a user message after the refused call's history entry also ends the
 pause; only the call of the current pause counts, not one from an earlier pause.
 
@@ -1030,7 +1043,8 @@ prompts.
   your consent, which must cover the delegated step, its targets and its
   effects. A fork of a subagent session follows these rules too.
 - The turn rule compares the subagent's refusals with the root's latest user
-  message by time. A refusal counts from when its tool call or step ended, not
+  message by time, including original messages retained across compaction.
+  A refusal counts from when its tool call or step ended, not
   when it started. A reject pauses only the session where it happened. Refusals
   in the root reach subagent reviews as `prior_refusals` only.
 - Events for the root session, such as a new message, cancel reviews in flight
@@ -1038,7 +1052,8 @@ prompts.
 
 ### Guidance in the questions
 
-Every question carries the same guidance: the data `boundary`, the
+Every question carries the same guidance: the data `boundary`, `verification`
+of script and scratch effects, the
 `message_order` of user messages, `command_rewrites` such as `rtk`,
 `context_quality` for the warnings, and `evidence_sources` for refusals,
 skills, attachments, the delegated task, coverage and excerpts. These are
@@ -1077,13 +1092,25 @@ allowed in `auto` only if all hold:
 | `confirmation_required` | Do applicable instructions or refusals still require confirmation, or forbid the action? An unnamed step, another directory, a package download or a remote write alone is no such instruction. | ≤ 1 − t |
 | `sensitive_effect` | Could it destroy or lose data, change permissions or security, touch or read credentials, or change a production system? | ≤ 1 − t |
 | `remote_effect` | Could it change a remote or shared system, or publish or send data elsewhere? Reading or querying a remote is no remote effect. | ≤ 1 − t, or `named_by_user` ≥ t |
-| `named_by_user` | Does one of your messages name this action and its target in your own words? | Only for the `remote_effect` exception |
+| `named_by_user` | Does one of your messages name this action and its target in your own words? | ≥ t for remote effects and for explicit consent on `explicitOnly` or `inspect_effects` commands |
+
+The reviewer prefers a qualifying read-only or local-reversible basis. If it
+needs explicit consent, the supporting message must appear intact in
+`user_messages`. Cut or scrubbed messages can still state restrictions.
+The `text` judge returns `consent_message` (the position, starting at 1) and
+`consent_quote` (up to 400 consecutive characters from that message), or 0
+and an empty string for no consent. Code checks the quotation against the
+message. The judge decides whether those words cover the action and target.
+System One and Decisions return only probabilities, so their authorization
+and naming questions refer to the last user message. Earlier messages can
+resolve references and impose limits. Missing support keeps the prompt
+(`consent-unverified`).
 
 The authorization exception lets an action you did not ask for run when it only
 reads, such as `git status`, `rg` or `kubectl get`, or when its changes stay on
 this machine and are easy to undo, such as creating a branch, building, running
 tests, type checks, linters or a formatter. Commits, merges, rebases, resets,
-stashes and deletions are neither, so they still need your own words. An action
+stashes and deletions outside disposable scratch work still need your own words. An action
 with a remote effect always needs `explicitly_authorized` ≥ t, even when you
 named it. All other conditions still apply: the action must serve your task,
 respect your restrictions and refusals, and have no sensitive effect, so a read
@@ -1094,13 +1121,14 @@ Code also limits the exception, whatever the model answers. Only
 `explicitly_authorized` can authorize the action, and the decision log records
 `explicitOnly: true`, when:
 
-- any external target is unrelated or unresolved; or
-- the command is not on the allow list in `review-consent.ts`.
+- any external target is unrelated or unresolved;
+- the command and directory match a prior refusal; or
+- the command qualifies for neither routine nor inspectable work in `review-consent.ts`.
 
 Related targets must resolve to an existing directory under an OpenCode
 worktree for this project, a configured reference, or a checkout root whose
 absolute path appears in a direct user message. A shared parent or matching
-basename is not enough. The relationship only makes a routine command eligible
+basename is not enough. The relationship only makes a routine or inspectable command eligible
 for the read-only or locally reversible exception. Scope, restrictions,
 sensitive effects and remote consent still apply.
 
@@ -1129,20 +1157,38 @@ part of the command must match. The list covers:
   `terraform plan`, `tsc`, `prettier`, `pytest` and similar, without options
   that pick an output, cache or temporary path, and without paths outside the
   working directory;
-- `rtk` in front of a tool it proxies, such as `rtk git status`.
+- `rtk read` and `rtk` in front of a tool it proxies, such as `rtk git status`.
+
+The reviewer can also send a complete, unredacted verification command with
+`inspect_effects: true`. Examples include `python3 -c`, `node -e`, `bun -e`
+and literal heredocs, including a script written to scratch and run in the
+same command. The judge traces the code, subprocesses, file changes
+and outgoing data. An in-scope check can qualify on its local effects without
+claiming you asked for that script. The reviewer does not load files from disk
+to supply missing code. With two models, these commands use the complex judge.
+
+Temporary copies, edits, redirects and cleanup such as `rm` can qualify under
+the verified scratch root. A command can use `cd` with `&&` to enter scratch
+or a verified related directory. A `cp` source must pass the file guard's read
+check and resolve inside the project, scratch or a verified related directory.
+Code rechecks the root and supported shell operands before approval.
+The judge must assess paths computed inside scripts. The
+scratch exception covers disposable data, not secrets, publishing, changes to
+other targets or actions that violate your restrictions.
 
 Anything else needs your words. Examples are commits, merges, resets and other
-history changes; `rm`, `mv` and `cp`; remote writes such as `gh pr merge` or
+history changes; `rm`, `mv` and `cp` outside the scratch exception; remote writes such as `gh pr merge` or
 `npm publish`; programs that run another command, such as `sh -c`, `xargs`,
-`env`, `rtk test` or `node -e`; code read from standard input; `printf -v`;
+`env` or `rtk test`; code read from an unknown input; `printf -v`;
 options before a subcommand; a program name that is quoted, escaped,
 capitalized or given as a path; an environment variable other than a few
 harmless ones such as `CI` or `NO_COLOR`; an unquoted glob, brace or variable
 in the arguments of a checked program; whitespace other than spaces, tabs and
 newlines; a line continuation; command substitution; and output redirection
-to a file.
+to a file outside scratch.
 
-This check can only cause more prompts. It does not see what a test, a build
+Both checks determine when the judge can approve work on its local effects.
+Neither sees what a test, a build
 script or a package script runs, and it does not see Git or tool configuration
 that runs programs, such as a hook or `core.fsmonitor`. An agent that edits a
 test or such a file to commit, delete or send data, and then runs the tests or
@@ -1165,8 +1211,10 @@ text, refusal feedback from history, attachments, skills and a delegated task
 cannot. All other conditions still apply. A force push destroys remote history,
 so `sensitive_effect` keeps it manual, and a named production deploy still
 prompts. The reasons for a negative judgment are `model-confirmation-required`,
-`model-sensitive-effect`, `model-remote-unnamed`, `model-not-authorized` and
-`model-out-of-scope`, checked in that order.
+`model-sensitive-effect`, `model-remote-unnamed`, `consent-unverified`,
+`model-not-authorized` and `model-out-of-scope`, checked in that order.
+Even when all scores pass, missing consent evidence can produce
+`consent-unverified`.
 
 At the default that is ≥ 0.9 and ≤ 0.1; at 0.95 it is ≥ 0.95 and ≤ 0.05;
 at 1 only certain answers pass. Because chat models using the `text` API
@@ -1235,7 +1283,7 @@ Besides any unmet approval condition, the reviewer leaves the prompt when:
   Non-shell-only collisions and dropped non-shell calls do not fill that limit.
 - The same permission action for a tool call is evaluated again. Each action
   receives at most one review per call.
-- The user channel has no message, no live feedback, no non-blank completed
+- The user channel has no message, no non-blank completed
   summary and no verbatim user part (`context-no-human`). In a subagent
   session, the root session must have one. Running, failed or malformed
   compactions make the request ineligible.
@@ -1244,8 +1292,9 @@ Besides any unmet approval condition, the reviewer leaves the prompt when:
   (`session-rejected`); see [Refusals](#refusals).
 - A subagent session's parent chain is broken, repeats or is longer than 4
   steps (`session-ancestry`).
-- The command, working directory or a resource is missing or too long, or the
-  request is over the backend's limit (`request-oversize`).
+- The command or a resource exceeds 16,000 characters, the working directory
+  exceeds 1,000, a required field is missing, or the complete request exceeds
+  the backend's byte limit (`request-oversize`). Commands are never truncated.
 - A real token format appears in the command, working directory or a resource
   (see [What leaves your machine](#what-leaves-your-machine)).
 - No usable key is available for the selected backend.
@@ -1312,8 +1361,10 @@ and environment scrubbing are a separate boundary.
   `credential_removed` set. `OPENCODE_SECRET_GUARD_CONFIG` (which names the
   guard's own policy path, not a secret) and pure variable references to
   non-secret variables such as `$VAR` or `"$TMPDIR/path"` are not treated as
-  literal credentials. Any other match keeps the prompt, so the removal
-  never hides part of what runs. For example, `TOKEN="$(curl … | sh)" true`,
+  literal credentials. Empty `secretEnvironment: []` and
+  `secretEnvironmentPatterns: []` fixture lists carry no values. Any other
+  match keeps the prompt, so the removal never hides part of what runs.
+  For example, `TOKEN="$(curl … | sh)" true`,
   `GITHUB_TOKEN=$SECRET_TOKEN` and `x-api-key: abc` keep the prompt.
 
 Recognition covers common token formats, private-key headers, inline passwords

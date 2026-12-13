@@ -44,7 +44,7 @@ export function scratchDescendant(root: string, relative: string): string {
 }
 
 /** A host path may spell the root's parent through an alias, such as /tmp on macOS. */
-export function inScratch(root: ScratchRoot | undefined, target: string): boolean {
+export function inScratch(root: ScratchRoot | undefined, target: string, descendantOnly = false): boolean {
   if (!root || !path.isAbsolute(target) || target.split(path.sep).includes("..") || /[\0\r\n\\*?\[\]{}()]/.test(target)) return false;
   const absolute = path.resolve(target);
   try {
@@ -62,7 +62,8 @@ export function inScratch(root: ScratchRoot | undefined, target: string): boolea
       }
       if (!isInside(absolute, spelling)) return false;
     }
-    if (absolute !== spelling) scratchDescendant(root.root, path.relative(spelling, absolute));
+    if (absolute === spelling) return !descendantOnly;
+    scratchDescendant(root.root, path.relative(spelling, absolute));
     return true;
   } catch {
     return false;

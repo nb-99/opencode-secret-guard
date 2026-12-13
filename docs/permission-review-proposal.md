@@ -18,7 +18,8 @@ Ask the judge to interpret the user's intent and constraints:
 2. What would change, where, and can the user undo it? Identify sensitive
    effects and any outstanding condition or requirement to ask first.
 3. If the effects require explicit consent, which user message covers the action
-   and the resolved target? Return the message ID or report missing evidence.
+   and the resolved target? The text judge now cites a message position and
+   an exact quotation. Probability-only judges use the last user message.
 
 Keep separate answers for restrictions and effects so code can enforce each.
 An in-scope read or reversible local step can proceed when the command checks
@@ -32,6 +33,9 @@ score override a prohibition or a sensitive effect.
 
 If daily use still shows the same problems, isolate them with paired examples:
 the same instruction before and after compaction, an intended branch and a
-different one, a related checkout and a same-named directory. Replay scores
+different one, a related checkout and a same-named directory. Compare the
+same script on a scratch copy and in the checkout, and a policy denial with
+a user rejection. Check whether approvals relied on the correct basis, even
+when both versions would allow the action. Replay scores
 for decision-rule changes. Changes to evidence or prompts need fresh judgments.
 Measure incorrect approvals and unnecessary prompts separately.
