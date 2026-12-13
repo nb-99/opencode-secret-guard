@@ -14,7 +14,7 @@ jobs:
         # The unit tests cover both modes on each system with a fake backend.
         # The kernel suite runs on each system's own backend.
         include:
-          - os: macos-15
+          - os: macos-latest
             kernel: true
           - os: ubuntu-latest
             kernel: true
@@ -44,8 +44,31 @@ jobs:
         if: matrix.kernel
         run: nix run .#integration
 
+  # Exercises the native OpenTUI renderer against package-lock.json without
+  # pulling its npm graph and platform FFI binaries into `nix flake check`.
+  render:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Install locked npm dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Headless OpenTUI prompt render check
+        run: nix run --inputs-from . nixpkgs#bun -- --conditions=browser tests/render-review-prompt.ts
+
   release:
-    needs: check
+    needs: [check, render]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     concurrency:
