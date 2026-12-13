@@ -95,7 +95,7 @@ This fragment shows only the relevant keys; merge it into your existing policy.
 | `logPayloads`         | `false` | `true` writes review requests, responses and delivered root user messages, even without a review, to the [payload log](#payload-log). |
 | `confidenceThreshold` | `0.9`   | A number above 0.5 and at most 1; see [How a request is approved](#how-a-request-is-approved). |
 | `backend`             | `jev`   | `jev`, `opencode` or `endpoint`; see [Backends](#backends).             |
-| `toasts`              | `all`   | `all` or `attention`; see [Live phase notifications](#live-phase-notifications). |
+| `toasts`              | `attention` | `attention` or `all`; see [Live phase notifications](#live-phase-notifications). |
 | `restrictionScreen`   | `true`  | `false` turns off the [restriction screen](#restriction-screen).        |
 | `opencode`            | none    | `{ "model", "complexModel", "api", "deadlineMs", "maxRequestBytes" }`. `model` is `provider/model` with an optional `#variant`. [`complexModel`](#choosing-a-judge) is optional. `api` is `decisions` (default, a decision model) or `text` (a chat model). `deadlineMs` defaults to 10000. Required with `backend` `opencode`, an error otherwise. |
 | `endpoint`            | none    | `{ "baseURL", "model", "apiKeyFile", "deadlineMs", "api", "maxRequestBytes" }`. `api` is `text` (default, `/chat/completions`), `decisions` (`/decisions`) or `systemone` (`/systemone`). Required with `backend` `endpoint`, an error otherwise. |
@@ -119,20 +119,32 @@ It shows the strongest warning, any verified Git push risk, failed checks with
 their effective limits and the selected judge when available. For example:
 
 ```text
-High risk · Force push to the default branch may discard commits. · Sensitive effect 98% (max 10%) · Explicit consent 24% (need 80%)
-Confirmation needed · Explicit consent 72% (need 80%)
+High risk · Force push to the default branch may discard commits. · Sensitivity 98% (max 10%) · Consent 24% (need 80%)
+Needs confirmation · Consent 72% (need 80%)
 ```
 
 The reviewer uses existing evidence and scores. A low approval score alone
 does not mean an action is dangerous. The labels do not change approval rules.
+Every display uses the same labels, symbols and colors:
 
-| Label | Meaning |
-| --- | --- |
-| High risk | Sensitive effect is at least `confidenceThreshold`, or Git evidence shows a force push or remote deletion. |
-| Warning | Sensitive effect exceeds `1 - confidenceThreshold`, or the push destination differs from the tracked upstream. |
-| Confirmation needed | Authorization, scope, confirmation or naming the remote target needs attention. |
-| Review unavailable | The review was skipped, failed, timed out or lost its supporting evidence. The prompt omits invalidated scores. Verified Git warnings can still appear. |
-| Would approve | The checks passed in `observe`. You still decide. |
+| Symbol | Label | Color | Meaning |
+| --- | --- | --- | --- |
+| `✖` | High risk | Error | Sensitivity is at least `confidenceThreshold`, or Git evidence shows a force push or remote deletion. |
+| `▲` | Warning | Orange, between error and warning | Sensitivity exceeds `1 - confidenceThreshold`, or the push destination differs from the tracked upstream. |
+| `●` | Needs confirmation | Warning | Consent, scope, confirmation or the remote check failed. |
+| `○` | Review unavailable | Muted | The review was skipped, failed, timed out or lost its supporting evidence. The prompt omits invalidated scores. Verified Git warnings can still appear. |
+| `✓` | Would approve | Success | The checks passed in `observe`. You still decide. In `auto`, the label is `Approved`. |
+| `…` | Reviewing | Info | The review is still running. |
+
+Each failed check has a short name and a sentence:
+
+| Check | Sentence | Fails when |
+| --- | --- | --- |
+| Consent | You did not clearly ask for this. | The authorization score is below the positive limit, or consent evidence is missing (`not verified`). |
+| Scope | Goes beyond the current task. | The scope score is below the positive limit. |
+| Confirmation | Looks like it needs your confirmation. | The confirmation score is above the negative limit. |
+| Sensitivity | May affect sensitive data or systems. | The sensitive-effect score is above the negative limit. |
+| Remote | Changes a remote system you did not name. | The remote-effect score is above the negative limit and you did not name the target. The display shows only the remote-effect score. |
 
 The first line ends with a short reference to the review and its tool call.
 The reviewer preserves any existing message and appends a machine-readable note:
@@ -150,20 +162,31 @@ decision. Answer any native prompt that remains.
 On OpenCode 2.5.1:
 
 - **Terminal:** The plugin reads the pending permission from OpenCode and adds
-  the warning above the prompt in [`session.composer.top`](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/tui/src/routes/session/index.tsx#L1825-L1856), even with the sidebar closed.
+  a callout above the prompt in [`session.composer.top`](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/tui/src/routes/session/index.tsx#L1825-L1856), even with the sidebar closed.
+  The callout has a left border and a tinted background in the severity color.
+  It shows the label as a badge, the action, the judge, any Git push risk, up to
+  three failed checks with their scores and limits, and a `Next:` line for
+  reasons you can act on.
   It follows the pinned request across overlapping asks, including subagents.
   If several requests arrive together or remain after switching sessions or
-  reconnecting, the plugin hides the section until it can identify the active
-  request. Live toasts remain available. Replies on any
+  reconnecting, the callout names no request. It shows how many requests are
+  pending and the strongest label until it can identify the active request.
+  Replies on any
   client remove the request. The [native prompt](https://github.com/anomalyco/opencode/issues/67437)
   currently omits the message. Recheck the slot if [#60907](https://github.com/anomalyco/opencode/pull/60907) lands.
 - **Desktop and web:** The [native approval dock](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/app/src/session/requests/session-permission-dock.tsx#L79-L86)
   shows the request message. For the [experimental desktop plugin](https://opencode.ai/docs/build/plugins/gui),
   list the package's `lib` directory in the desktop server's global
-  `opencode.json(c)`. Expand the colored composer pill for the checks and
-  judge. With multiple pending requests the pill shows
-  labels without scores. Open **Guard Review** from the session panel menu
-  for totals and up to four recent reviews. Select **Refresh** to update them.
+  `opencode.json(c)`. The composer pill shows the label and action in the
+  severity color. Expand it for the failed checks, the `Next:` step and the
+  judge. While a request other than `Would approve` is pending, the plugin
+  outlines the native approval dock and the pill in the severity color. With
+  multiple pending requests, the pill shows the count and the strongest label,
+  and its rows show labels without scores. While a review runs and nothing is
+  pending, the pill says `Reviewing <action>…`. Open **Guard review history**
+  from the session panel menu for the request awaiting you, the session totals,
+  the pass rate of each check and up to four recent reviews. The panel updates
+  live; select the refresh button to reload it.
   Mini omits the message and has no supported permission slot.
 - **iOS:** The tested iPhone app showed only the command before approval.
   Use the TUI or desktop app to see the review before deciding.
@@ -203,52 +226,61 @@ Hiding the sidebar hides the section, but does not stop reviews or notifications
 
 The section summarizes the current project-scoped session since the server started,
 including reviews from subagent sessions spawned under it (tagged `subagent` in
-`Latest` and in toasts). Clicking the `Guard Review` header collapses or expands
-the body, and persists the state in OpenCode's plugin storage (`view`), matching
-OpenCode's built-in sidebar sections:
+the latest review and in toasts). It puts the current state first. Clicking the
+`Guard` header collapses or expands the body, and clicking `Checks` shows or
+hides the pass rates. OpenCode's plugin storage (`view`) keeps both states:
 
 ```text
-▼ Guard Review
-11 reviews · auto · limits ≥90% ≤10%
-7 approved · 2 manual · 2 skipped
-Skips: context-rejected-turn 1, session-rejected 1
+▼ ⛨ Guard  AUTO  ≥90% ≤10%
+✖ High risk · shell · 14:04
+   AWAITING YOU
+  Force push to the default branch may
+  discard commits.
+  ✗ Sensitivity 98%  ✗ Consent 24%
+  Judge claude-haiku-4.5
 
-Session averages · passed/9 scored
-Authorization ━━━━━━━━━━  96%  8/9
-Within scope  ━━━━━━━━━━  95%  9/9
-Confirmation  ━─────────   7%  8/9
-Sensitive     ──────────   4%  8/9
-Remote        ━━────────  22%  9/9
+5 reviews this session
+████████████████████████████████
+2 approved  2 manual  1 skipped
 
-Latest – shell · skipped · 14:04
-  Review unavailable
-  context-rejected-turn
+▼ Checks · pass rate over 4 scored
+  Consent      ━━━━━━━━━━ 3/4 91%
+  Scope        ━━━━━━━━━━ 4/4 95%
+  Confirmation ━━━━━━━━━━ 3/4 12%
+  Sensitivity  ━━━━━━━━━━ 3/4 27%
+  Remote       ━━━━━━━━━━ 4/4 4%
 ```
 
-When collapsed, the header shows a short muted summary, for example
-`▶ Guard Review (11 reviews, 2 manual)`.
+When collapsed, the header shows the latest state and the review count, for
+example `▶ ⛨ Guard  AUTO  ≥90% ≤10%  ✖ High risk · 5 reviews`.
 
-- The first line shows the completed review count, mode and effective positive and negative limits.
-- The next line counts completed reviews by outcome and omits outcomes with no reviews:
+- The header shows the mode and the effective positive and negative limits.
+- The latest review comes first: the newest review in progress, otherwise the
+  newest completed review. `AWAITING YOU` marks a review whose request is still
+  pending. It shows the Git push risk, each failed check, changed evidence and
+  retry status, context warnings, a `Next:` step for reasons you can act on,
+  and the judge.
+- The bar splits completed reviews by outcome. The legend below it omits
+  outcomes with no reviews:
   - `approved` (`would approve` in `observe`): the model passed every check, and the reason is `model-approved`.
   - `manual`: the model scored the request, but approval did not apply. This includes
     negative judgments and passing judgments cancelled by a context change.
   - `skipped`: the reviewer did not call the model, for example `context-rejected-turn`.
   - `failed`: the model was called but returned no valid judgment.
-- `Skips` names the three most frequent skip reasons, when there are skips.
-- Each check row shows the average score over scored reviews and how many of
-  them passed that check at their own threshold. The bar and the percentage are
-  green when every scored review passed. Otherwise, they are amber.
-  The `Authorization` row averages the authorization score each review used:
+- Each check row shows how many scored reviews passed that check at their own
+  threshold, and the average score. The bar is green when every scored review
+  passed. Otherwise, it is orange and shorter.
+  The `Consent` row averages the authorization score each review used:
   the explicit score, or for an action without a remote effect that code did
   not mark `explicitOnly`, the highest of the explicit, read-only and local
   reversible scores.
   The `Remote` row averages the remote-effect score; a review passes it when
   that score is low enough or when you named the action (see [How a request is approved](#how-a-request-is-approved)).
   Skipped and failed reviews have no scores, so they do not affect the rows.
-- `Latest` shows the newest review in progress, otherwise the newest completed review.
-  It shows each failed check and its actual limit, changed evidence and retry status,
-  and any available reason, remedy and context warnings.
+
+The prompt footer also shows a short status chip, for example
+`⛨ auto · ✓ Approved · shell`. OpenCode hides the footer while a permission
+is pending, so the callout above the prompt covers that case.
 
 The session totals behind the section also count eligible asks, approvals
 that code cancelled (`invalidated`), restriction screen runs and skips by
@@ -273,62 +305,52 @@ The plugin does not bundle a separate UI runtime.
 
 #### Live phase notifications
 
-With `toasts` `all`, the default, each live phase can produce a toast in
-both modes. If the composer already shows the matching review, the TUI
-suppresses its completion toast.
+With `toasts` `attention`, the default, only a completed review that needs
+you produces a toast. That is a review that did not end in `allow` and either
+called the model (a judgment or a failed call) or has a reason with a `Next:`
+remedy. Progress, automatic approvals and skips without a remedy, such as an
+unsupported action, produce no toast. The sidebar still shows each of them.
+This follows Codex's automatic approval review, which shows progress in its
+status line and reports approvals silently. Every status carries the setting,
+so the TUI applies it without reading the policy. A status without the setting
+counts as `attention`.
+
+With `toasts` `all`, each live phase can produce a toast in both modes. If the
+composer already shows the matching review, the TUI suppresses its completion
+toast.
 
 | Phase | Meaning | Toast |
 | ----- | ------- | ----- |
 | `checking` | Review started; eligibility checks run before a model call. | Informational. |
 | `evaluating` | The reviewer starts the model request. Skipped reviews do not reach this phase. | Informational. |
-| `completed` | Review ended, including approvals, negative judgments, skipped requests and failures. | Error for high risk, otherwise success for applied `allow` or warning. |
+| `completed` | Review ended, including approvals, negative judgments, skipped requests and failures. | Colored by the label. |
 
 Duplicate or older live phase updates do not produce another toast.
-Automatic approvals and negative `auto` judgments therefore have notifications,
-even when no permission prompt appears. The reviewer emits completion status
-for skipped and failed reviews too.
+With `all`, automatic approvals and negative `auto` judgments therefore have
+notifications, even when no permission prompt appears. The reviewer emits
+completion status for skipped and failed reviews too.
 
-With `toasts` `attention`, only a completed review that needs you produces a
-toast. That is a review that did not end in `allow` and either called the model
-(a judgment or a failed call) or has a reason with a `Next:` remedy. Progress,
-automatic approvals and skips without a remedy, such as an unsupported action,
-produce no toast. The sidebar still shows each of them. This follows Codex's
-automatic approval review, which shows progress in its status line and
-reports approvals silently. Every status carries the setting, so the TUI
-applies it without reading the policy.
-
-For a valid judgment, the full toast shows a row per check. Each row shows
-its threshold, comparison direction and pass/fail result:
-
-- Authorization and scope must each be at least `confidenceThreshold`.
-- Confirmation and sensitive effect must each be at most `1 - confidenceThreshold`.
-- Remote effect must be at most `1 - confidenceThreshold`, or the
-  named-by-user score must be at least `confidenceThreshold`. The row shows
-  both scores, for example `Remote effect: 96%, named 94% (≤10% or named ≥90%; pass)`.
-
-At the default threshold, the limits are ≥ 90% and ≤ 10%, or ≥ 80% and ≤ 10% with `text`.
-The display does not replace the [per-answer approval rules](#how-a-request-is-approved).
-It does not invent missing scores. It shows `not evaluated` before a model call,
-`pending` during evaluation, and `unavailable` after a call without a valid judgment.
-
-When a `text` response includes a valid explanation, the toast shows only the
-failed checks and their limits. It omits the model's prose, which can repeat
-private content. For example:
+A toast is short. Its title is the symbol, the label and the action. Its body
+names the strongest reason with a count of the others, the `Next:` step when
+there is one, and a pointer to the sidebar. For example:
 
 ```text
-Manual approval required
-Auto mode · shell
-Failed: Confirmation required 99% (max 10%)
+✖ High risk · shell
+Force push to the default branch may discard commits. +2 more
+Details in the Guard sidebar.
 ```
 
-The review history shows the model's explanation for context. The plugin
+Toasts never show the model's prose, which can repeat private content, or
+score tables. The sidebar and the desktop history show the details.
+At the default threshold, the limits are ≥ 90% and ≤ 10%, or ≥ 80% and ≤ 10% with `text`.
+The display does not replace the [per-answer approval rules](#how-a-request-is-approved).
+It does not invent missing scores.
+
+The sidebar and the desktop review history show the model's explanation for context. The plugin
 limits the summary to 100 characters and the rationale to 140 characters.
 Approval depends on the scores and consent evidence, not the explanation.
-An explanation that is missing, blank, not text or credential-like is dropped,
-and the toast shows the score rows. Other APIs return no explanation.
-With the `text` API, every status also carries `explains: true`. Its toasts
-then omit the `Scores: not evaluated`, `pending` and `unavailable` lines;
-the heading already says whether the review is pending, skipped or failed.
+An explanation that is missing, blank, not text or credential-like is dropped.
+Other APIs return no explanation.
 
 `proposed` records the model's verdict when it returns a valid judgment; otherwise it is `ask`.
 `applied` records the permission effect at the reviewer's hook exit.
@@ -336,7 +358,7 @@ It does not prove that a command ran or that later hooks kept that effect.
 If context changes after a passing judgment, the review keeps all its scores
 and proposed `allow`, but applies `ask` with the invalidation reason.
 In `observe`, even a valid proposed `allow` leaves manual approval in place.
-For reasons with a remedy, the sidebar's latest review and the toast also show a `Next:` line.
+For reasons with a remedy, the callout, the sidebar's latest review and the toast also show a `Next:` line.
 `guidanceFor` selects fixed, safe text from a validated reason code.
 It covers credential problems, timeouts and `events-unavailable`.
 
@@ -644,8 +666,8 @@ programs.opencode-secret-guard.permissionReview = {
   mode = "observe";
   logPayloads = false;
   confidenceThreshold = 0.9;
-  # Optional; "attention" hides progress and approval toasts.
-  toasts = "all";
+  # Optional; "all" also shows progress and approval toasts.
+  toasts = "attention";
   # Optional; false turns off the restriction screen.
   restrictionScreen = true;
   # Optional; the default is jev.
