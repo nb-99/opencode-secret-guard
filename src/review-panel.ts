@@ -166,10 +166,10 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
       const stop = display.onReconnect(() => {
         const current = ++generation;
         setRefreshing(true);
-        // The host coalesces sync calls. Ignore the cached list until replies missed offline have cleared.
-        void Promise.all(family().map(async (child) => session.permission.sync(child))).then(() => {
+        // The host coalesces sync calls. Wait for them to settle so a transient error never wedges the prompt.
+        void Promise.allSettled(family().map(async (child) => session.permission.sync(child))).then(() => {
           if (current === generation && id === props.sessionID) setRefreshing(false);
-        }).catch(() => { /* Keep the toast fallback on a failed refresh. */ });
+        });
       });
       onCleanup(() => { generation++; stop(); });
     });

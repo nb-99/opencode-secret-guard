@@ -87,6 +87,7 @@ in
         cp ${../bin/opencode-secret-guard} pkg/bin/opencode-secret-guard
         mkdir -p node_modules
         ln -s ${zod} node_modules/zod
+        ln -s ${tuiTypes.solidJs} node_modules/solid-js
         export HOME="$TMPDIR"
         export OPENCODE_SECRET_GUARD_CONFIG=${testPolicy}
         git config --global user.email test@example.com
