@@ -501,6 +501,13 @@ describe("failedChecks", () => {
     expect(failedChecks(completed({}))).toEqual([]);
   });
 
+  test("a failed Consent check shows the explicit score, not a stronger read-only or undoable one", () => {
+    const review = completed({ explicitOnly: true, scores: scores({ explicitly_authorized: 0.4, read_only: 0.85, local_reversible: 0.7, confirmation_required: 0 }) });
+    expect(failedChecks(review)).toEqual([{ key: "explicitly_authorized", score: "40%", limit: "need 90%" }]);
+    const unproven = completed({ scores: scores({ explicitly_authorized: 0.4, read_only: 0.85, confirmation_required: 0 }) });
+    expect(failedChecks(unproven)).toEqual([{ key: "explicitly_authorized", score: "40%", limit: "need 90%" }]);
+  });
+
   test("shows changed evidence and parses its fields strictly", () => {
     const input = completed({ proposed: "allow", reason: "context-changed", changes: ["skill", "compaction"], retried: false, related: true });
     expect(parseReviewStatus(input)).toEqual(input);

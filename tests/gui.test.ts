@@ -1,5 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
 import guiDefault, {
+  attentionCss,
   composerPillView,
   pendingPermissions,
   setupGui,
@@ -281,7 +282,7 @@ describe("ComposerPill pending reviews", () => {
     const evaluating = status({ phase: "evaluating", proposed: undefined, applied: undefined, reason: undefined, scores: undefined });
     expect(composerPillView(session, { icon, latest: () => evaluating })).toMatchObject({
       label: "Reviewing bash…", icon: "severity-reviewing",
-      rows: [{ id: "reviewing", label: "The reviewer is evaluating this request" }],
+      rows: [{ id: "reviewing", label: "The reviewer is evaluating this request." }],
     });
     expect(composerPillView(session, { icon, latest: () => status() })).toBeUndefined();
   });
@@ -493,6 +494,57 @@ describe("setupGui fake host integration", () => {
     const view = pill.show({ session });
     expect(view?.rows?.some((row) => row.id === "open-history")).toBe(false);
     cleanup();
+  });
+
+  test("an update in another session of the same location does not re-render the history panel", async () => {
+    const Panel = Symbol("Panel");
+    const added: unknown[] = [];
+    let emit!: (data: ReviewStatus) => void;
+    const base = makeSession();
+    const session: GuiSession = {
+      ...base,
+      server: {
+        ...base.server,
+        data: {
+          ...base.server.data,
+          listen(handler) {
+            emit = (data) => handler({ details: { type: "rpc.opencode-secret-guard.jev.review", location: { directory: "/synthetic/project" }, data } });
+            return () => {};
+          },
+        },
+      },
+    };
+    const fakeSolid = createFakeSolid();
+    const cleanup = setupGui({ id: "opencode-secret-guard", add(_registry, item) { added.push(item); return () => {}; } },
+      { gui: { Panel }, solid: fakeSolid.solid, solidWeb: fakeSolid.solidWeb });
+    const panel = added[0] as { render(props: { session: GuiSession }): FakeNode };
+    const rendered = panel.render({ session });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    let renders = 0;
+    fakeSolid.solid.createEffect(() => { renders++; collectText(rendered); });
+    expect(renders).toBe(1);
+    emit(status({ sessionID: "session-other", reviewID: "other" }));
+    expect(renders).toBe(1);
+    emit(status({ sessionID: "child", rootSessionID: "session-1", reviewID: "child" }));
+    expect(renders).toBe(2);
+    expect(collectText(rendered).join("\n")).toContain("bash · subagent");
+    emit(status({ reviewID: "own" }));
+    expect(renders).toBe(3);
+    cleanup();
+    fakeSolid.cleanup();
+  });
+
+  test("the attention style outlines the dock and the pill this plugin titled", () => {
+    expect(attentionCss(undefined)).toBeUndefined();
+    expect(attentionCss("pass")).toBeUndefined();
+    const css = attentionCss("warning")!;
+    expect(css).toContain('[data-component="dock-prompt"][data-kind="permission"]');
+    expect(css).toContain("0 0 0 1.5px var(--sg-warning)");
+    const selector = /\[data-slot="session-plugin-pill"\]\[aria-label\^="([^"]+)"\]/.exec(css)?.[1];
+    const pill = composerPillView(makeSession({ permissions: { "session-1": [reviewedPermission(status())] } }), { icon: (key) => key });
+    expect(selector).toBe("Guard · ");
+    expect(pill?.title).toStartWith(selector!);
+    for (const severity of ["high", "confirm", "unavailable"] as const) expect(attentionCss(severity)).toContain(`var(--sg-${severity})`);
   });
 
 });

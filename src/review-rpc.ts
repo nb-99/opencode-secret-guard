@@ -1,7 +1,7 @@
 import {
   CHECK_KEYS, createReviewStatusStore, MAX_RATIONALE_CHARS, MAX_SESSION_REVIEWS, MAX_SUMMARY_CHARS, PUSH_WARNINGS, REVIEW_CHANGES, SCORE_KEYS, type ReviewStatus,
 } from "./review-status.ts";
-import { createReviewSummaryStore, MAX_SKIP_REASONS, type ReviewSummary } from "./review-summary.ts";
+import { createReviewSummaryStore, type ReviewSummary } from "./review-summary.ts";
 
 // OpenCode 2.2.5 builds RPC validators with Effect 4, which rejects JSON Schema
 // `pattern`. Both ends apply the character patterns in parseReviewStatus instead.
@@ -24,13 +24,6 @@ const summary = {
     sessionID: id, workspaceID: { anyOf: [id, { type: "null" }] }, mode, threshold,
     reviews: count, approved: count, manual: count, skipped: count, failed: count, scored: count,
     eligible: count, invalidated: count, screens: count,
-    skips: {
-      type: "array", maxItems: MAX_SKIP_REASONS,
-      items: {
-        type: "object", additionalProperties: false,
-        properties: { reason, count }, required: ["reason", "count"],
-      },
-    },
     average: scores,
     authorization: probability,
     passed: {
@@ -41,7 +34,7 @@ const summary = {
   },
   required: [
     "sessionID", "workspaceID", "mode", "threshold", "reviews", "approved", "manual", "skipped", "failed", "scored",
-    "eligible", "invalidated", "screens", "skips", "passed",
+    "eligible", "invalidated", "screens", "passed",
   ],
   additionalProperties: false,
 };

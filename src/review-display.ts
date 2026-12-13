@@ -2,7 +2,7 @@ import { JevRpc } from "./review-rpc.ts";
 import { nextStep } from "./review-notes.ts";
 import { matchesReview, reviewPrompt, type PendingPermission } from "./review-prompt.ts";
 import { createReviewStatusStore, MAX_REVIEW_STATUSES, parseReviewStatus, statusForSession, wantsToast, type ReviewAvailability, type ReviewStatus } from "./review-status.ts";
-import { CHECKS, INDICATORS, TOAST_VARIANTS } from "./review-vocabulary.ts";
+import { checkSentence, INDICATORS, nextText, REVIEWING_PHASES, TOAST_VARIANTS } from "./review-vocabulary.ts";
 import { readReviewSnapshot, type ReviewClient } from "./review-snapshot.ts";
 import { parseReviewSummary, type ReviewSummary } from "./review-summary.ts";
 
@@ -36,33 +36,39 @@ export function reviewToast(status: ReviewStatus): Toast {
   const where = `${status.action}${status.rootSessionID ? " · subagent" : ""}`;
   if (status.phase !== "completed") {
     return {
-      title: `${INDICATORS.reviewing.glyph} Reviewing ${where}…`,
-      message: status.phase === "checking" ? "Checking whether Guard can review this request." : "The reviewer is evaluating this request.",
-      variant: "info", duration: 4_000,
+      title: `${INDICATORS.reviewing.glyph} ${INDICATORS.reviewing.label} ${where}…`,
+      message: REVIEWING_PHASES[status.phase], variant: "info", duration: 4_000,
     };
   }
   const review = reviewPrompt(status);
+  // A risky push keeps its color after the request is settled.
+  const risky = review.severity === "high" || review.severity === "warning";
   const lines = (...rest: string[]) => [...(review.effect ? [review.effect] : []), ...rest].join("\n");
   if (status.applied === "deny") {
-    return { title: `Denied · ${where}`, message: lines("Denied; the review did not override it."), variant: "warning", duration: 10_000 };
+    return {
+      title: `Denied · ${where}`, message: lines("Denied; the review did not override it."),
+      variant: risky ? TOAST_VARIANTS[review.severity] : "warning", duration: 10_000,
+    };
   }
   if (status.applied === "allow") {
-    return status.proposed === "allow" && status.reason === "model-approved"
-      ? { title: `${INDICATORS.pass.glyph} Approved · ${where}`, message: lines("All checks passed."), variant: "success", duration: 10_000 }
-      : { title: `Allowed · ${where}`, message: lines("Allowed; the review did not approve it."), variant: "info", duration: 10_000 };
+    if (status.mode === "auto" && status.proposed === "allow" && status.reason === "model-approved") {
+      // A push warning replaces the Approved label, so the message keeps the approval.
+      const approved = review.severity === "pass" ? "All checks passed." : "Approved; all checks passed.";
+      return {
+        title: `${INDICATORS[review.severity].glyph} ${review.label} · ${where}`, message: lines(approved),
+        variant: TOAST_VARIANTS[review.severity], duration: 10_000,
+      };
+    }
+    const why = status.mode === "observe" ? "Allowed; observe mode applies no approval." : "Allowed; the review did not approve it.";
+    return { title: `Allowed · ${where}`, message: lines(why), variant: risky ? TOAST_VARIANTS[review.severity] : "info", duration: 10_000 };
   }
-  const reasons = [
-    ...(review.effect ? [review.effect] : []),
-    ...review.checks.map((check) => check.score === undefined ? CHECKS[check.key].sentence :
-      `${CHECKS[check.key].sentence.slice(0, -1)} (${check.score}).`),
-    ...review.notes,
-  ];
-  const next = nextStep(status.reason!);
+  const reasons = [...(review.effect ? [review.effect] : []), ...review.checks.map(checkSentence), ...review.notes];
+  const next = nextStep(status.reason);
   return {
     title: `${INDICATORS[review.severity].glyph} ${review.label} · ${where}`,
     message: [
       `${reasons[0]}${reasons.length > 1 ? ` +${reasons.length - 1} more` : ""}`,
-      ...(next ? [`Next: ${next}`] : []),
+      ...(next ? [nextText(next)] : []),
       "Details in the Guard sidebar.",
     ].join("\n"),
     variant: TOAST_VARIANTS[review.severity], duration: 10_000,

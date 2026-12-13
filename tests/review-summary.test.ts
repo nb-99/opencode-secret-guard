@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { MAX_REVIEW_STATUSES, type ReviewScores, type ReviewStatus } from "../src/review-status.ts";
 import {
-  createReviewSummaryStore, lineText, MAX_SKIP_REASONS, panelSection, parseReviewSummary, reviewOutcome, type PanelLine, type PanelSection,
+  createReviewSummaryStore, lineText, panelSection, parseReviewSummary, reviewOutcome, type PanelLine, type PanelSection,
   type ReviewSummary,
 } from "../src/review-summary.ts";
 
@@ -25,7 +25,7 @@ function summary(overrides: Partial<ReviewSummary> = {}): ReviewSummary {
   return {
     sessionID: "session-1", workspaceID: null, mode: "auto", threshold: 0.9,
     reviews: 4, approved: 2, manual: 1, skipped: 1, failed: 0, scored: 3,
-    eligible: 3, invalidated: 0, screens: 1, skips: [{ reason: "context-rejected-turn", count: 1 }],
+    eligible: 3, invalidated: 0, screens: 1,
     average: scores(0.96, 0.95, 0.07, 0.04, 0.3, 0.6),
     authorization: 0.96,
     passed: passed(2, 3, 3, 3, 2),
@@ -67,7 +67,7 @@ describe("createReviewSummaryStore", () => {
     expect(counts).toEqual({
       sessionID: "session-1", workspaceID: null, mode: "auto", threshold: 0.93,
       reviews: 4, approved: 1, manual: 2, skipped: 1, failed: 0, scored: 3,
-      eligible: 1, invalidated: 0, screens: 0, skips: [{ reason: "context-rejected-turn", count: 1 }],
+      eligible: 1, invalidated: 0, screens: 0,
       // The remote check passes through the user naming the action.
       passed: passed(1, 3, 2, 2, 2),
     });
@@ -94,7 +94,7 @@ describe("createReviewSummaryStore", () => {
     expect(only.passed.explicitly_authorized).toBe(0);
   });
 
-  test("counts eligible asks, invalidated approvals, screen runs and skips by reason", () => {
+  test("counts eligible asks, invalidated approvals and screen runs", () => {
     const store = createReviewSummaryStore();
     store.add(completed({ reviewID: "r1", proposed: "allow", reason: "context-changed", scores: scores(1, 1, 0, 0), eligible: true, screened: true }));
     store.add(completed({ reviewID: "r2", modelCalled: false, reason: "session-rejected", eligible: true }));
@@ -102,19 +102,7 @@ describe("createReviewSummaryStore", () => {
     const last = store.add(completed({ reviewID: "r4", modelCalled: false, reason: "session-rejected", eligible: true }))!;
     expect(last).toMatchObject({
       reviews: 4, manual: 1, skipped: 3, eligible: 3, invalidated: 1, screens: 1,
-      skips: [{ reason: "session-rejected", count: 2 }, { reason: "action-unsupported", count: 1 }],
     });
-  });
-
-  test("keeps at most the skip reasons it can show and counts the rest as other", () => {
-    const store = createReviewSummaryStore();
-    let last: ReviewSummary | undefined;
-    for (let index = 0; index < MAX_SKIP_REASONS + 3; index++) {
-      last = store.add(completed({ reviewID: `r${index}`, modelCalled: false, reason: `reason-${index}` }));
-    }
-    expect(last!.skips).toHaveLength(MAX_SKIP_REASONS);
-    expect(last!.skips[0]).toEqual({ reason: "other", count: 4 });
-    expect(parseReviewSummary(last)).toEqual(last);
   });
 
   test("omits the average until a review has scores", () => {
@@ -123,7 +111,7 @@ describe("createReviewSummaryStore", () => {
     expect(result).toEqual({
       sessionID: "session-1", workspaceID: null, mode: "auto", threshold: 0.9,
       reviews: 1, approved: 0, manual: 0, skipped: 1, failed: 0, scored: 0,
-      eligible: 0, invalidated: 0, screens: 0, skips: [{ reason: "context-rejected-turn", count: 1 }],
+      eligible: 0, invalidated: 0, screens: 0,
       passed: passed(0, 0, 0, 0, 0),
     });
   });
@@ -175,9 +163,6 @@ describe("parseReviewSummary", () => {
       summary({ threshold: 0.5 }), { ...summary(), mode: "off" }, withoutAverage,
       summary({ scored: 0, passed: passed(0, 0, 0, 0, 0) }),
       summary({ eligible: 5 }), summary({ invalidated: 2 }), summary({ screens: -1 }),
-      summary({ skips: [] }), summary({ skips: [{ reason: "Bad reason", count: 1 }] }),
-      summary({ skips: [{ reason: "a", count: 1 }, { reason: "a", count: 0 }] }),
-      { ...summary(), skips: undefined },
     ]) expect(parseReviewSummary(value)).toBeUndefined();
   });
 });
@@ -221,7 +206,7 @@ describe("panelSection", () => {
       header: "⛨ Guard  AUTO  ≥90% ≤10%",
       collapsed: "○ Review unavailable · 4 reviews",
       notices: [],
-      latest: ["○ Review unavailable · bash · 14:04", "You already rejected a request this turn"],
+      latest: ["○ Review unavailable · bash · 14:04", "You already rejected a request this turn", "Reason: context-rejected-turn"],
       totals,
       checks,
     });
@@ -229,7 +214,7 @@ describe("panelSection", () => {
 
   test("colors a check by whether every review passed it", () => {
     const rows = panelSection(summary(), undefined, { ok: true }, false, clock)!.checks!.rows;
-    expect(rows.map((row) => row[1]!.tone)).toEqual(["caution", "success", "success", "success", "caution"]);
+    expect(rows.map((row) => row[1]!.tone)).toEqual(["warning", "pass", "pass", "pass", "warning"]);
     expect(rows.map((row) => row[2]!.tone)).toEqual(["faint", "faint", "faint", "faint", "faint"]);
     expect(rows.map((row) => row[1]!.text.length)).toEqual([7, 10, 10, 10, 7]);
   });
@@ -243,7 +228,7 @@ describe("panelSection", () => {
   });
 
   test("uses observe wording and says when nothing was scored yet", () => {
-    const observed = summary({ mode: "observe", reviews: 1, approved: 1, manual: 0, skipped: 0, scored: 1, skips: [],
+    const observed = summary({ mode: "observe", reviews: 1, approved: 1, manual: 0, skipped: 0, scored: 1,
       passed: passed(1, 1, 1, 1, 1) });
     const latest = completed({ mode: "observe", proposed: "allow", reason: "model-approved", scores: scores(0.96, 0.95, 0.07, 0.04) });
     expect(view(panelSection(observed, latest, { ok: true }, false, clock))).toMatchObject({
@@ -252,7 +237,7 @@ describe("panelSection", () => {
       latest: ["✓ Would approve · bash · 14:04", "All checks passed. You decide."],
       totals: ["1 review this session", "█".repeat(32), "1 would approve"],
     });
-    const unscored = summary({ reviews: 1, approved: 0, manual: 0, skipped: 1, scored: 0, skips: [{ reason: "busy", count: 1 }],
+    const unscored = summary({ reviews: 1, approved: 0, manual: 0, skipped: 1, scored: 0,
       passed: passed(0, 0, 0, 0, 0) });
     delete unscored.average;
     expect(view(panelSection(unscored, undefined, { ok: true }, false, clock))).toMatchObject({
@@ -262,14 +247,14 @@ describe("panelSection", () => {
 
   test("splits the outcome bar by count, with at least one cell for each outcome", () => {
     const bar = panelSection(summary({ reviews: 40, approved: 37, manual: 1, skipped: 1, failed: 1 }), undefined, { ok: true })!.totals[1]!;
-    expect(bar.map((segment) => [segment.text.length, segment.tone])).toEqual([[29, "success"], [1, "caution"], [1, "faint"], [1, "error"]]);
+    expect(bar.map((segment) => [segment.text.length, segment.tone])).toEqual([[29, "pass"], [1, "warning"], [1, "faint"], [1, "high"]]);
   });
 
   test("shows a review in progress in the collapsed header", () => {
     const evaluating = completed({ phase: "evaluating", proposed: undefined, applied: undefined, reason: undefined });
-    expect(view(panelSection(summary(), evaluating, { ok: true }, false, clock))!.collapsed).toBe("… reviewing bash · 4 reviews");
+    expect(view(panelSection(summary(), evaluating, { ok: true }, false, clock))!.collapsed).toBe("… Reviewing bash · 4 reviews");
     expect(view(panelSection(undefined, evaluating, undefined, false, clock))).toMatchObject({
-      collapsed: "… reviewing bash", latest: ["… Reviewing · bash · 14:04"],
+      collapsed: "… Reviewing bash", latest: ["… Reviewing · bash · 14:04"],
     });
   });
 
@@ -278,7 +263,8 @@ describe("panelSection", () => {
     expect(view(panelSection(undefined, failing, { ok: true }, false, clock))!.latest).toEqual([
       "○ Review unavailable · bash · 14:04",
       "No active OpenCode Zen connection",
-      "⚠ compacted context · outside-project access",
+      "Reason: auth-no-connection",
+      "⚠ Compacted context · Outside-project access",
       "→ Next: Connect OpenCode Zen with an API key in OpenCode, then retry.",
     ]);
   });
@@ -292,7 +278,7 @@ describe("panelSection", () => {
     const section = view(panelSection(summary(), latest, { ok: true }, false, clock))!;
     expect(section.header).toBe("⛨ Guard  AUTO  ≥80% ≤10%");
     expect(JSON.stringify(section)).not.toContain("Stale rationale");
-    expect(section.latest).toEqual(["○ Review unavailable · bash · 14:04", "The review context changed", "Changed: user · not retried"]);
+    expect(section.latest).toEqual(["○ Review unavailable · bash · 14:04", "The review context changed", "Reason: context-changed · Changed: user · not retried"]);
     const fractional = completed({
       threshold: 0.75, explains: true, reason: "model-out-of-scope", proposed: "ask", judge: "gpt-6-luna#low",
       scores: scores(1, 0.62, 0, 0), explanation: { summary: "Runs a script.", rationale: "Outside the task." },
@@ -305,7 +291,7 @@ describe("panelSection", () => {
         "Judge's explanation: Runs a script. Outside the task.",
       ],
     });
-    expect(awaiting.latest!.details[0]).toEqual([{ text: " AWAITING YOU ", tone: "warning", style: "badge" }]);
+    expect(awaiting.latest!.details[0]).toEqual([{ text: " AWAITING YOU ", tone: "confirm", style: "badge" }]);
   });
 
   test("pairs failed checks two to a line", () => {

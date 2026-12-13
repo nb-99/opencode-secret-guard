@@ -363,7 +363,8 @@ export function failedChecks(status: Pick<ReviewStatus, "scores" | "threshold" |
   if (!passes.sensitive_effect) checks.push({ key: "sensitive_effect", score: percent(scores.sensitive_effect), limit: max });
   if (consentUnverified) checks.push({ key: "explicitly_authorized", limit: "not verified" });
   else if (!passes.explicitly_authorized) {
-    checks.push({ key: "explicitly_authorized", score: percent(authorizationScore(scores, threshold, explicitOnly)), limit: need });
+    // Read-only and undoable scores can also pass this check, but only consent matches its sentence.
+    checks.push({ key: "explicitly_authorized", score: percent(scores.explicitly_authorized), limit: need });
   }
   if (!passes.within_scope) checks.push({ key: "within_scope", score: percent(scores.within_scope), limit: need });
   if (!passes.confirmation_required) checks.push({ key: "confirmation_required", score: percent(scores.confirmation_required), limit: max });

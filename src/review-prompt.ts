@@ -36,27 +36,73 @@ const effects: Record<PushWarning, string> = {
 };
 const EFFECTS: readonly string[] = Object.values(effects);
 
-function unavailableReason(reason?: string): string {
-  switch (reason) {
-    case "deadline": return "Review timed out";
-    case "auth-no-connection": return "No active OpenCode Zen connection";
-    case "action-unsupported": return "This action is outside the reviewer's scope";
-    case "agent-mismatch": return "The requesting agent changed";
-    case "call-unknown": case "no-tool-source": return "No matching tool call";
-    case "call-ambiguous": return "More than one tool call matched";
-    case "context-changed": return "The review context changed";
-    case "target-changed": return "The target changed during review";
-    case "call-changed": return "The tool call changed during review";
-    case "session-changed": return "The session changed during review";
-    case "scratch-changed": return "The scratch target changed during review";
-    case "context-rejected-turn": return "You already rejected a request this turn";
-    case "model-approved": return "Missing scores";
-    case "approval-cancelled": return "The approval was cancelled";
-    case "action-not-eligible": return "This request is not reviewed";
-  }
+/** Why a review has no judgment to show, as a fixed sentence without commas, so it fits the prompt message. */
+const UNAVAILABLE: Readonly<Record<string, string>> = {
+  deadline: "Review timed out",
+  "auth-unsupported": "This OpenCode does not share saved credentials with plugins",
+  "auth-no-connection": "No active OpenCode Zen connection",
+  "auth-unresolved": "The OpenCode Zen connection has no credential",
+  "auth-not-key": "The OpenCode Zen connection is not an API key",
+  "auth-empty-key": "The saved OpenCode Zen key is empty",
+  "auth-rejected": "OpenCode Zen rejected the saved key",
+  "auth-error": "OpenCode could not look up the OpenCode Zen connection",
+  "key-unreadable": "The reviewer key file cannot be read",
+  "key-empty": "The reviewer key file is empty",
+  "opencode-unsupported": "This OpenCode cannot run the configured reviewer API",
+  "opencode-model-unsupported": "The reviewer model does not fit the configured API",
+  "opencode-model-not-found": "The reviewer model was not found",
+  "opencode-invalid-request": "OpenCode rejected the review request",
+  "opencode-unavailable": "OpenCode cannot run the reviewer now",
+  "opencode-error": "OpenCode failed to run the reviewer",
+  "decision-error": "The reviewer refused a question",
+  "request-aborted": "The reviewer request was cancelled",
+  "response-read": "The reviewer's answer could not be read",
+  "response-json": "The reviewer's answer was unusable",
+  "response-shape": "The reviewer's answer was unusable",
+  "response-oversize": "The reviewer's answer was too large",
+  "request-oversize": "The review request was too large",
+  busy: "Another review was still running",
+  "events-unavailable": "The OpenCode event stream is not running",
+  "events-ended": "The OpenCode event stream stopped",
+  "input-shape": "The permission request was unusable",
+  "action-unsupported": "This action is outside the reviewer's scope",
+  "agent-mismatch": "The requesting agent changed",
+  "call-unknown": "No matching tool call",
+  "no-tool-source": "No matching tool call",
+  "call-ambiguous": "More than one tool call matched",
+  "call-shape": "The tool call was unusable",
+  "call-unserialisable": "The tool call was unusable",
+  "call-ended": "The tool call ended during review",
+  "context-shape": "The session history was unusable",
+  "context-compacted": "The session history is still being compacted",
+  "context-no-human": "The session has no message from you",
+  "history-incomplete": "The session history is incomplete",
+  "session-unknown": "The session could not be verified",
+  "session-location": "The session could not be verified",
+  "session-subpath": "The session could not be verified",
+  "session-ancestry": "The session could not be verified",
+  "session-event": "The session was interrupted",
+  "session-rejected": "You rejected a request in this session",
+  "context-changed": "The review context changed",
+  "target-changed": "The target changed during review",
+  "call-changed": "The tool call changed during review",
+  "session-changed": "The session changed during review",
+  "scratch-changed": "The scratch target changed during review",
+  "context-rejected-turn": "You already rejected a request this turn",
+  "model-approved": "Missing scores",
+};
+
+/** Transport failures carry a status or provider code; the sidebar shows the code itself. */
+const UNAVAILABLE_FAMILIES: readonly [prefix: string, sentence: string][] = [
+  ["opencode-provider-", "The model provider failed the request"],
+  ["http-", "The reviewer endpoint answered with an error"],
+];
+
+export function unavailableReason(reason?: string): string {
   if (!reason) return "Missing evidence";
-  if (reason.startsWith("auth-")) return "No usable OpenCode Zen key";
-  if (reason.startsWith("model-") || reason.startsWith("opencode-") || reason.startsWith("endpoint-")) return "The reviewer did not answer";
+  if (Object.hasOwn(UNAVAILABLE, reason)) return UNAVAILABLE[reason]!;
+  const family = UNAVAILABLE_FAMILIES.find(([prefix]) => reason.startsWith(prefix));
+  if (family) return family[1];
   const words = reason.replaceAll("-", " ");
   return `${words[0]!.toUpperCase()}${words.slice(1)}`;
 }

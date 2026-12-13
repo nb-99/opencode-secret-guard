@@ -7,29 +7,39 @@
 export const NOTE_PREFIX = "secret-guard review:";
 
 /**
- * What a person can do about a reason. Reasons without an entry need no
- * action beyond answering the prompt.
+ * What went wrong for a reason, and what a person can do about it. Reasons
+ * without an entry need no action beyond answering the prompt.
  */
-const REASON_GUIDANCE: Readonly<Record<string, string>> = {
-  "auth-unsupported": "this OpenCode does not expose saved credentials to plugins; review needs OpenCode V2.0.20 or later.",
-  "auth-no-connection": "no active OpenCode Zen connection; connect OpenCode Zen with an API key in OpenCode, then retry.",
-  "auth-unresolved": "the active OpenCode Zen connection did not resolve to a credential; reconnect it with an API key.",
-  "auth-not-key": "the active OpenCode Zen connection is not an API key (for example OAuth), which review does not support; connect with an API key.",
-  "auth-empty-key": "the saved OpenCode Zen API key is empty; reconnect with a valid key.",
-  "auth-error": "OpenCode failed while looking up the OpenCode Zen connection.",
-  "auth-rejected": "OpenCode Zen rejected the saved API key (HTTP 401); replace the key in OpenCode.",
-  "events-unavailable": "the OpenCode event stream is not running; restart OpenCode to resume review.",
-  deadline: "the review timed out.",
+const REASON_GUIDANCE: Readonly<Record<string, { cause: string; step?: string }>> = {
+  "auth-unsupported": { cause: "this OpenCode does not expose saved credentials to plugins", step: "Review needs OpenCode V2.0.20 or later." },
+  "auth-no-connection": { cause: "no active OpenCode Zen connection", step: "Connect OpenCode Zen with an API key in OpenCode, then retry." },
+  "auth-unresolved": { cause: "the active OpenCode Zen connection did not resolve to a credential", step: "Reconnect it with an API key." },
+  "auth-not-key": {
+    cause: "the active OpenCode Zen connection is not an API key (for example OAuth), which review does not support",
+    step: "Connect with an API key.",
+  },
+  "auth-empty-key": { cause: "the saved OpenCode Zen API key is empty", step: "Reconnect with a valid key." },
+  "auth-error": {
+    cause: "OpenCode failed while looking up the OpenCode Zen connection",
+    step: "Check the OpenCode Zen connection in OpenCode, then retry.",
+  },
+  "auth-rejected": { cause: "OpenCode Zen rejected the saved API key (HTTP 401)", step: "Replace the key in OpenCode." },
+  "events-unavailable": { cause: "the OpenCode event stream is not running", step: "Restart OpenCode to resume review." },
+  deadline: { cause: "the review timed out" },
 };
 
-export const guidanceFor = (reason: string): string | undefined =>
+const guidance = (reason: string) =>
   Object.prototype.hasOwnProperty.call(REASON_GUIDANCE, reason) ? REASON_GUIDANCE[reason] : undefined;
 
-/** The action part of a reason's guidance as a sentence, or undefined when there is nothing to do. */
-export function nextStep(reason: string): string | undefined {
-  const step = guidanceFor(reason)?.split("; ")[1];
-  return step && `${step[0]!.toUpperCase()}${step.slice(1)}`;
+/** The cause and the step as one sentence, for the note and the log. */
+export function guidanceFor(reason: string): string | undefined {
+  const entry = guidance(reason);
+  if (!entry) return undefined;
+  return entry.step ? `${entry.cause}; ${entry.step[0]!.toLowerCase()}${entry.step.slice(1)}` : `${entry.cause}.`;
 }
+
+/** What a person can do about a reason, or undefined when there is nothing to do. */
+export const nextStep = (reason: string | undefined): string | undefined => (reason ? guidance(reason)?.step : undefined);
 
 /** A separate line, so it never hides the review note's reason. */
 export const LOG_UNAVAILABLE_NOTE = "secret-guard log: unavailable";
@@ -83,3 +93,6 @@ export function parseNote(message: unknown): { proposal: Proposal; reason: strin
   }
   return undefined;
 }
+
+/** The next step for the reason in a permission request's note. */
+export const requestNextStep = (message: unknown): string | undefined => nextStep(parseNote(message)?.reason);
