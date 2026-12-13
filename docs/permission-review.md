@@ -168,9 +168,11 @@ On OpenCode 2.5.1:
 - **Terminal:** The plugin reads the pending permission from OpenCode and adds
   a callout above the prompt in [`session.composer.top`](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/tui/src/routes/session/index.tsx#L1825-L1856), even with the sidebar closed.
   The callout has a left border and a tinted background in the severity color.
-  It shows the label as a badge, the action, the judge, any Git push risk, up to
-  three failed checks with their scores and limits, and a `Next:` line for
-  reasons you can act on.
+  It shows the label as a badge, the action, the judge, any Git push risk, the
+  judge's explanation of what the request does and why, up to three failed
+  checks with their scores and limits, and a `Next:` line for reasons you can
+  act on. The explanation appears once the review's status record reaches the
+  terminal. The callout loads it if no record has arrived.
   It follows the pinned request across overlapping asks, including subagents.
   If several requests arrive together or remain after switching sessions or
   reconnecting, the callout names no request. It shows how many requests are
@@ -189,7 +191,8 @@ On OpenCode 2.5.1:
   and its rows show labels without scores. The dock is then not outlined,
   because it shows one request that the plugin cannot identify. While a review runs and nothing is
   pending, the pill says `Reviewing <action>…`. Open **Guard review history**
-  from the session panel menu for the request awaiting you, the session totals,
+  from the session panel menu for the request awaiting you, with the judge's
+  explanation, the session totals,
   the pass rate of each check and up to four recent reviews. The panel updates
   live; select the refresh button to reload it.
   Mini omits the message and has no supported permission slot.
@@ -352,7 +355,8 @@ At the default threshold, the limits are ≥ 90% and ≤ 10%, or ≥ 80% and ≤
 The display does not replace the [per-answer approval rules](#how-a-request-is-approved).
 It does not invent missing scores.
 
-The sidebar and the desktop review history show the model's explanation for context. The plugin
+The terminal callout, the sidebar, the desktop history's card for the request
+awaiting you and its recent items show the model's explanation for context. The plugin
 limits the summary to 100 characters and the rationale to 140 characters.
 Approval depends on the scores and consent evidence, not the explanation.
 An explanation that is missing, blank, not text or credential-like is dropped.
@@ -428,8 +432,8 @@ keys, host error text or model response bodies. They use identifiers, fixed code
 validated scores and context-warning flags. Status follows the same rule, with
 one exception: the `text` API's bounded `explanation`. That model-written text
 can repeat parts of the command or its paths. It stays in the server's memory,
-the RPC events and snapshots. The TUI sidebar and desktop history show the
-judge's explanation for valid judgments. It stays out of the decision log,
+the RPC events and snapshots. The terminal callout, the TUI sidebar and the
+desktop history show the judge's explanation for valid judgments. It stays out of the decision log,
 permission messages and notifications.
 With `logPayloads: true`, the payload log also keeps it as part of the response body.
 Neither display recovery nor raw score

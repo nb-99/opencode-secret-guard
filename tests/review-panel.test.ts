@@ -378,6 +378,40 @@ describe("review panel (Solid reactivity)", () => {
     h.cleanup();
   });
 
+  test("the callout shows the judge's explanation, also when the review record arrives after the request", async () => {
+    let calls = 0;
+    const h = harness({ snapshot: async () => { calls++; return { reviews: [] }; } });
+    const prompt = h.mountSlot("session.composer.top");
+    const explained = statusFor("child", "1", {
+      explanation: { summary: "Rebases the branch onto main.", rationale: "You asked only about merge conflicts." },
+    });
+    h.setRequests([pendingFor(explained)]);
+    await h.settle();
+    // The footer that would load the record is hidden while OpenCode asks, so the callout loads it.
+    expect(calls).toBe(1);
+    expect(prompt.lines().join("\n")).toContain("HIGH RISK");
+    expect(prompt.lines().join("\n")).not.toContain("Rebases");
+
+    h.emitReview(explained);
+    await h.settle();
+    expect(prompt.lines().join("\n")).toContain("Rebases the branch onto main. You asked only about merge conflicts.");
+    expect(calls).toBe(1);
+
+    // A record without a current judgment shows no explanation.
+    const unscored = statusFor("parent", "2", {
+      scores: undefined, reason: "timeout", modelCalled: false,
+      explanation: { summary: "Stale text.", rationale: "From no judgment." },
+    });
+    h.emitReview(unscored);
+    h.setRequests([pendingFor(unscored)]);
+    await h.settle();
+    expect(prompt.lines().join("\n")).not.toContain("Stale text.");
+    expect(calls).toBe(1);
+
+    prompt.dispose();
+    h.cleanup();
+  });
+
   test("mounted matching prompt suppresses the deferred completion toast while mounted", async () => {
     const h = harness();
     const prompt = h.mountSlot("session.composer.top");

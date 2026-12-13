@@ -445,7 +445,8 @@ describe("setupGui fake host integration", () => {
     expect(text).toContain("Guard\nauto\n≥80% · ≤10%");
     expect(text).toContain("Awaiting you\nHigh risk\nbash");
     expect(text).toContain("May affect sensitive data or systems.\n98%\nmax 10%");
-    expect(text).toContain("Judge claude-haiku-5.5#low");
+    // The card holds the explanation, so the request is understandable without opening Details below.
+    expect(text).toContain("Awaiting you\nHigh risk\nbash\n\nJudge's explanation · claude-haiku-5.5#low\nUpdates a remote ref. The change may discard commits.\nMay affect");
     expect(text).toContain("This session\n2\nreviews\n1 approved\n1 manual");
     expect(text).toContain("Checks · pass rate over 2 scored\nConsent\n1/2");
     // The review awaiting you stays in Recent, with the details the card above leaves out.

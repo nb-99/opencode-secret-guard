@@ -2,7 +2,7 @@
 import { parseNote } from "./review-notes.ts";
 import {
   currentJudgment, failedChecks, judgeName, negativeThreshold,
-  type CheckKey, type PushWarning, type ReviewStatus,
+  type CheckKey, type PushWarning, type ReviewExplanation, type ReviewStatus,
 } from "./review-status.ts";
 import { CHECKS, checkText, INDICATORS, SEVERITIES, severityLabel, type FailedCheck, type Severity } from "./review-vocabulary.ts";
 
@@ -107,7 +107,10 @@ export function unavailableReason(reason?: string): string {
   return `${words[0]!.toUpperCase()}${words.slice(1)}`;
 }
 
-/** For review history only. Model prose can repeat a private command or path. */
+/**
+ * For displays inside the user's own client only, never the permission message or a notification:
+ * model prose can repeat a private command or path.
+ */
 export function historyExplanation(status: ReviewStatus): string | undefined {
   if (!currentJudgment(status) || !status.explanation) return;
   return `Judge's explanation: ${status.explanation.summary} ${status.explanation.rationale}`;
@@ -208,6 +211,12 @@ export function matchesReview(request: PendingPermission, status: ReviewStatus):
     request.source?.type === "tool" && !!status.messageID && !!status.callID &&
     request.source.messageID === status.messageID && request.source.id === status.callID &&
     request.message?.split("\n", 1)[0] === promptMessage(status);
+}
+
+/** The judge's explanation of a pending request, from the review that raised it. Same rule as `historyExplanation`. */
+export function requestExplanation(request: PendingPermission, statuses: readonly ReviewStatus[]): ReviewExplanation | undefined {
+  const status = statuses.find((candidate) => matchesReview(request, candidate));
+  return status && currentJudgment(status) ? status.explanation : undefined;
 }
 
 /** The TUI pins the displayed request. After a reconnect there may be no way to infer which one it pinned. */
