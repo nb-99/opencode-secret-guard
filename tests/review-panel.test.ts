@@ -207,30 +207,32 @@ describe("review panel (Solid reactivity)", () => {
     h.setRequests([childHigh]);
     await h.settle();
     expect(prompt.lines()).toEqual([
-      "High risk · Secret Guard · subagent · haiku#low",
-      "Sensitive effect 95% (max 10%)",
+      " ✖ HIGH RISK   shell · subagent",
+      "⛨ haiku#low",
+      "✗ May affect sensitive data or systems.       95%  max 10%",
     ]);
 
     // Overlapping requests keep the pinned request.
     h.setRequests([childHigh, parentWarn, childThird]);
     await h.settle();
-    expect(prompt.lines()[0]).toBe("High risk · Secret Guard · subagent · haiku#low");
+    expect(prompt.lines()[0]).toBe(" ✖ HIGH RISK   shell · subagent");
 
     // Answering the pinned request advances to the first remaining request.
     h.setRequests([parentWarn, childThird]);
     await h.settle();
     expect(prompt.lines()).toEqual([
-      "Warning · Secret Guard",
-      "Sensitive effect 55% (max 10%)",
+      " ▲ WARNING   shell",
+      "⛨ Guard",
+      "✗ May affect sensitive data or systems.       55%  max 10%",
     ]);
 
-    // Reason with guidance renders the Next: remedy line.
+    // A reason without an action to take renders no Next line.
     h.setRequests([childThird]);
     await h.settle();
     expect(prompt.lines()).toEqual([
-      "Review unavailable · Secret Guard · subagent",
+      " ○ REVIEW UNAVAILABLE   shell · subagent",
+      "⛨ Guard",
       "Review timed out",
-      "Next: the review timed out.",
     ]);
 
     h.setRequests([]);
@@ -260,7 +262,7 @@ describe("review panel (Solid reactivity)", () => {
 
     h.setRequests([first]);
     await h.settle();
-    expect(prompt.lines()[0]).toBe("High risk · Secret Guard");
+    expect(prompt.lines()[0]).toBe(" ✖ HIGH RISK   shell");
 
     // Reconnect pauses display while sync is in flight.
     h.setRequests([first, second]);
@@ -268,17 +270,21 @@ describe("review panel (Solid reactivity)", () => {
     await h.settle();
     expect(prompt.lines()).toEqual([]);
 
-    // Once sync resolves, an ambiguous queue stays withheld because the pin was cleared.
+    // Once sync resolves, the pin is gone, so an ambiguous queue names no request.
     for (const gate of syncGate.values()) gate.resolve();
     await h.settle();
-    expect(prompt.lines()).toEqual([]);
+    expect(prompt.lines()).toEqual([
+      " ✖ 2 REQUESTS PENDING   strongest: High risk",
+      "  Details appear when one request is active.",
+    ]);
 
     // When only one request remains, it renders again.
     h.setRequests([second]);
     await h.settle();
     expect(prompt.lines()).toEqual([
-      "Warning · Secret Guard · subagent",
-      "Sensitive effect 55% (max 10%)",
+      " ▲ WARNING   shell · subagent",
+      "⛨ Guard",
+      "✗ May affect sensitive data or systems.       55%  max 10%",
     ]);
 
     prompt.dispose();
@@ -303,7 +309,7 @@ describe("review panel (Solid reactivity)", () => {
 
     h.setRequests([first]);
     await h.settle();
-    expect(prompt.lines()[0]).toBe("High risk · Secret Guard");
+    expect(prompt.lines()[0]).toBe(" ✖ HIGH RISK   shell");
 
     // One child sync rejects during reconnect.
     shouldFail = true;
@@ -312,8 +318,11 @@ describe("review panel (Solid reactivity)", () => {
     await h.settle();
     shouldFail = false;
 
-    // Ambiguous multi-request queue stays withheld because the pin was dropped.
-    expect(prompt.lines()).toEqual([]);
+    // The pin was dropped, so the ambiguous queue names no request.
+    expect(prompt.lines()).toEqual([
+      " ✖ 2 REQUESTS PENDING   strongest: High risk",
+      "  Details appear when one request is active.",
+    ]);
 
     // Clearing the queue and receiving a brand-new single request must render again.
     h.setRequests([]);
@@ -321,8 +330,9 @@ describe("review panel (Solid reactivity)", () => {
     h.setRequests([later]);
     await h.settle();
     expect(prompt.lines()).toEqual([
-      "High risk · Secret Guard",
-      "Sensitive effect 95% (max 10%)",
+      " ✖ HIGH RISK   shell",
+      "⛨ Guard",
+      "✗ May affect sensitive data or systems.       95%  max 10%",
     ]);
 
     prompt.dispose();
@@ -344,7 +354,7 @@ describe("review panel (Solid reactivity)", () => {
     const req = pendingFor(statusFor("parent", "1"));
     h.setRequests([req]);
     await h.settle();
-    expect(prompt.lines()[0]).toBe("High risk · Secret Guard");
+    expect(prompt.lines()[0]).toBe(" ✖ HIGH RISK   shell");
 
     // First reconnect starts 2 syncs (parent, child), then a second reconnect starts 2 more.
     h.reconnect();
@@ -362,7 +372,7 @@ describe("review panel (Solid reactivity)", () => {
     // Settling the current batch restores rendering.
     for (const gate of secondBatch) gate.resolve();
     await h.settle();
-    expect(prompt.lines()[0]).toBe("High risk · Secret Guard");
+    expect(prompt.lines()[0]).toBe(" ✖ HIGH RISK   shell");
 
     prompt.dispose();
     h.cleanup();
@@ -385,7 +395,7 @@ describe("review panel (Solid reactivity)", () => {
     // Emit a different review that is NOT mounted in the composer.
     h.emitReview(secondStatus);
     await Bun.sleep(200);
-    expect(h.toasts.map((t) => t.title)).toEqual(["High risk · Secret Guard"]);
+    expect(h.toasts.map((t) => t.title)).toEqual(["✖ High risk · shell"]);
 
     // Unmounting clears display.showing so a later unmounted completion still toasts.
     prompt.dispose();
@@ -399,9 +409,9 @@ describe("review panel (Solid reactivity)", () => {
 
   test("falls back to sidebar only when composer slot throws", () => {
     const h = harness({ rejectComposerSlot: true });
-    expect([...h.slots.keys()]).toEqual(["sidebar.content"]);
+    expect([...h.slots.keys()]).toEqual(["sidebar.content", "prompt.footer.status"]);
     h.cleanup();
-    expect(h.unregisters).toEqual(["sidebar.content"]);
+    expect(h.unregisters.toSorted()).toEqual(["prompt.footer.status", "sidebar.content"]);
   });
 
   test("sidebar renders session summary and refreshes on reconnect", async () => {

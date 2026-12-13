@@ -2,8 +2,9 @@
 import { parseNote } from "./review-notes.ts";
 import {
   currentJudgment, failedChecks, judgeName, negativeThreshold,
-  type PushWarning, type ReviewStatus,
+  type CheckKey, type PushWarning, type ReviewStatus,
 } from "./review-status.ts";
+import { CHECKS, checkText, INDICATORS, SEVERITIES, severityLabel, type FailedCheck, type Severity } from "./review-vocabulary.ts";
 
 export { currentJudgment };
 
@@ -16,12 +17,16 @@ export type PendingPermission = {
   metadata?: Record<string, unknown>;
 };
 
-const tones = {
-  "High risk": "error", Warning: "warning", "Confirmation needed": "warning", "Review unavailable": "info",
-  "Would approve": "success", "Reviewer approved": "success",
-} as const;
-type Label = keyof typeof tones;
-export type PromptReview = { label: Label; tone: typeof tones[Label]; lines: string[]; judge?: string };
+export type PromptReview = {
+  severity: Severity;
+  label: string;
+  /** A fixed sentence about a risky push; the strongest signal, so it comes first. */
+  effect?: string;
+  checks: FailedCheck[];
+  /** Fixed sentences: why the review is unavailable, or that every check passed. */
+  notes: string[];
+  judge?: string;
+};
 
 const effects: Record<PushWarning, string> = {
   force: "Force push may discard remote commits.",
@@ -29,6 +34,7 @@ const effects: Record<PushWarning, string> = {
   delete: "Deletes a remote ref.",
   "different-upstream": "Push destination differs from the tracked upstream.",
 };
+const EFFECTS: readonly string[] = Object.values(effects);
 
 function unavailableReason(reason?: string): string {
   switch (reason) {
@@ -45,8 +51,14 @@ function unavailableReason(reason?: string): string {
     case "scratch-changed": return "The scratch target changed during review";
     case "context-rejected-turn": return "You already rejected a request this turn";
     case "model-approved": return "Missing scores";
-    default: return reason?.replaceAll("-", " ") ?? "Missing evidence";
+    case "approval-cancelled": return "The approval was cancelled";
+    case "action-not-eligible": return "This request is not reviewed";
   }
+  if (!reason) return "Missing evidence";
+  if (reason.startsWith("auth-")) return "No usable OpenCode Zen key";
+  if (reason.startsWith("model-") || reason.startsWith("opencode-") || reason.startsWith("endpoint-")) return "The reviewer did not answer";
+  const words = reason.replaceAll("-", " ");
+  return `${words[0]!.toUpperCase()}${words.slice(1)}`;
 }
 
 /** For review history only. Model prose can repeat a private command or path. */
@@ -59,26 +71,33 @@ export function historyExplanation(status: ReviewStatus): string | undefined {
 export function reviewPrompt(status: ReviewStatus): PromptReview {
   const scores = currentJudgment(status);
   const warning = status.pushWarning;
-  const lines: string[] = warning ? [effects[warning]] : [];
-  let label: Label;
+  const checks = scores ? failedChecks(status) : [];
+  const notes: string[] = [];
+  let severity: Severity;
   if (!scores) {
-    label = "Review unavailable";
+    severity = "unavailable";
     const why = unavailableReason(status.reason);
-    lines.push(warning ? `Review unavailable: ${why}` : why);
+    // A push warning raises the label, so the note keeps saying that the review did not run.
+    notes.push(warning ? `Review unavailable: ${why}` : why);
   } else {
-    const failures = failedChecks(status);
-    lines.push(...failures);
-    if (scores.sensitive_effect >= status.threshold) label = "High risk";
-    else if (scores.sensitive_effect > negativeThreshold(status.threshold)) label = "Warning";
-    else if (status.reason !== "model-approved" || failures.length) label = "Confirmation needed";
-    else label = status.mode === "observe" ? "Would approve" : "Reviewer approved";
-    if (!lines.length) lines.push(label === "Confirmation needed" ? "Manual approval required." :
+    if (scores.sensitive_effect >= status.threshold) severity = "high";
+    else if (scores.sensitive_effect > negativeThreshold(status.threshold)) severity = "warning";
+    else if (status.reason !== "model-approved" || checks.length) severity = "confirm";
+    else severity = "pass";
+    if (!checks.length) notes.push(severity === "confirm" ? "Manual approval required." :
       status.mode === "observe" ? "All checks passed. You decide." : "All checks passed.");
   }
-  if (warning && warning !== "different-upstream") label = "High risk";
-  else if (warning && label !== "High risk") label = "Warning";
-  return { label, tone: tones[label], lines, ...(status.judge ? { judge: status.judge } : {}) };
+  if (warning && warning !== "different-upstream") severity = "high";
+  else if (warning && severity !== "high") severity = "warning";
+  return {
+    severity, label: severityLabel(severity, status.mode), checks, notes,
+    ...(warning ? { effect: effects[warning] } : {}), ...(status.judge ? { judge: status.judge } : {}),
+  };
 }
+
+/** The review as plain text lines, strongest first. */
+export const promptLines = (review: PromptReview): string[] =>
+  [...(review.effect ? [review.effect] : []), ...review.notes, ...review.checks.map(checkText)];
 
 const separator = " · ";
 // Check accidental misassociation after a source changes without printing the tool IDs in the dock.
@@ -92,8 +111,8 @@ function reference(session: string, message: string | null, call: string | null,
 
 /** One line also works in clients that collapse newlines. The reference distinguishes repeated evaluations. */
 export function promptMessage(status: ReviewStatus): string {
-  const { label, lines, judge } = reviewPrompt(status);
-  const text = [label, ...lines, ...(judge ? [`Judge: ${judge}`] : [])].join(separator);
+  const review = reviewPrompt(status);
+  const text = [review.label, ...promptLines(review), ...(review.judge ? [`Judge: ${review.judge}`] : [])].join(separator);
   const ref = reference(status.sessionID, status.messageID, status.callID, status.action, text, status.reviewID.slice(-8));
   return `${text}${separator}Secret Guard #${ref}`;
 }
@@ -108,14 +127,33 @@ export function permissionReview(request: PendingPermission): PromptReview | und
   const ref = /^Secret Guard #([\w-]{1,8}[a-f0-9]{8})$/.exec(parts.pop() ?? "")?.[1];
   if (!ref || ref !== reference(request.sessionID, request.source?.messageID ?? null, request.source?.id ?? null,
     request.action, parts.join(separator), ref.slice(0, -8))) return;
-  const label = parts.shift() as Label;
-  if (!Object.hasOwn(tones, label) || label === "Reviewer approved") return;
+  const label = parts.shift()!;
+  const severity = SEVERITIES.find((candidate) => INDICATORS[candidate].label === label);
+  if (!severity) return;
   const judge = parts.at(-1)?.startsWith("Judge: ") ? parts.pop()!.slice(7) : undefined;
   if (judge !== undefined && judgeName(judge) !== judge) return;
   if (!parts.length || parts.length > 6 || parts.some((part) => !part || part.length > 120)) return;
   if (parts.some((part) => part.includes("%")) &&
       (request.source?.type !== "tool" || !request.source.id || !request.source.messageID)) return;
-  return { label, tone: tones[label], lines: parts, ...(judge ? { judge } : {}) };
+  const review: PromptReview = { severity, label, checks: [], notes: [], ...(judge ? { judge } : {}) };
+  for (const [index, part] of parts.entries()) {
+    const check = parseCheck(part);
+    if (check) review.checks.push(check);
+    else if (index === 0 && EFFECTS.includes(part)) review.effect = part;
+    else review.notes.push(part);
+  }
+  return review;
+}
+
+const CHECK_KEY_BY_NAME = new Map(Object.entries(CHECKS).map(([key, check]) => [check.name, key as CheckKey]));
+const PERCENT = String.raw`≈?\d+(?:\.\d+)?%`;
+const CHECK_PATTERN = new RegExp(String.raw`^(\w+) (?:(${PERCENT}) \(((?:max|need) ${PERCENT})\)|(not verified))$`);
+
+function parseCheck(part: string): FailedCheck | undefined {
+  const match = CHECK_PATTERN.exec(part);
+  const key = match && CHECK_KEY_BY_NAME.get(match[1]!);
+  if (!key) return;
+  return match[4] ? { key, limit: match[4] } : { key, score: match[2]!, limit: match[3]! };
 }
 
 /** Cross-stream joins require the original tool identity as well as the review on this native request. */

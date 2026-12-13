@@ -18,7 +18,7 @@ function status(overrides: Partial<ReviewStatus> = {}): ReviewStatus {
   return {
     reviewID: "review-1", sessionID: "session-1", workspaceID: null,
     messageID: "message-1", callID: "call-1", action: "bash", mode: "auto",
-    phase: "checking", modelCalled: false, startedAt: 1_000, elapsedMs: 0, threshold: 0.9,
+    phase: "checking", modelCalled: false, startedAt: 1_000, elapsedMs: 0, threshold: 0.9, toasts: "all",
     ...overrides,
   };
 }
@@ -34,12 +34,7 @@ function completed(overrides: Partial<ReviewStatus> = {}): ReviewStatus {
 const scores = {
   explicitly_authorized: 0.98, within_scope: 0.95, confirmation_required: 0.22, sensitive_effect: 0.05, remote_effect: 0.04, named_by_user: 0.2, read_only: 0, local_reversible: 0,
 };
-const completedMessage = [
-  "Manual approval required", "Auto mode · bash", "Proposed: ask · Applied: ask",
-  "Reason: model-confirmation-required", "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)",
-  "Within scope: 95% (≥90%; pass)", "Confirmation required: 22% (≤10%; fail)",
-  "Sensitive effect: 5% (≤10%; pass)", "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
-].join("\n");
+const completedMessage = "Looks like it needs your confirmation (22%).\nDetails in the Guard sidebar.";
 const loaderWarning: Toast = {
   title: "Secret guard review",
   message: "The review sidebar could not load. Review notifications and decision logs remain available.",
@@ -122,8 +117,8 @@ describe("supported TUI setup", () => {
     expect(typeof ui.slots[0]!.render).toBe("function");
     expect(ui.display.snapshot("session-1")).toEqual([status()]);
     expect(ui.toasts).toEqual([{
-      title: "Permission review", sessionID: "session-1", variant: "info", duration: 4_000,
-      message: "Review triggered: checking eligibility\nAuto mode · bash\nScores: not evaluated",
+      title: "… Reviewing bash…", sessionID: "session-1", variant: "info", duration: 4_000,
+      message: "Checking whether Guard can review this request.",
     }]);
     expect(ui.rpc).not.toHaveBeenCalled();
     dispose();
@@ -144,15 +139,15 @@ describe("supported TUI setup", () => {
     ui.emit(done);
     expect(ui.toasts).toEqual([
       {
-        title: "Permission review", sessionID: "session-1", variant: "info", duration: 4_000,
-        message: "Review triggered: checking eligibility\nAuto mode · bash\nScores: not evaluated",
+        title: "… Reviewing bash…", sessionID: "session-1", variant: "info", duration: 4_000,
+        message: "Checking whether Guard can review this request.",
       },
       {
-        title: "Permission review", sessionID: "session-1", variant: "info", duration: 4_000,
-        message: "The reviewer is evaluating\nAuto mode · bash\nScores: pending",
+        title: "… Reviewing bash…", sessionID: "session-1", variant: "info", duration: 4_000,
+        message: "The reviewer is evaluating this request.",
       },
       {
-        title: "Confirmation needed · Secret Guard", sessionID: "session-1", variant: "warning", duration: 10_000,
+        title: "● Needs confirmation · bash", sessionID: "session-1", variant: "warning", duration: 10_000,
         message: completedMessage,
       },
     ]);
@@ -214,7 +209,7 @@ describe("supported TUI setup", () => {
     expect(ui.slots).toEqual([]);
     ui.emit(completed({ scores }));
     expect(ui.toasts).toEqual([loaderWarning, {
-      title: "Confirmation needed · Secret Guard", sessionID: "session-1", variant: "warning", duration: 10_000,
+      title: "● Needs confirmation · bash", sessionID: "session-1", variant: "warning", duration: 10_000,
       message: completedMessage,
     }]);
     expect(ui.rpc).not.toHaveBeenCalled();
@@ -276,11 +271,10 @@ describe("supported TUI setup", () => {
     ui.permission("secret-guard review: manual approval (auth-no-connection)");
     ui.emit(done);
     expect(ui.toasts).toEqual([{
-      title: "Review unavailable · Secret Guard", sessionID: "session-1", variant: "warning", duration: 10_000,
+      title: "○ Review unavailable · bash", sessionID: "session-1", variant: "info", duration: 10_000,
       message: [
-        "Review skipped; manual approval required", "Auto mode · bash", "Proposed: ask · Applied: ask",
-        "Reason: auth-no-connection", "Scores: not evaluated",
-        "Next: no active OpenCode Zen connection; connect OpenCode Zen with an API key in OpenCode, then retry.",
+        "No active OpenCode Zen connection", "Next: Connect OpenCode Zen with an API key in OpenCode, then retry.",
+        "Details in the Guard sidebar.",
       ].join("\n"),
     }]);
     expect(ui.display.snapshot("session-1")).toEqual([done]);

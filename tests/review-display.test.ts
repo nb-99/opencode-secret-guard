@@ -8,7 +8,7 @@ function status(overrides: Partial<ReviewStatus> = {}): ReviewStatus {
     reviewID: "review-1", sessionID: "session-1", workspaceID: "workspace-1",
     messageID: "message-1", callID: "call-1",
     action: "bash", mode: "auto", phase: "checking", modelCalled: false,
-    startedAt: 1_000, elapsedMs: 0, threshold: 0.9,
+    startedAt: 1_000, elapsedMs: 0, threshold: 0.9, toasts: "all",
     ...overrides,
   };
 }
@@ -24,12 +24,7 @@ function completed(overrides: Partial<ReviewStatus> = {}): ReviewStatus {
 const reviewedScores = {
   explicitly_authorized: 0.98, within_scope: 0.95, confirmation_required: 0.22, sensitive_effect: 0.05, remote_effect: 0.04, named_by_user: 0.2, read_only: 0, local_reversible: 0,
 };
-const reviewedScoreLines = [
-  "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)",
-  "Within scope: 95% (≥90%; pass)",
-  "Confirmation required: 22% (≤10%; fail)",
-  "Sensitive effect: 5% (≤10%; pass)", "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
-];
+const confirmToast = "Looks like it needs your confirmation (22%).\nDetails in the Guard sidebar.";
 
 type SnapshotHandler = (input: unknown) => Promise<ReviewSnapshot>;
 function rpcHarness(options: {
@@ -419,19 +414,16 @@ describe("review display boundary", () => {
     expect(updates).toEqual([[checking], [evaluating], [done]]);
     expect(ui.toasts).toEqual([
       {
-        title: "Permission review", sessionID: "session-1", variant: "info", duration: 4_000,
-        message: "Review triggered: checking eligibility\nAuto mode · bash\nScores: not evaluated",
+        title: "… Reviewing bash…", sessionID: "session-1", variant: "info", duration: 4_000,
+        message: "Checking whether Guard can review this request.",
       },
       {
-        title: "Permission review", sessionID: "session-1", variant: "info", duration: 4_000,
-        message: "The reviewer is evaluating\nAuto mode · bash\nScores: pending",
+        title: "… Reviewing bash…", sessionID: "session-1", variant: "info", duration: 4_000,
+        message: "The reviewer is evaluating this request.",
       },
       {
-        title: "Confirmation needed · Secret Guard", sessionID: "session-1", variant: "warning", duration: 10_000,
-        message: [
-          "Manual approval required", "Auto mode · bash", "Proposed: ask · Applied: ask",
-          "Reason: model-confirmation-required", ...reviewedScoreLines, "Compacted context", "Outside-project access",
-        ].join("\n"),
+        title: "● Needs confirmation · bash", sessionID: "session-1", variant: "warning", duration: 10_000,
+        message: confirmToast,
       },
     ]);
     ui.display.dispose();
@@ -479,10 +471,10 @@ describe("review display boundary", () => {
     ui.emit(failed);
     ui.emit(skipped);
     expect(ui.toasts.map((toast) => toast.message)).toEqual([
-      "Review failed; manual approval required\nAuto mode · bash\nProposed: ask · Applied: ask\nReason: model-request-failed\nScores: unavailable",
-      "Review skipped; manual approval required\nAuto mode · bash\nProposed: ask · Applied: ask\nReason: action-not-eligible\nScores: not evaluated",
+      "The reviewer did not answer\nDetails in the Guard sidebar.",
+      "This request is not reviewed\nDetails in the Guard sidebar.",
     ]);
-    expect(ui.toasts.map((toast) => toast.variant)).toEqual(["warning", "warning"]);
+    expect(ui.toasts.map((toast) => toast.variant)).toEqual(["info", "info"]);
     for (const entry of ui.display.snapshot("session-1")) expect(entry).not.toHaveProperty("scores");
     ui.display.dispose();
   });
@@ -494,12 +486,8 @@ describe("review display boundary", () => {
       scores: { ...reviewedScores, confirmation_required: 0.02 },
     }));
     expect(ui.toasts[0]).toEqual({
-      title: "Would approve · Secret Guard", sessionID: "session-1", variant: "warning", duration: 10_000,
-      message: [
-        "Would approve; manual approval required", "Observe mode · bash", "Proposed: allow · Applied: ask",
-        "Reason: model-approved", "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)", "Within scope: 95% (≥90%; pass)",
-        "Confirmation required: 2% (≤10%; pass)", "Sensitive effect: 5% (≤10%; pass)", "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
-      ].join("\n"),
+      title: "✓ Would approve · bash", sessionID: "session-1", variant: "success", duration: 10_000,
+      message: "All checks passed. You decide.\nDetails in the Guard sidebar.",
     });
     expect(ui.display.snapshot("session-1")[0]!.applied).toBe("ask");
     ui.display.dispose();
@@ -514,7 +502,17 @@ describe("review display boundary", () => {
     expect(ui.toasts).toEqual([]);
     expect(ui.display.snapshot("session-1")[0]!.applied).toBe("allow");
     ui.emit(completed({ ...attention, reviewID: "manual-review", reason: "model-high-impact", scores: reviewedScores }));
-    expect(ui.toasts.map((toast) => toast.message.split("\n")[0])).toEqual(["Manual approval required"]);
+    expect(ui.toasts.map((toast) => toast.title)).toEqual(["○ Review unavailable · bash"]);
+    ui.display.dispose();
+  });
+
+  test("an absent toasts setting means attention", () => {
+    const ui = displayHarness();
+    ui.emit(status({ toasts: undefined }));
+    ui.emit(completed({ toasts: undefined, proposed: "allow", applied: "allow", reason: "model-approved", scores: reviewedScores }));
+    expect(ui.toasts).toEqual([]);
+    ui.emit(completed({ toasts: undefined, reviewID: "manual-review", scores: reviewedScores }));
+    expect(ui.toasts).toHaveLength(1);
     ui.display.dispose();
   });
 
@@ -525,12 +523,8 @@ describe("review display boundary", () => {
       scores: { ...reviewedScores, confirmation_required: 0.02 },
       explanation: { summary: "Runs the test suite.", rationale: "You asked to run the tests; it changes nothing." },
     }));
-    expect(ui.toasts[0]).toMatchObject({
-      variant: "success",
-      message: [
-          "Reviewer approved", "Auto mode · bash",
-      ].join("\n"),
-    });
+    expect(ui.toasts[0]).toMatchObject({ title: "✓ Approved · bash", variant: "success", message: "All checks passed." });
+    expect(JSON.stringify(ui.toasts)).not.toContain("test suite");
     ui.display.dispose();
   });
 
@@ -541,23 +535,11 @@ describe("review display boundary", () => {
     ui.emit(completed({
       reviewID: "denied-review", proposed: "allow", applied: "deny", reason: "model-approved", scores: passingScores,
     }));
-    expect(ui.toasts.map((toast) => ({ message: toast.message, variant: toast.variant }))).toEqual([
-      {
-        message: [
-          "Reviewer approved", "Auto mode · bash", "Proposed: allow · Applied: allow", "Reason: model-approved",
-          "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)", "Within scope: 95% (≥90%; pass)",
-          "Confirmation required: 2% (≤10%; pass)", "Sensitive effect: 5% (≤10%; pass)", "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
-        ].join("\n"),
-        variant: "success",
-      },
-      {
-        message: [
-          "Permission denied; review did not override it", "Auto mode · bash", "Proposed: allow · Applied: deny",
-          "Reason: model-approved", "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)", "Within scope: 95% (≥90%; pass)",
-          "Confirmation required: 2% (≤10%; pass)", "Sensitive effect: 5% (≤10%; pass)", "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
-        ].join("\n"),
-        variant: "warning",
-      },
+    ui.emit(completed({ reviewID: "rule-allow", proposed: "ask", applied: "allow", reason: "model-confirmation-required", scores: reviewedScores }));
+    expect(ui.toasts.map(({ title, message, variant }) => ({ title, message, variant }))).toEqual([
+      { title: "✓ Approved · bash", message: "All checks passed.", variant: "success" },
+      { title: "Denied · bash", message: "Denied; the review did not override it.", variant: "warning" },
+      { title: "Allowed · bash", message: "Allowed; the review did not approve it.", variant: "info" },
     ]);
     expect(ui.toasts[1]!.message).not.toContain("manual approval required");
     ui.display.dispose();
@@ -574,10 +556,10 @@ describe("review display boundary", () => {
     }
     for (const toast of ui.toasts) {
       expect(toast.title).toContain("Review unavailable");
-      expect(toast.message).toContain("Reason: approval-cancelled");
+      expect(toast.message).toStartWith("The approval was cancelled\n");
       expect(toast.message).not.toContain("%");
     }
-    expect(ui.toasts.map((toast) => toast.variant)).toEqual(["warning", "warning"]);
+    expect(ui.toasts.map((toast) => toast.variant)).toEqual(["info", "info"]);
     ui.display.dispose();
   });
 
@@ -587,9 +569,7 @@ describe("review display boundary", () => {
       ...completed({ reason: "auth-rejected" }), response: "synthetic-private-auth-response",
     });
     expect(ui.toasts[0]!.message).toBe([
-      "Review failed; manual approval required", "Auto mode · bash", "Proposed: ask · Applied: ask",
-      "Reason: auth-rejected", "Scores: unavailable",
-      "Next: OpenCode Zen rejected the saved API key (HTTP 401); replace the key in OpenCode.",
+      "No usable OpenCode Zen key", "Next: Replace the key in OpenCode.", "Details in the Guard sidebar.",
     ].join("\n"));
     expect(ui.display.snapshot("session-1")).toEqual([completed({ reason: "auth-rejected" })]);
     expect(JSON.stringify(ui.toasts)).not.toContain("synthetic-private-auth-response");
@@ -640,12 +620,9 @@ describe("review display boundary", () => {
     ui.emit(done);
     expect(ui.display.snapshot("session-1")).toEqual([done]);
     expect(ui.toasts.map((toast) => toast.message)).toEqual([
-      "Review triggered: checking eligibility\nAuto mode · bash\nScores: not evaluated",
-      "The reviewer is evaluating\nAuto mode · bash\nScores: pending",
-      [
-        "Manual approval required", "Auto mode · bash", "Proposed: ask · Applied: ask",
-        "Reason: model-confirmation-required", ...reviewedScoreLines,
-      ].join("\n"),
+      "Checking whether Guard can review this request.",
+      "The reviewer is evaluating this request.",
+      confirmToast,
     ]);
     ui.display.dispose();
   });
@@ -693,7 +670,7 @@ describe("review display boundary", () => {
     ui.emit(sub);
     expect(ui.display.snapshot("session-1")).toEqual([sub]);
     expect(ui.toasts[0]).toMatchObject({ sessionID: "session-1" });
-    expect(ui.toasts[0]!.message).toContain("Auto mode · bash · subagent");
+    expect(ui.toasts[0]!.title).toBe("● Needs confirmation · bash · subagent");
     expect(listener).toHaveBeenCalled();
     expect(await ui.display.refresh("session-1")).toEqual({ ok: true });
     expect(ui.display.snapshot("session-1")).toEqual([sub]);
