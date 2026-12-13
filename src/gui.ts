@@ -7,11 +7,11 @@
 import { createReviewDisplay } from "./review-display.ts";
 import { requestNextStep } from "./review-notes.ts";
 import {
-  currentJudgment, matchesReview, permissionReview, type PendingPermission, type PromptReview,
+  currentJudgment, matchesReview, permissionReview, requestExplanation, type PendingPermission, type PromptReview,
 } from "./review-prompt.ts";
 import type { ReviewClient } from "./review-snapshot.ts";
 import {
-  formatPercent, negativeThreshold, positiveThreshold, scoreRows, type ReviewStatus,
+  formatPercent, negativeThreshold, positiveThreshold, scoreRows, type ReviewExplanation, type ReviewStatus,
 } from "./review-status.ts";
 import { checkRates, outcomeShares, reviewContext, reviewIndicator, reviewNextStep, type ReviewSummary } from "./review-summary.ts";
 import {
@@ -540,7 +540,12 @@ function createHistoryPanelView(
     })));
   }
 
-  function awaiting(session: GuiSession, pending: PendingPermission[]) {
+  const explanationQuote = (explanation: ReviewExplanation, judge: string | undefined) => text("quote", [
+    el("small", { children: `Judge's explanation${judge ? ` · ${judge}` : ""}` }),
+    `${explanation.summary} ${explanation.rationale}`,
+  ]);
+
+  function awaiting(session: GuiSession, pending: PendingPermission[], reviews: readonly ReviewStatus[]) {
     const reviewed = pending.flatMap((request) => {
       const review = permissionReview(request);
       return review ? [{ request, review }] : [];
@@ -561,6 +566,7 @@ function createHistoryPanelView(
     }
     const { request, review } = reviewed[0]!;
     const next = requestNextStep(request.message);
+    const explanation = requestExplanation(request, reviews);
     return [
       text("section", "Awaiting you"),
       el("div", {
@@ -577,9 +583,10 @@ function createHistoryPanelView(
           }),
           ...(review.effect ? [text("effect", review.effect)] : []),
           ...review.notes.map((note) => el("div", { children: note })),
+          ...(explanation ? [explanationQuote(explanation, review.judge)] : []),
           ...(review.checks.length ? [checkList(review.severity, review.checks)] : []),
           ...(next ? [text("next", [glyph("next", "small"), el("span", { children: next })])] : []),
-          ...(review.judge ? [text("muted", `Judge ${review.judge}`)] : []),
+          ...(review.judge && !explanation ? [text("muted", `Judge ${review.judge}`)] : []),
         ],
       }),
     ];
@@ -655,10 +662,7 @@ function createHistoryPanelView(
         ...(next ? [text("next", [glyph("next", "small"), el("span", { children: next })])] : []),
         ...(rows.length || explanation ? [details(`review-${status.reviewID}`, [
             el("summary", { children: "Details" }),
-            ...(explanation ? [text("quote", [
-              el("small", { children: `Judge's explanation${status.judge ? ` · ${status.judge}` : ""}` }),
-              `${explanation.summary} ${explanation.rationale}`,
-            ])] : []),
+            ...(explanation ? [explanationQuote(explanation, status.judge)] : []),
             ...(rows.length ? [el("table", {
               children: el("tbody", {
                 children: rows.map((row) => el("tr", {
@@ -758,9 +762,9 @@ function createHistoryPanelView(
             ],
           })])];
         }
-        const now = awaiting(session, pending);
+        const now = awaiting(session, pending, reviews);
         const isAwaiting = (status: ReviewStatus) => status.applied === "ask" && pending.some((request) => matchesReview(request, status));
-        // A review awaiting you stays in Recent: only there does it show the explanation and the score table.
+        // A review awaiting you stays in Recent, which also has its score table.
         return [
           head,
           ...notice,

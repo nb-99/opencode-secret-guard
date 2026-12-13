@@ -2,10 +2,12 @@ import type { ColorInput } from "@opentui/core";
 import { createComponent, createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { Dynamic } from "@opentui/solid";
 import { mixHue, tint, type ThemeColor } from "./review-colors.ts";
-import type { ReviewAvailability, ReviewStatus } from "./review-status.ts";
+import type { ReviewAvailability, ReviewExplanation, ReviewStatus } from "./review-status.ts";
 import { panelSection, reviewIndicator, type PanelLine, type PanelSection, type ReviewSummary, type Segment } from "./review-summary.ts";
 import type { ReviewDisplay, ReviewDisplayContext } from "./review-display.ts";
-import { matchesReview, permissionReview, pinnedRequest, type PendingPermission, type PromptReview } from "./review-prompt.ts";
+import {
+  matchesReview, permissionReview, pinnedRequest, requestExplanation, type PendingPermission, type PromptReview,
+} from "./review-prompt.ts";
 import { requestNextStep } from "./review-notes.ts";
 import { CHECKS, failureSentence, INDICATORS, MARKS, nextText, strongest, type Severity, type Tone } from "./review-vocabulary.ts";
 
@@ -181,7 +183,7 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
     children,
   });
 
-  function Warning(review: PromptReview, request: PendingPermission, subagent: boolean) {
+  function Warning(review: PromptReview, request: PendingPermission, subagent: boolean, explanation: () => ReviewExplanation | undefined) {
     const tone = review.severity;
     const at = (segments: PanelLine) => line(segments, composerSurface);
     const shown = review.checks.slice(0, MAX_CALLOUT_CHECKS);
@@ -204,6 +206,11 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
         children: [
           ...(review.effect ? [at([{ text: review.effect, tone, style: "bold" }])] : []),
           ...review.notes.map((note) => at([{ text: note, tone: "base" }])),
+          Show({
+            get when() { return explanation(); },
+            keyed: true,
+            children: (value: ReviewExplanation) => at([{ text: `${value.summary} `, tone: "base" }, { text: value.rationale, tone: "muted" }]),
+          }),
           ...shown.map((check) => at([
             { text: `${MARKS.failed} `, tone },
             { text: failureSentence(check).padEnd(SENTENCE_WIDTH), tone: "base" },
@@ -260,7 +267,18 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
       const review = permissionReview(request);
       if (!review) return null;
       onCleanup(display.showing(request));
-      return Warning(review, request, request.sessionID !== props.sessionID);
+      // The record with the judge's explanation can arrive after the request. OpenCode hides the footer that would
+      // load it while it asks, so a missing record is loaded here; the display shares a running request.
+      const sessionID = props.sessionID;
+      const find = () => requestExplanation(request, display.snapshot(sessionID));
+      const [explanation, setExplanation] = createSignal(find(), {
+        equals: (a, b) => a?.summary === b?.summary && a?.rationale === b?.rationale,
+      });
+      onCleanup(display.subscribe((changed) => {
+        if (changed === undefined || changed === sessionID) setExplanation(find());
+      }));
+      if (!display.snapshot(sessionID).some((status) => matchesReview(request, status))) void display.refresh(sessionID);
+      return Warning(review, request, request.sessionID !== props.sessionID, explanation);
     };
     const ambiguous = createMemo(() => {
       const { request, requests } = selected();
