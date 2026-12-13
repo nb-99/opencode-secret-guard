@@ -112,7 +112,7 @@ export function createReviewSummaryStore() {
       }
       if (status.scores) {
         totals.scored++;
-        const passes = scorePasses(status.scores, status.threshold, status.explicitOnly, status.explains);
+        const passes = scorePasses(status.scores, status.threshold, status.explicitOnly, status.explains, status.reason);
         for (const key of SCORE_KEYS) totals.sums[key] += status.scores[key];
         totals.authorizationSum += authorizationScore(status.scores, status.threshold, status.explicitOnly);
         for (const key of CHECK_KEYS) if (passes[key]) totals.passed[key]++;

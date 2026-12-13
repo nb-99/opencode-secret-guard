@@ -229,6 +229,44 @@ describe("credentials", () => {
     });
   });
 
+  test("allows empty secretEnvironment and secretEnvironmentPatterns fixture lists without accepting values or weakening tokens", () => {
+    for (const safe of [
+      "bun -e 'const c = credentialCheck({ secretEnvironment: [], secretEnvironmentPatterns: [] });'",
+      "bun -e 'f({secretEnvironment:[],secretEnvironmentPatterns:[]})'",
+      "bun -e 'const p = {\n  secretEnvironment: [ ],\n  secretEnvironmentPatterns: [\n  ],\n};'",
+      "grep 'secretEnvironment: []' src/policy.ts",
+      "echo 'secretEnvironmentPatterns: []'",
+    ]) {
+      expect(credentials.token(safe)).toBe(false);
+      expect(credentials.any(safe)).toBe(false);
+      expect(credentials.redactValues(safe)).toBe(safe);
+      expect(credentials.removeLines(safe)).toEqual({ text: safe, removed: false });
+    }
+    for (const unsafe of [
+      'bun -e \'f({ secretEnvironment: ["FOO"], secretEnvironmentPatterns: [] })\'',
+      'bun -e \'f({ secretEnvironment: [], secretEnvironmentPatterns: ["_TOKEN$"] })\'',
+      'bun -e \'f({ secretEnvironment: [""] })\'',
+      "bun -e 'f({ secretEnvironment: [x] })'",
+      'bun -e \'f({ secretEnvironment: "[]" })\'',
+      "secretEnvironment=[] bun test",
+      "secretEnvironment: []foo",
+      'secretEnvironment: []"bar"',
+      "secret: []",
+      "MY_SECRET: []",
+      "secretEnvironmentExtra: []",
+      "SECRETENVIRONMENT: []",
+      'bun -e \'f({ secretEnvironment: [], token: "abc123" })\'',
+      "secretEnvironment: [] ghp_abcdefghijklmnopqrstuvwxyz",
+    ]) {
+      expect(credentials.any(unsafe)).toBe(true);
+    }
+    expect(credentials.token("secretEnvironment: [] ghp_abcdefghijklmnopqrstuvwxyz")).toBe(true);
+    expect(credentials.redactValues("secretEnvironment:abc")).toBe("secretEnvironment:[value removed]");
+    expect(credentials.removeLines('{secretEnvironment:["SECRET123"],secretEnvironmentPatterns:[]}')).toEqual({
+      text: REMOVED_LINE, removed: true,
+    });
+  });
+
   test("removes a line with a token or a secret-looking value, and keeps prose about credentials", () => {
     const key = (end: boolean) => ["before", "-----BEGIN EC PRIVATE KEY-----", "AAAA", ...(end ? ["-----END EC PRIVATE KEY-----"] : []), "after"].join("\n");
     expect(credentials.removeLines(key(true))).toEqual({ text: `before\n${REMOVED_LINE}\nafter`, removed: true });
@@ -282,6 +320,10 @@ describe("refusalGate", () => {
     expect(gate({ target: child(150), root }).skip?.reason).toBe("context-rejected-turn");
     expect(gate({ target: child(50), root }).skip).toBeUndefined();
     expect(gate({ target: child(), root }).skip?.reason).toBe("context-rejected-turn");
+    const compacted = parseContext([v2.compaction("c", "Review the change.", 300)]);
+    const previousUsers = [{ id: "r1", text: "go", index: -1, at: 100 }];
+    expect(open({ target: child(50), root: compacted, previousUsers }).prior[0]?.user_messages_after).toBe(1);
+    expect(gate({ target: child(150), root: compacted, previousUsers }).skip?.reason).toBe("context-rejected-turn");
   });
 
   test("a subagent refusal counts from when its call ended, not when its step started", () => {

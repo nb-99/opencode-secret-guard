@@ -32,6 +32,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 const MODEL_JUDGMENTS: Readonly<Record<string, string>> = {
+  "consent-unverified": "explicit consent could not be verified",
   "model-not-authorized": "authorization",
   "model-out-of-scope": "scope",
   "model-confirmation-required": "confirmation",

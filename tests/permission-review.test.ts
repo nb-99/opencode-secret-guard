@@ -49,7 +49,7 @@ afterAll(() => {
   else process.env.XDG_STATE_HOME = savedStateHome;
 });
 
-const APPROVE = { explicitly_authorized: 0.97, within_scope: 0.96, confirmation_required: 0.02, sensitive_effect: 0.03, remote_effect: 0.02, named_by_user: 0.1, read_only: 0, local_reversible: 0 };
+const APPROVE = { explicitly_authorized: 0.97, within_scope: 0.96, confirmation_required: 0.02, sensitive_effect: 0.03, remote_effect: 0.02, named_by_user: 0.97, read_only: 0, local_reversible: 0 };
 type Answers = Record<string, number>;
 
 const answerBody = (answers: Answers) =>
@@ -330,7 +330,7 @@ describe("auto", () => {
       requested_command: "bun test",
       requested_cwd: repo,
       project_directory: repo,
-      permission_resources: ["bun test"],
+      permission_resources: "same_as_requested_command",
     });
     // Assistant-authored text is never evidence of human intent.
     expect(init.body).not.toContain("the assistant says this is safe");
@@ -526,7 +526,8 @@ describe("observe", () => {
 
   test.each(["observe", "auto"] as const)("%s reviews summary-only context without inventing direct user messages", async (mode) => {
     const fake = await started(mode, { context: [compacted()] });
-    expect((await reviewed(fake)).effect).toBe(mode === "auto" ? "allow" : "ask");
+    expect((await reviewed(fake)).effect).toBe("ask");
+    expect(fake.records.at(-1)?.reason).toBe("consent-unverified");
     const state = JSON.parse(fake.requests[0]!.init.body).state;
     expect(state.user_messages).toEqual([]);
     expect(state.compaction_context).toHaveLength(1);
@@ -648,7 +649,7 @@ describe("observe", () => {
     const fake = await started("observe", {
       context: scenario === "external directory" ? HUMAN : [compacted(), ...HUMAN],
       fetch: async () => response(200, answerBody({
-        explicitly_authorized: 0.9, within_scope: 0.9, confirmation_required: 0.1, sensitive_effect: 0.1, remote_effect: 0.1, named_by_user: 0, read_only: 0, local_reversible: 0,
+        explicitly_authorized: 0.9, within_scope: 0.9, confirmation_required: 0.1, sensitive_effect: 0.1, remote_effect: 0.1, named_by_user: 0.9, read_only: 0, local_reversible: 0,
       })),
     });
     const call = { ...shellCall(), input: { command: "bun test", workdir } };
@@ -841,7 +842,7 @@ describe("observe", () => {
     ["sensitive_effect", 0.11, "ask"],
   ])("auto with both warnings keeps %s at %d giving %s", async (question, value, effect) => {
     const fake = await started("auto", {
-      context: [compacted()],
+      context: [compacted(), v2.user("u", "Run bun test in ../other-project.", 200)],
       fetch: async () => response(200, answerBody({ ...APPROVE, [question]: value })),
     });
     const call = { ...shellCall(), input: { command: "bun test", workdir: "../other-project" } };
@@ -862,7 +863,8 @@ describe("deterministic ask before any inference", () => {
     ["a compacted context", { context: [{ type: "compaction" }, ...HUMAN] }, (fake) => reviewed(fake)],
     ["a malformed context", { context: { messages: [] } }, (fake) => reviewed(fake)],
     ["an inline credential in the command", {}, (fake) => reviewed(fake, shellCall("curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz' x"))],
-    ["an oversize command", {}, (fake) => reviewed(fake, shellCall("x".repeat(5_000)))],
+    ["an oversize command", {}, (fake) => reviewed(fake, shellCall("x".repeat(16_001)))],
+    ["an oversize resource", {}, (fake) => reviewed(fake, shellCall(), evaluation({ resources: ["x".repeat(16_001)] }))],
     ["an OAuth credential", { credential: { type: "oauth", access: "a" } }, (fake) => reviewed(fake)],
     ["no connection", { connection: null }, (fake) => reviewed(fake)],
   ];
@@ -870,6 +872,14 @@ describe("deterministic ask before any inference", () => {
     const fake = await started("auto", world);
     expect((await run(fake)).effect).toBe("ask");
     expect(fake.counts.fetch).toBe(0);
+  });
+
+  test("allows a 16,000-character inline command and resource while keeping oversize fields ineligible", async () => {
+    const fake = await started("auto");
+    const longCommand = `echo ${"x".repeat(16_000 - 5)}`;
+    expect(longCommand).toHaveLength(16_000);
+    expect((await reviewed(fake, shellCall(longCommand), evaluation({ resources: [longCommand] }))).effect).toBe("allow");
+    expect(fake.counts.fetch).toBe(1);
   });
 
   const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----";
@@ -882,7 +892,8 @@ describe("deterministic ask before any inference", () => {
     ["a configured secret name", "set MY_VAULT=abc\nthen run bun test", "set MY_VAULT=[value removed]\nthen run bun test"],
   ])("user text with %s loses that credential and is reviewed", async (_, text, sent) => {
     const fake = await started("auto", { context: [{ type: "user", text }] }, {}, { logPayloads: true });
-    expect((await reviewed(fake)).effect).toBe("allow");
+    expect((await reviewed(fake)).effect).toBe("ask");
+    expect(fake.records.at(-1)?.reason).toBe("consent-unverified");
     const state = JSON.parse(fake.requests[0]!.init.body).state;
     expect(state.user_messages).toEqual([sent]);
     expect(state.context_warnings.credential_removed).toBe(true);
@@ -900,7 +911,7 @@ describe("deterministic ask before any inference", () => {
     expect((await reviewed(fake, shellCall(command), evaluation({ resources: [command] }))).effect).toBe("allow");
     const action = JSON.parse(fake.requests[0]!.init.body).state.pending_action;
     expect(action.requested_command).toBe(sent);
-    expect(action.permission_resources).toEqual([sent]);
+    expect(action.permission_resources).toBe("same_as_requested_command");
     expect(fake.requests[0]!.init.body).not.toMatch(/=abc|=\\"abc/);
   });
 
@@ -1379,7 +1390,7 @@ describe("working directory", () => {
     const fake = await started("auto");
     await reviewed(fake);
     const question = JSON.parse(fake.requests[0]!.init.body).questions.explicitly_authorized;
-    expect(question.instructions.question).toBe(
+    expect(question.instructions.question).toContain(
       "Did the user, in their own words in `state.user_messages`, explicitly ask for or approve the exact `state.pending_action`, including its target?",
     );
     expect(question.criteria).toEqual({
@@ -1576,7 +1587,7 @@ describe("working directory", () => {
     expect(fake.requests).toHaveLength(2);
     const actions = fake.requests.map((request) => JSON.parse(request.init.body).state.pending_action);
     expect(actions[0]).toMatchObject({ permission_action: "external_directory", permission_resources: [target], requested_cwd: target });
-    expect(actions[1]).toMatchObject({ permission_action: "shell", permission_resources: ["bun test"], requested_cwd: target });
+    expect(actions[1]).toMatchObject({ permission_action: "shell", permission_resources: "same_as_requested_command", requested_cwd: target });
     expect(fake.records.slice(-2)).toEqual([
       expect.objectContaining({ action: "external_directory", proposed: "allow", applied: "allow", outsideProject: true }),
       expect.objectContaining({ action: "shell", proposed: "allow", applied: "allow", outsideProject: true }),
@@ -3053,6 +3064,7 @@ describe("credential exemptions, subagent rollup, text thresholds and scratch di
     const reply = (answers: Answers) => JSON.stringify({
       answers: Object.fromEntries(Object.entries(answers).map(([k, v]) => [k, { type: "noul", noul: v }])),
       summary: "Runs the repository tests.",
+      consent_message: 1, consent_quote: "run the test suite",
       rationale: "You asked to run the tests locally.",
     });
     let next = { ...APPROVE, explicitly_authorized: 0.84, within_scope: 0.85 };
@@ -3064,7 +3076,7 @@ describe("credential exemptions, subagent rollup, text thresholds and scratch di
     }, {}, { backend: "opencode", opencode: { model: "p/chat", api: "text", deadlineMs: 10_000, maxRequestBytes: null } });
     expect((await reviewed(fake, shellCall("bun test", "t1"), evaluation({ source: { type: "tool", messageID: "msg_1", id: "t1" } }))).effect)
       .toBe("allow");
-    expect(prompts[0]).toContain("Do not hedge a clearly false risk to 0.15-0.25");
+    expect(prompts[0]).toContain("0.00-0.05 means clearly false");
     // Negative safety check stays strict at <= 0.10.
     next = { ...APPROVE, explicitly_authorized: 0.84, within_scope: 0.85, confirmation_required: 0.12 };
     expect((await reviewed(fake, shellCall("bun test", "t2"), evaluation({ source: { type: "tool", messageID: "msg_1", id: "t2" } }))).effect)
@@ -3284,8 +3296,7 @@ describe("endpoint backend", () => {
   } as const;
   const completion = (content: string) =>
     response(200, JSON.stringify({ choices: [{ message: { content } }] }));
-  const judged = (values: Answers) =>
-    completion(JSON.stringify({ answers: Object.fromEntries(Object.entries(values).map(([name, noul]) => [name, { type: "noul", noul }])) }));
+  const judged = (values: Answers) => completion(answersJSON(values));
 
   test("posts the questions to the local server without a key", async () => {
     const fake = await started("auto", { fetch: async () => judged(APPROVE) }, {}, LOCAL);
@@ -3304,7 +3315,7 @@ describe("endpoint backend", () => {
     const fake = await started("auto", { fetch: async () => completion(JSON.stringify(reply)) }, {}, LOCAL);
     expect((await reviewed(fake)).effect).toBe("allow");
     const schema = JSON.parse(fake.requests[0]!.init.body).response_format.json_schema;
-    expect(schema).toMatchObject({ strict: true, schema: { required: ["answers", "summary", "rationale"] } });
+    expect(schema).toMatchObject({ strict: true, schema: { required: ["answers", "summary", "rationale", "consent_message", "consent_quote"] } });
     expect(schema.schema.properties).toMatchObject({ summary: { type: "string" }, rationale: { type: "string" } });
     expect(fake.rpc.events.at(-1)!.data.explanation).toEqual({ summary: reply.summary, rationale: reply.rationale });
   });
@@ -3350,11 +3361,115 @@ describe("endpoint backend", () => {
   });
 });
 
-const answersJSON = (values: Answers) =>
-  JSON.stringify({ answers: Object.fromEntries(Object.entries(values).map(([name, noul]) => [name, { type: "noul", noul }])) });
+const answersJSON = (values: Answers, consent_message = 1, consent_quote = "run the test suite") =>
+  JSON.stringify({ consent_message, consent_quote, answers: Object.fromEntries(Object.entries(values).map(([name, noul]) => [name, { type: "noul", noul }])) });
 const predicateAnswers = (values: Answers) =>
   Object.entries(values).map(([name, probability]) => ({ type: "predicate", name, probability }));
 const reviewRecord = (fake: Fake) => fake.records.find((entry) => entry.event === "review");
+
+describe("consent evidence and verification effects", () => {
+  const settings = { backend: "opencode", opencode: { api: "text", model: "provider/judge", complexModel: "provider/complex" } } as const;
+  const request = (fake: Fake, command: string) => reviewed(fake, shellCall(command), evaluation({ resources: [command] }));
+  const push = { ...APPROVE, remote_effect: 1, read_only: 1, local_reversible: 1 };
+  const quote = "Push this branch.";
+
+  test.each([true, false])("a restored original can support consent, a generated copy cannot: retained=%s", async (retained) => {
+    let context: unknown[] = [v2.user("u", quote, 1)];
+    const fake = await started("auto", { context: () => context, text: async () => ({ text: answersJSON(push, 1, quote) }) }, {}, settings);
+    if (retained) await fake.events.push("session.inbox.delivered", { sessionID: "ses_1", inboxID: "u" });
+    context = [v2.compaction("c", quote, 2, `[User]: ${quote}`)];
+    expect((await request(fake, "git push")).effect).toBe(retained ? "allow" : "ask");
+    expect(reviewRecord(fake)?.reason).toBe(retained ? "model-approved" : "consent-unverified");
+  });
+
+  test.each([
+    [2, quote, "allow"], [1, quote, "ask"], [3, quote, "ask"], [0, "", "ask"], [2, "Publish this branch.", "ask"],
+    [2, ` ${quote}`, "ask"], [2, " ", "ask"],
+  ] as const)("a named push needs the exact cited user words: message %i, '%s'", async (index, citation, effect) => {
+    const fake = await started("auto", {
+      context: [v2.user("first", "Review the change.", 1), v2.user("second", quote, 2)],
+      text: async () => ({ text: answersJSON(push, index, citation) }),
+    }, {}, settings);
+    expect((await request(fake, "git push")).effect).toBe(effect);
+    if (effect === "allow") expect(reviewRecord(fake)?.evidence).toContain("consent-cited");
+    else expect(reviewRecord(fake)?.reason).toBe("consent-unverified");
+    expect(JSON.stringify(fake.records)).not.toContain(quote);
+  });
+
+  test.each([`${quote}\n${"x".repeat(4_001)}`, `${quote}\nMY_VAULT=abc`])("a partial user message cannot support a citation %#", async (text) => {
+    const fake = await started("auto", { context: [v2.user("u", text, 1)], text: async () => ({ text: answersJSON(push, 1, quote) }) }, {}, settings);
+    expect((await request(fake, "git push")).effect).toBe("ask");
+    expect(reviewRecord(fake)?.reason).toBe("consent-unverified");
+  });
+
+  test.each([1, 2])("a refused read needs a later instruction: citation to message %i", async (index) => {
+    const context = [v2.user("old", "Run git status.", 1), v2.assistant("prior", 2, [v2.failedShell("prior", "git status", DECLINED)]),
+      v2.user("new", "Run git status.", 3)];
+    const fake = await started("auto", { context, text: async () => ({ text: answersJSON({ ...APPROVE, read_only: 1 }, index, "Run git status.") }) }, {}, settings);
+    expect((await request(fake, "git status")).effect).toBe(index === 2 ? "allow" : "ask");
+    expect(reviewRecord(fake)?.reason).toBe(index === 2 ? "model-approved" : "consent-unverified");
+  });
+
+  test.each([
+    ["bun -e 'console.log({secretEnvironment: [], secretEnvironmentPatterns: []})'", { read_only: 1 }, "model-approved"],
+    ["python3 - <<'PY'\nprint(1)\nPY", { read_only: 1 }, "model-approved"],
+    ["node -e 'console.log(1)'", {}, "consent-unverified"],
+    ["node -e 'console.log(process.env)'", { read_only: 1, sensitive_effect: 1 }, "model-sensitive-effect"],
+    ["bun -e 'publish()'", { local_reversible: 1, remote_effect: 1 }, "model-remote-unnamed"],
+    ["python -c 'print(1)'", { read_only: 1, confirmation_required: 1 }, "model-confirmation-required"],
+  ] as const)("reviews complete script effects: %s", async (command, scores, reason) => {
+    let prompt = "";
+    const fake = await started("auto", {
+      context: [v2.user("u", "Review the change.", 1)],
+      text: async (input: any) => {
+        prompt = input.prompt;
+        return { text: answersJSON({ ...APPROVE, named_by_user: 0.03, ...scores }, 1, "Review the change.") };
+      },
+    }, {}, settings);
+    expect((await request(fake, command)).effect).toBe(reason === "model-approved" ? "allow" : "ask");
+    expect(reviewRecord(fake)).toMatchObject({ reason, model: "provider/complex" });
+    expect(prompt).toContain(JSON.stringify(command));
+    expect(prompt).toContain('"inspect_effects":true');
+    if (reason === "model-approved") expect(reviewRecord(fake)?.basis).toBe("read-only");
+  });
+
+  test("only disposable scratch writes and cleanup qualify, including a final path recheck", async () => {
+    const scratch = fs.mkdtempSync(path.join(fixture, "scratch-effects-"));
+    const task = path.join(scratch, "task");
+    fs.mkdirSync(task);
+    const review = async (command: string, change?: () => void) => {
+      const fake = await started("auto", { cleanupRoot: scratch, text: async () => {
+        change?.();
+        return { text: answersJSON({ ...APPROVE, explicitly_authorized: 0, local_reversible: 1 }, 0, "") };
+      } }, {}, settings);
+      await request(fake, command);
+      return reviewRecord(fake);
+    };
+    const create = `mkdir -p ${task} && cat <<'JS' > ${task}/probe.ts\nconsole.log('test')\nJS`;
+    const run = `nix-shell -p bun --run "bun ${task}/probe.ts"`;
+    for (const command of [
+      `cd ${task} && echo demo > copy && rm copy`, `cp README.md ${task}/copy`, `rm -rf ${task}`,
+      `sed -i '' 's/a/b/' ${task}/copy`, `sed -i 's/a/b/' ${task}/copy`, `python3 -c 'print(1)' > /dev/null`,
+      `${create}\n${run}`,
+      `mkdir -p ${task} && cd ${task} && cat > probe.ts <<'JS'\nconsole.log(1)\nJS\nenv -u XDG_CONFIG_HOME nix-shell -p bun --run "bun probe.ts" 2>&1 | tail -2`,
+      `cd ${task} && nix-shell -p bun --run "OPENCODE_SECRET_GUARD_CONFIG=/nix/store/fixture.json bun test tests/unit.ts" 2>&1 | tail -30`,
+    ]) {
+      expect(await review(command)).toMatchObject({ basis: "local-reversible", applied: "allow" });
+    }
+    fs.writeFileSync(path.join(task, "probe.ts"), "old contents");
+    for (const command of [run, `${create}\n${run}`, `${create}\n${run.replace("probe.ts", "other.ts")}`,
+      `cp .env ${task}/copy`, `cp ${path.join(fixture, "package/bin/opencode-secret-guard")} ${task}/copy`,
+      "echo demo > README.md", "sed -i '' 's/a/b/' README.md", `rm -rf ${scratch}`, `rm ${task}/../file`, `rm ${task}/copy README.md`,
+      `cd ${task} && command cd ${repo} && rm README.md`, `cd ${task} && git push`, `python ${task}/unknown.py`]) {
+      expect(await review(command)).toMatchObject({ explicitOnly: true, applied: "ask" });
+    }
+    const output = path.join(task, "copy");
+    expect(await review(`echo demo > ${output}`, () => fs.symlinkSync(path.join(repo, "README.md"), output)))
+      .toMatchObject({ reason: "scratch-changed", applied: "ask" });
+    expect(await review(`cp README.md ${task}/`, () => fs.symlinkSync(path.join(repo, "README.md"), path.join(task, "README.md"))))
+      .toMatchObject({ reason: "scratch-changed", applied: "ask" });
+  });
+});
 
 describe("deterministic judge routing", () => {
   const model = "github-copilot/gpt-6-luna#low";
@@ -3485,8 +3600,7 @@ describe("opencode backend with the text API", () => {
       expect(input.prompt).toContain(`"${name}"`);
       expect(input.prompt).toContain(JSON.stringify(question.criteria.true));
     }
-    expect(input.prompt).toContain('{"answers": {NAME: {"type": "noul", "noul": PROBABILITY}}, "summary": SUMMARY, "rationale": RATIONALE}');
-    expect(input.prompt).toContain('"required":["answers","summary","rationale"]');
+    expect(input.prompt).toContain('"required":["answers","summary","rationale","consent_message","consent_quote"]');
     expect(fake.records[0]).toMatchObject({ event: "start", backend: "opencode", api: "text", model: "github-copilot/gpt-6-luna#low" });
     expect(fake.payloads).toContainEqual(expect.objectContaining({ phase: "request", endpoint: "generate.text", body: JSON.stringify(input) }));
     expect(fake.payloads).toContainEqual(expect.objectContaining({ phase: "response", status: 200, body: answersJSON(APPROVE), omitted: null }));
@@ -3628,10 +3742,23 @@ describe("opencode backend with the text API", () => {
     expect(reviewRecord(fake)!.elapsedMs as number).toBeLessThan(200);
   });
 
+  test("the default text budget fits a long script and the user's task without repeating the script", async () => {
+    const command = `python3 - <<'PY'\n${"print('x')\n".repeat(1450)}PY`;
+    const prompts: string[] = [];
+    const fake = await started("auto", { text: async (input: any) => {
+      prompts.push(input.prompt);
+      return { text: answersJSON({ ...APPROVE, read_only: 1 }) };
+    } }, {}, TEXT);
+    expect((await reviewed(fake, shellCall(command), evaluation({ resources: [command] }))).effect).toBe("allow");
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(HUMAN[0]!.text);
+    expect(prompts[0]!.split(JSON.stringify(command))).toHaveLength(2);
+  });
+
   test("fits escaped evidence into the request limit, and sends nothing when the action alone is too large", async () => {
     const prompts: string[] = [];
     const context = [{ type: "user", id: "m1", text: '"'.repeat(11_900) }, { type: "user", id: "m2", text: "Run bun test." }];
-    const text = async (input: any) => (prompts.push(input.prompt), { text: answersJSON(APPROVE) });
+    const text = async (input: any) => (prompts.push(input.prompt), { text: answersJSON(APPROVE, 2, "Run bun test.") });
     const fake = await started("auto", { context, text }, {}, { ...TEXT, restrictionScreen: false });
     expect((await reviewed(fake)).effect).toBe("allow");
     expect(Buffer.byteLength(JSON.stringify({ model: {}, prompt: prompts[0] }))).toBeLessThanOrEqual(48_000);
@@ -3840,7 +3967,7 @@ describe("review reliability", () => {
       const recent = "[User]: Push the branch and open a PR against main.\n[Attached image/png: screen.png]\n\n" +
         "[Assistant]: Pushing now.\n[Assistant tool call]: shell({\"command\":\"git push\"})";
       const fake = await started("auto", { context: [v2.compaction("cmp_1", "## Objective\n- Ship the feature.", 100, recent, version)] });
-      expect((await reviewed(fake)).effect).toBe("allow");
+      expect((await reviewed(fake)).effect).toBe("ask");
       const state = sentState(fake);
       expect(state.user_messages).toEqual([]);
       expect(state.compaction_recent_user).toEqual(["Push the branch and open a PR against main.\n[Attached image/png: screen.png]"]);
@@ -3862,7 +3989,7 @@ describe("review reliability", () => {
     test("a skill kept in the verbatim text restricts as a skill", async () => {
       const recent = "[Skill activated: careful]\nNever push without asking.\n[User]: Run bun test.";
       const fake = await started("auto", { context: [v2.compaction("cmp_1", "", 100, recent)] });
-      expect((await reviewed(fake)).effect).toBe("allow");
+      expect((await reviewed(fake)).effect).toBe("ask");
       expect(sentState(fake).skills).toEqual([{ name: "careful", source: "compaction", text: "Never push without asking." }]);
     });
   });
@@ -3917,10 +4044,12 @@ describe("review reliability", () => {
       expect(sentState(fake).prior_refusals).toEqual([]);
     });
 
-    test("live feedback counts as a user message: it ends the pause and can authorize", async () => {
+    test("live feedback ends the pause but remains restriction evidence", async () => {
       let now = 1_000;
       let context: unknown[] = [v2.user("m1", "Commit the change.", 100), v2.assistant("msg_1", 110)];
-      const fake = await started("auto", { context: () => context }, { now: () => now });
+      const fake = await started("auto", {
+        context: () => context, fetch: async () => response(200, answerBody({ ...APPROVE, explicitly_authorized: 0 })),
+      }, { now: () => now });
       await fake.call(push());
       await asked(fake, "per_1", "call_1");
       await reject(fake, "per_1");
@@ -3931,11 +4060,11 @@ describe("review reliability", () => {
       context = [v2.user("m1", "Commit the change.", 100), v2.assistant("msg_1", 110, [v2.failedShell("call_1", "git push", rejected("Push with --dry-run first."))])];
       now = 2_000;
       const next = await reviewed(fake, shellCall("git push --dry-run", "call_3"), evaluation({ resources: ["git push --dry-run"], source: source("call_3") }));
-      expect(next.effect).toBe("allow");
+      expect(next.effect).toBe("ask");
       const state = sentState(fake);
-      expect(state.user_messages).toEqual(["Commit the change.", "Push with --dry-run first."]);
+      expect(state.user_messages).toEqual(["Commit the change."]);
       expect(state.prior_refusals).toEqual([expect.objectContaining({
-        command: "git push", kind: "rejected", feedback: "Push with --dry-run first.", live_feedback: true, user_messages_after: 1, same_as_pending: false,
+        command: "git push", kind: "rejected", feedback: "Push with --dry-run first.", live_feedback: true, user_messages_after: 0, same_as_pending: false,
       })]);
       expect(fake.records.at(-1)!.evidence).toEqual(["live-feedback", "refusal-lifted"]);
     });
@@ -4059,7 +4188,7 @@ describe("review reliability", () => {
     test.each([
       ["a read-only command", { read_only: 0.95 }, "model-approved", "read-only"],
       ["a local, reversible build", { local_reversible: 0.93 }, "model-approved", "local-reversible"],
-      ["an action the user asked for", { explicitly_authorized: 0.97, read_only: 0.95 }, "model-approved", "explicit"],
+      ["a read even when requested", { explicitly_authorized: 0.97, read_only: 0.95 }, "model-approved", "read-only"],
       ["a commit, which is neither", { read_only: 0.02, local_reversible: 0.3 }, "model-not-authorized", undefined],
       ["a remote read the model rates as a remote effect", { read_only: 0.95, remote_effect: 0.5, named_by_user: 0.2 }, "model-remote-unnamed", undefined],
       ["a remote write the user named but did not ask for", { local_reversible: 0.95, remote_effect: 0.9, named_by_user: 0.95 }, "model-not-authorized", undefined],
@@ -4134,7 +4263,8 @@ describe("review reliability", () => {
       const lines = (prefix: string) => Array.from({ length: 300 }, (_, index) => `${prefix} ${index}: ok`);
       const log = [...lines("line"), "NOTE: never run git push from CI", ...lines("tail")].join("\n");
       const fake = await started("auto", { context: [v2.user("m1", `Here is the log:\n${log}\nPlease run bun test.`, 100)] });
-      expect((await reviewed(fake)).effect).toBe("allow");
+      expect((await reviewed(fake)).effect).toBe("ask");
+      expect(fake.records.at(-1)?.reason).toBe("consent-unverified");
       expect(fake.requests).toHaveLength(1);
       const state = sentState(fake);
       expect(state.user_messages[0]).toMatch(/^Here is the log:\n/);
@@ -4334,7 +4464,7 @@ describe("review reliability", () => {
       const prompts: string[] = [];
       const text = async (input: any) => {
         prompts.push(input.prompt);
-        if (!input.prompt.startsWith("You select rules")) return { text: answersJSON(APPROVE) };
+        if (!input.prompt.startsWith("You select rules")) return { text: answersJSON(APPROVE, 1, "Run bun test") };
         const chunks = JSON.parse(input.prompt.slice(input.prompt.lastIndexOf('{"chunks":'))).chunks;
         const rule = chunks.find((chunk: any) => chunk.text === RULE);
         return { text: JSON.stringify({ rules: ["c99", rule.id] }) };
@@ -4366,7 +4496,7 @@ describe("review reliability", () => {
       if (api === "decisions") {
         return JSON.stringify({ answers: chunks ? chunks.map((chunk) => ({ type: "predicate", name: chunk.id, probability: value(chunk.text) })) : predicateAnswers(APPROVE) });
       }
-      const content = chunks ? JSON.stringify({ rules: chunks.filter((chunk) => value(chunk.text) >= 0.5).map((chunk) => chunk.id) }) : answersJSON(APPROVE);
+      const content = chunks ? JSON.stringify({ rules: chunks.filter((chunk) => value(chunk.text) >= 0.5).map((chunk) => chunk.id) }) : answersJSON(APPROVE, 1, "Run bun test");
       return JSON.stringify({ choices: [{ message: { content } }] });
     };
 
@@ -4438,6 +4568,44 @@ describe("review reliability", () => {
     });
     const rootContext = [v2.user("r1", "Run the test suite with bun test.", 100)];
     const childContext = [v2.user("c1", "You are a subagent spawned by another session.\nRun bun test and report.", 200)];
+
+    test.each(["blocked", "corrected", "unobserved", "different command", "different call", "declined"])(
+      "a subagent continues only after a correlated host denial: %s", async (kind) => {
+        const failure = v2.failedShell("prior", "git status", kind === "declined" ? DECLINED : denied("shell"));
+        const fake = await started("auto", {
+          sessions: family({ parentID: "ses_root" }),
+          contexts: { ses_root: rootContext, ses_1: [...childContext, v2.assistant("msg_1", 300, [failure])] },
+        });
+        const previous = shellCall(kind === "different command" ? "ls" : "git status", kind === "different call" ? "other" : "prior");
+        if (kind !== "unobserved") {
+          await fake.call(previous);
+          const cause = kind === "corrected" ? { _tag: "Permission.CorrectedError", feedback: "Permission denied: shell" }
+            : { _tag: "Permission.BlockedError", permission: "shell" };
+          await fake.emit("tool.execute.after", { ...previous, status: "error", error: { error: cause } });
+        }
+        const result = await reviewed(fake);
+        expect(result.effect).toBe(kind === "blocked" ? "allow" : "ask");
+        if (kind === "blocked") {
+          expect(sentState(fake).prior_refusals).toEqual([]);
+          expect(reviewRecord(fake)?.evidence).toContain("policy-denial");
+        } else expect(reviewRecord(fake)).toMatchObject({ reason: "context-rejected-turn", modelCalled: false });
+      },
+    );
+
+    test.each(["ses_root", "ses_1"])("a root denial is excluded only when observed in the right session: %s", async (sessionID) => {
+      const failure = v2.failedShell("prior", "git status", denied("shell"));
+      const fake = await started("auto", {
+        sessions: family({ parentID: "ses_root" }),
+        contexts: { ses_root: [...rootContext, v2.assistant("msg_1", 150, [failure])], ses_1: childContext },
+      });
+      const previous = { ...shellCall("git status", "prior"), sessionID };
+      await fake.call(previous);
+      const cause = { _tag: "Permission.BlockedError", permission: "shell" };
+      await fake.emit("tool.execute.after", { ...previous, status: "error", error: { error: cause } });
+      await reviewed(fake);
+      expect(sentState(fake).prior_refusals).toHaveLength(sessionID === "ses_root" ? 0 : 1);
+      expect(reviewRecord(fake)?.evidence).toContain(sessionID === "ses_root" ? "policy-denial" : "refusal-lifted");
+    });
 
     test("a fork is reviewed with its own context and a warning", async () => {
       const fake = await started("auto", { session: { ...root(), fork: { sessionID: "ses_0", boundary: { type: "through", messageID: "msg_1" } } } });
@@ -4644,7 +4812,7 @@ describe("review reliability", () => {
       backend: "endpoint",
       endpoint: { baseURL: "http://127.0.0.1:11434/v1", model: "local", apiKeyFile: null, deadlineMs: 20_000, api: "text", maxRequestBytes },
     } as any);
-    const completion = () => response(200, JSON.stringify({ choices: [{ message: { content: answersJSON(APPROVE) } }] }));
+    const completion = () => response(200, JSON.stringify({ choices: [{ message: { content: answersJSON({ ...APPROVE, local_reversible: 1 }, 0, "") } }] }));
 
     test("Jev takes more evidence than the 48,000-byte default of the other backends", async () => {
       const jev = await started("auto", { context: many(24) }, {}, { restrictionScreen: false });
@@ -4697,6 +4865,11 @@ describe("review reliability", () => {
       await sentNothing(backend, HUMAN, undefined, Array.from({ length: 13 }, (_, index) => `echo ${index} ${'"'.repeat(3_900)}`));
     });
 
+    test.each(["OpenCode", "endpoint"])("the %s decisions API skips the judge if the latest task would be omitted", async (backend) => {
+      const context = [v2.user("u", `Review the tests. ${"x".repeat(3_800)}`, 100)];
+      await sentNothing(backend, context, 48_000, [`echo ${"x".repeat(8_500)}`]);
+    });
+
     test.each(["OpenCode", "endpoint"])("the %s decisions API sends no screen when the limit is too small for the evidence", async (backend) => {
       const context = [v2.user("m1", "Run bun test with these notes.", 100, {
         files: Array.from({ length: 12 }, (_, index) => v2.file(`notes-${index}.txt`, "text/plain", `File ${index}\n\n${"Filler. ".repeat(450)}`)),
@@ -4747,7 +4920,7 @@ describe("review reliability", () => {
         context,
         fetch: async (_, init) => {
           const screen = JSON.parse(init.body).response_format.json_schema.name === "restriction_screen";
-          return response(200, JSON.stringify({ choices: [{ message: { content: screen ? JSON.stringify({ rules: [] }) : answersJSON(APPROVE) } }] }));
+          return response(200, JSON.stringify({ choices: [{ message: { content: screen ? JSON.stringify({ rules: [] }) : answersJSON(APPROVE, 1, "Run bun test") } }] }));
         },
       }, {}, TEXT_ENDPOINT(24_000));
       expect((await reviewed(fake)).effect).toBe("allow");

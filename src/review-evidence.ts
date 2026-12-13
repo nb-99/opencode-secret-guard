@@ -61,6 +61,8 @@ const PLAIN_VALUE = /^(["']?)[\w.~+/@%,:=-]+\1$/;
  */
 const VAR_REFERENCE = /^("?)\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})(?:\/(?:[\w.~+@%:-]|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}))*)*\1$/;
 const VAR_TOKEN = /\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})/g;
+/** Empty policy-fixture lists (`secretEnvironment: []`, `secretEnvironmentPatterns: []`) carry no values. */
+const EMPTY_SECRET_LIST = /^(?:secretEnvironment|secretEnvironmentPatterns)\s*:\s*\[\s*\](?=$|[\s,});\]]|['"](?=$|[\s,});\]]))/;
 /** At each word start: a name, then `=` or `:`, then a word, with optional spaces. Zero-width, so nested names are found too. */
 const NAMED_WORD = /(?=\b([A-Za-z_][A-Za-z0-9_-]*)\s*[=:]\s*(\S+))/g;
 /** A word that looks like a secret rather than prose: quoted, or a digit and at least 6 characters, or at least 20. */
@@ -97,10 +99,14 @@ export function credentialCheck(secrets: SecretNames): CredentialCheck {
     }
     return true;
   };
+  const isEmptySecretList = (name: string, text: string, index: number) =>
+    (name === "secretEnvironment" || name === "secretEnvironmentPatterns") &&
+    EMPTY_SECRET_LIST.test(text.slice(index));
   const any = (text: string) => {
     if (TOKEN.test(text)) return true;
-    for (const [, name, value] of text.matchAll(ASSIGNMENT)) {
-      if (secretName(name!) && !isNonSecretVarRef(value!)) return true;
+    for (const match of text.matchAll(ASSIGNMENT)) {
+      const [, name, value] = match;
+      if (secretName(name!) && !isNonSecretVarRef(value!) && !isEmptySecretList(name!, text, match.index!)) return true;
     }
     return false;
   };
@@ -109,8 +115,9 @@ export function credentialCheck(secrets: SecretNames): CredentialCheck {
       secretName(name) && PLAIN_VALUE.test(value) ? `${name}${separator}${REMOVED_VALUE}` : whole);
   const secretLine = (line: string) => {
     if (TOKEN.test(line)) return true;
-    for (const [, name, value] of line.matchAll(NAMED_WORD)) {
-      if (!secretName(name!) || isNonSecretVarRef(value!)) continue;
+    for (const match of line.matchAll(NAMED_WORD)) {
+      const [, name, value] = match;
+      if (!secretName(name!) || isNonSecretVarRef(value!) || isEmptySecretList(name!, line, match.index!)) continue;
       // Prose rarely quotes a value after a credential name.
       if (/^["']/.test(value!) || SECRET_WORD.test(value!.replace(/["'`,;.)]+$/, ""))) return true;
     }
@@ -162,7 +169,9 @@ export type ActionEvidence = {
   requested_cwd: string;
   project_directory: string;
   scratch_directory?: string;
-  permission_resources: string[];
+  /** Full command available for the judge to inspect, not a finding that it is safe. */
+  inspect_effects?: true;
+  permission_resources: string[] | "same_as_requested_command";
   related_targets?: RelatedTarget[];
   git?: GitEvidence;
 };
@@ -455,7 +464,7 @@ export interface PriorRefusal {
   directory: string | null;
   kind: RefusalKind;
   feedback: string | null;
-  /** The feedback was typed live in reply to this refusal, so it is also in `user_messages`. */
+  /** The feedback was typed live in reply to this refusal. */
   live_feedback: boolean;
   user_messages_after: number;
   same_as_pending: boolean;
@@ -479,6 +488,7 @@ const callKey = (messageID: unknown, callID: unknown) => JSON.stringify([message
 
 export interface GateInput {
   readonly target: ParsedContext;
+  readonly previousUsers?: readonly UserEntry[];
   /** The root session of a subagent session; the user writes only there. */
   readonly root?: ParsedContext;
   readonly live: LiveRefusals;
@@ -507,9 +517,10 @@ export function refusalGate(input: GateInput): Gate {
     feedback.push({ text: refusal.message, order: subagent ? call.at : refusal.index + 0.5, at: call.at });
   }
   const authority = root ?? target;
+  const rootUsers = [...(input.previousUsers ?? []), ...authority.users];
   // Same-session order is by position; across sessions only the host's times compare.
   const latestUser = subagent
-    ? Math.max(-Infinity, ...authority.users.map((user) => user.at ?? Infinity), ...feedback.map((entry) => entry.at))
+    ? Math.max(-Infinity, ...rootUsers.map((user) => user.at ?? Infinity), ...feedback.map((entry) => entry.at))
     : Math.max(-1, ...target.users.map((user) => user.index), ...feedback.map((entry) => entry.order));
   const after = (refusal: RefusalEntry) =>
     subagent ? refusal.at === undefined || !Number.isFinite(latestUser) || refusal.at > latestUser : refusal.index > latestUser;
@@ -537,7 +548,9 @@ export function refusalGate(input: GateInput): Gate {
     const shown = { tool: clean(tool), command: clean(command), directory: clean(directory) };
     return {
       ...shown,
-      same_as_pending: tool === "shell" && shown.command === action.requested_command && shown.directory === action.requested_cwd,
+      // The display limit must not turn a long retry into a different action.
+      same_as_pending: tool === "shell" && command !== undefined && directory !== undefined &&
+        input.credentials.redactValues(command) === action.requested_command && input.credentials.redactValues(directory) === action.requested_cwd,
     };
   };
   const fromHistory = (refusal: RefusalEntry, session: ParsedContext, inRoot: boolean) => {
@@ -547,8 +560,8 @@ export function refusalGate(input: GateInput): Gate {
     const isLive = !inRoot && refusal.kind === "rejected" && Boolean(refusal.message?.trim()) &&
       liveCalls.has(callKey(refusal.messageID, refusal.callID));
     const usersAfter = inRoot || !subagent
-      ? session.users.filter((user) => user.index > refusal.index).length + (inRoot ? 0 : feedback.filter((entry) => entry.order > refusal.index).length)
-      : authority.users.filter((user) => user.at !== undefined && refusal.at !== undefined && user.at > refusal.at).length;
+      ? session.users.filter((user) => user.index > refusal.index).length
+      : rootUsers.filter((user) => user.at !== undefined && refusal.at !== undefined && user.at > refusal.at).length;
     return {
       ...describe(refusal.tool, command, shell ? effectiveDirectory(input.location, workdir) : undefined),
       kind: refusal.kind,
@@ -563,7 +576,7 @@ export function refusalGate(input: GateInput): Gate {
     kind: "rejected" as const,
     feedback: null,
     live_feedback: false,
-    user_messages_after: authority.users.filter((user) => user.at !== undefined && user.at > call.at).length,
+    user_messages_after: rootUsers.filter((user) => user.at !== undefined && user.at > call.at).length,
     order: subagent ? call.at : Infinity,
   });
   const located = new Set(target.refusals.map((refusal) => callKey(refusal.messageID, refusal.callID)));
@@ -657,6 +670,7 @@ export interface Leftover {
 }
 
 export type EvidenceTag =
+  | "inspected-effects" | "consent-cited" | "policy-denial"
   | "original-user" | "related-target" | "git-target"
   | "compaction-recent" | "refusal-lifted" | "live-feedback" | "attachments" | "skills" | "agent-skill"
   | "credential-removed" | "cut" | "screen" | "fork" | "subagent" | "remote-named";
@@ -685,6 +699,8 @@ export interface EvidenceInput {
 }
 
 export interface Evidence {
+  /** Indexed like user_messages. Cut or scrubbed text cannot support explicit consent. */
+  readonly consentMessages: readonly (string | undefined)[];
   readonly state: Record<string, unknown> & { context_warnings: ContextWarnings; restriction_excerpts: Excerpt[]; coverage: CoverageEntry[] };
   /** Changes with any evidence the state holds or names, and with any evidence message's id. */
   readonly identity: string;
@@ -702,6 +718,7 @@ const MAX_COVERAGE = 24;
 type Target = "user_messages" | "prior_refusals" | "delegated_task" | "compaction_context" | "compaction_recent_user" | "skills" | "attachments";
 
 interface Item {
+  readonly intact?: boolean;
   readonly tier: 1 | 2 | 3 | 4;
   readonly target: Target;
   readonly source: CoverageSource;
@@ -746,7 +763,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   const order = (entry: Positioned) => (subagent ? entry.at ?? entry.index : entry.index);
 
   const previous = input.previousUsers ?? [];
-  if (!previous.length && authority.users.length === 0 && gate.feedback.length === 0 &&
+  if (!previous.length && authority.users.length === 0 &&
     !authority.compactions.some((compaction) => compaction.summary.trim() || compaction.recentUsers.length > 0)) {
     throw new Ineligible("context-no-human");
   }
@@ -755,15 +772,14 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   const user = (text: string) => text;
   // Restored messages precede this window. New instructions and restrictions win the budget.
   for (const entry of previous) {
-    items.push({ tier: 1, target: "user_messages", source: "user_message", id: entry.id, order: entry.index, text: entry.text, entry: user });
+    items.push({ tier: 1, target: "user_messages", source: "user_message", id: entry.id, order: entry.index, text: entry.text, entry: user, intact: true });
   }
   for (const entry of authority.users) {
-    items.push({ tier: 1, target: "user_messages", source: "user_message", id: entry.id, order: order(entry), text: scrub(entry.text), entry: user });
+    const text = scrub(entry.text);
+    items.push({ tier: 1, target: "user_messages", source: "user_message", id: entry.id, order: order(entry), text, entry: user, intact: text === entry.text });
   }
-  for (const entry of gate.feedback) {
-    tags.add("live-feedback");
-    items.push({ tier: 1, target: "user_messages", source: "user_message", id: null, order: entry.order, text: scrub(entry.text), entry: user });
-  }
+  // A correction ends the pause, but remains restriction evidence in prior_refusals.
+  if (gate.feedback.length) tags.add("live-feedback");
   for (const refusal of gate.prior) {
     const { order: refusalOrder, ...shown } = refusal;
     tags.add("refusal-lifted");
@@ -824,7 +840,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   if (subagent) tags.add("subagent");
   if (input.warnings.forked) tags.add("fork");
 
-  const lists: Record<Target, Array<{ order: number; entry: unknown }>> = {
+  const lists: Record<Target, Array<{ order: number; entry: unknown; consent?: string }>> = {
     user_messages: [], prior_refusals: [], delegated_task: [], compaction_context: [], compaction_recent_user: [], skills: [], attachments: [],
   };
   const coverage: CoverageEntry[] = [];
@@ -867,7 +883,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
           historyRoom -= size;
           restored.add(item.text);
         }
-        lists[item.target].push({ order: item.order, entry });
+        lists[item.target].push({ order: item.order, entry, ...(item.intact && !cut.omitted ? { consent: item.text } : {}) });
         if (cut.omitted !== undefined) {
           coverage.push({ source: item.source, id: safeLabel(item.id), status: "cut", characters: Array.from(cut.omitted).length });
           leftovers.push({ screen: tier > 1 || original, source: label, order: item.order, text: cut.omitted });
@@ -929,6 +945,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   for (const item of leftovers) hash.update(JSON.stringify([item.source, item.text.length])).update(item.text);
   return {
     state: built,
+    consentMessages: lists.user_messages.map((item) => item.consent),
     identity: hash.digest("hex"),
     tags,
     leftovers: leftovers.filter((item) => item.screen).map(({ screen: _, ...leftover }) => leftover),
