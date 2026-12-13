@@ -1,6 +1,7 @@
 import { matchesReview, promptLines, reviewPrompt, type PendingPermission } from "./review-prompt.ts";
 import { nextStep } from "./review-notes.ts";
 import type { ReviewStatus } from "./review-status.ts";
+import { nextText } from "./review-vocabulary.ts";
 
 interface PushEvent {
   type: string;
@@ -28,8 +29,8 @@ export function registerReviewPush(push: ReviewPush | undefined, match: (predica
       if (!status) return;
       const review = reviewPrompt(status);
       const lines = promptLines(review);
-      const next = nextStep(status.reason ?? "");
-      if (next) lines.push(`Next: ${next}`);
+      const step = nextStep(status.reason);
+      if (step) lines.push(nextText(step));
       // Phones render known types from data, with body as fallback. Keep the native reply and clear lifecycle.
       // Never cut a number or its limit in half. If a check or a separate note is missing,
       // the phone must fetch the full request before offering an approval (push spec v1).

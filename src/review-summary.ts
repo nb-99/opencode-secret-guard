@@ -1,16 +1,14 @@
 /** Per-session review totals and the sidebar layout built from them. */
 import { nextStep } from "./review-notes.ts";
-import { historyExplanation, reviewPrompt } from "./review-prompt.ts";
+import { currentJudgment, historyExplanation, reviewPrompt, type PromptReview } from "./review-prompt.ts";
 import {
   authorizationScore, changeText, CHECK_KEYS, formatPercent, MAX_REVIEW_STATUSES, negativeThreshold, parseReviewStatus,
   parseScores, positiveThreshold, SCORE_KEYS, scorePasses,
   type CheckKey, type ReviewAvailability, type ReviewScores, type ReviewStatus,
 } from "./review-status.ts";
-import { CHECKS, INDICATORS, TONES, type Indicator, type Tone } from "./review-vocabulary.ts";
+import { CHECKS, INDICATORS, MARKS, nextText, type Indicator, type Tone } from "./review-vocabulary.ts";
 
 export type ReviewOutcome = "approved" | "manual" | "skipped" | "failed";
-
-export type SkipCount = { reason: string; count: number };
 
 export type ReviewSummary = {
   sessionID: string;
@@ -29,8 +27,6 @@ export type ReviewSummary = {
   invalidated: number;
   /** Reviews that ran the restriction screen. */
   screens: number;
-  /** Skipped reviews by reason, most frequent first; at most MAX_SKIP_REASONS, the rest under `other`. */
-  skips: SkipCount[];
   /** Present only when `scored` is above zero. */
   average?: ReviewScores;
   /** Average of the authorization score that each review compared; present with `average`. */
@@ -38,12 +34,8 @@ export type ReviewSummary = {
   passed: Record<CheckKey, number>;
 };
 
-export const MAX_SKIP_REASONS = 12;
-const OTHER_REASON = "other";
-
 const OUTCOMES: readonly ReviewOutcome[] = ["approved", "manual", "skipped", "failed"];
 const COUNTS = ["eligible", "invalidated", "screens"] as const;
-const reasonPattern = /^[a-z0-9-]{1,60}$/;
 
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -64,16 +56,12 @@ export function reviewOutcome(status: ReviewStatus): ReviewOutcome | undefined {
 
 /** Running totals that outlive the bounded status store. Memory only, like the statuses. */
 export function createReviewSummaryStore() {
-  type Totals = Omit<ReviewSummary, "average" | "authorization" | "skips"> &
-    { sums: ReviewScores; authorizationSum: number; skipCounts: Map<string, number> };
+  type Totals = Omit<ReviewSummary, "average" | "authorization"> & { sums: ReviewScores; authorizationSum: number };
   const sessions = new Map<string, Totals>();
   const view = (totals: Totals): ReviewSummary => {
-    const { sums, authorizationSum, skipCounts, ...rest } = totals;
-    const skips = [...skipCounts].map(([reason, value]) => ({ reason, count: value }))
-      .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason));
+    const { sums, authorizationSum, ...rest } = totals;
     return structuredClone({
       ...rest,
-      skips,
       ...(totals.scored ? {
         average: scoreMap((key) => Math.min(1, sums[key] / totals.scored)),
         authorization: Math.min(1, authorizationSum / totals.scored),
@@ -91,7 +79,7 @@ export function createReviewSummaryStore() {
       totals ??= {
         sessionID, workspaceID: status.workspaceID, mode: status.mode, threshold: status.threshold,
         reviews: 0, approved: 0, manual: 0, skipped: 0, failed: 0, scored: 0, eligible: 0, invalidated: 0, screens: 0,
-        sums: scoreMap(() => 0), authorizationSum: 0, passed: checkMap(() => 0), skipCounts: new Map(),
+        sums: scoreMap(() => 0), authorizationSum: 0, passed: checkMap(() => 0),
       };
       totals.mode = status.mode;
       totals.threshold = status.threshold;
@@ -100,11 +88,6 @@ export function createReviewSummaryStore() {
       if (status.eligible) totals.eligible++;
       if (status.screened) totals.screens++;
       if (outcome === "manual" && status.proposed === "allow") totals.invalidated++;
-      if (outcome === "skipped") {
-        const known = totals.skipCounts.has(status.reason!) || totals.skipCounts.size < MAX_SKIP_REASONS - 1;
-        const reason = known ? status.reason! : OTHER_REASON;
-        totals.skipCounts.set(reason, (totals.skipCounts.get(reason) ?? 0) + 1);
-      }
       if (status.scores) {
         totals.scored++;
         const passes = scorePasses(status.scores, status.threshold, status.explicitOnly, status.explains, status.consentUnverified);
@@ -123,17 +106,6 @@ export function createReviewSummaryStore() {
     },
     clear() { sessions.clear(); },
   };
-}
-
-function parseSkips(value: unknown, skipped: number): SkipCount[] | undefined {
-  if (!Array.isArray(value) || value.length > MAX_SKIP_REASONS) return undefined;
-  const skips: SkipCount[] = [];
-  for (const entry of value) {
-    if (!record(entry) || typeof entry.reason !== "string" || !reasonPattern.test(entry.reason) ||
-      !count(entry.count) || entry.count === 0 || skips.some((skip) => skip.reason === entry.reason)) return undefined;
-    skips.push({ reason: entry.reason, count: entry.count });
-  }
-  return skips.reduce((total, skip) => total + skip.count, 0) === skipped ? skips : undefined;
 }
 
 /** Strips unknown fields and rejects totals that do not add up. */
@@ -156,14 +128,11 @@ export function parseReviewSummary(value: unknown): ReviewSummary | undefined {
     (value.invalidated as number) > (value.manual as number) ||
     (value.average !== undefined && !average) || (scored > 0) !== (average !== undefined) ||
     (average ? !probability(authorization) : authorization !== undefined)) return undefined;
-  const skips = parseSkips(value.skips, value.skipped as number);
-  if (!skips) return undefined;
   return {
     sessionID: identity.sessionID, workspaceID: identity.workspaceID, mode: identity.mode, threshold: identity.threshold,
     reviews, approved: value.approved as number, manual: value.manual as number,
     skipped: value.skipped as number, failed: value.failed as number, scored,
     eligible: value.eligible as number, invalidated: value.invalidated as number, screens: value.screens as number,
-    skips,
     ...(average ? { average, authorization: authorization as number } : {}),
     passed: checkMap((key) => passed[key] as number),
   };
@@ -203,43 +172,56 @@ function clockTime(ms: number): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
-/** The glyph, label and tone that sum up one review. */
-export function reviewIndicator(status: ReviewStatus): { indicator: Indicator; label: string } {
+/** The indicator and label that sum up one review, and the review itself once it completes. */
+export function reviewIndicator(status: ReviewStatus): { indicator: Indicator; label: string; review?: PromptReview } {
   if (status.phase !== "completed") return { indicator: "reviewing", label: INDICATORS.reviewing.label };
-  const { severity, label } = reviewPrompt(status);
-  return { indicator: severity, label };
+  const review = reviewPrompt(status);
+  return { indicator: review.severity, label: review.label, review };
 }
 
+/**
+ * Facts about one review beyond its verdict: the reason code when there is no judgment, changed evidence and a
+ * related target, and context that limits the judgment. Reason codes are fixed, so they may appear here.
+ */
+export function reviewContext(status: ReviewStatus): { facts: string[]; warnings: string[] } {
+  const reason = status.phase === "completed" && !currentJudgment(status) ? status.reason : undefined;
+  return {
+    facts: [reason && `Reason: ${reason}`, changeText(status), status.related ? "Related target" : undefined]
+      .filter((fact): fact is string => Boolean(fact)),
+    warnings: [
+      ...(status.contextWarnings?.compacted ? ["Compacted context"] : []),
+      ...(status.contextWarnings?.outside_project ? ["Outside-project access"] : []),
+    ],
+  };
+}
+
+/** A settled request needs no step from the user. */
+export const reviewNextStep = (status: ReviewStatus) => (status.applied === "allow" ? undefined : nextStep(status.reason));
+
 function latestLines(status: ReviewStatus, awaiting: boolean, clock: (ms: number) => string): NonNullable<PanelSection["latest"]> {
-  const { indicator, label } = reviewIndicator(status);
-  const tone = TONES[indicator];
+  const { indicator: tone, label, review } = reviewIndicator(status);
   const head: PanelLine = [
-    { text: `${INDICATORS[indicator].glyph} ${label}`, tone, style: "bold" },
+    { text: `${INDICATORS[tone].glyph} ${label}`, tone, style: "bold" },
     { text: ` · ${status.action}${status.rootSessionID ? " · subagent" : ""} · ${clock(status.startedAt)}`, tone: "muted" },
   ];
   const details: PanelLine[] = [];
   const detail = (...segments: Segment[]) => details.push(segments);
   if (awaiting) detail({ text: " AWAITING YOU ", tone, style: "badge" });
-  if (status.phase === "completed") {
-    const review = reviewPrompt(status);
+  if (review) {
     if (review.effect) detail({ text: review.effect, tone });
     for (let index = 0; index < review.checks.length; index += 2) {
       detail(...review.checks.slice(index, index + 2).flatMap((check, column) => [
-        { text: `${column ? "  " : ""}✗ `, tone },
+        { text: `${column ? "  " : ""}${MARKS.failed} `, tone },
         { text: `${CHECKS[check.key].name} ${check.score ?? check.limit}`, tone: "base" as const },
       ]));
     }
     for (const note of review.notes) detail({ text: note, tone: "base" });
   }
-  const facts = [changeText(status), status.related ? "Related target" : undefined].filter(Boolean);
+  const { facts, warnings } = reviewContext(status);
   if (facts.length) detail({ text: facts.join(" · "), tone: "muted" });
-  const warnings = [
-    ...(status.contextWarnings?.compacted ? ["compacted context"] : []),
-    ...(status.contextWarnings?.outside_project ? ["outside-project access"] : []),
-  ];
-  if (warnings.length) detail({ text: `⚠ ${warnings.join(" · ")}`, tone: "warning" });
-  const next = status.reason ? nextStep(status.reason) : undefined;
-  if (next) detail({ text: `→ Next: ${next}`, tone: "warning" });
+  if (warnings.length) detail({ text: `${MARKS.notice} ${warnings.join(" · ")}`, tone: "confirm" });
+  const next = reviewNextStep(status);
+  if (next) detail({ text: `${MARKS.next} ${nextText(next)}`, tone: "confirm" });
   if (status.judge && status.phase === "completed") detail({ text: `Judge ${status.judge}`, tone: "faint" });
   const explanation = historyExplanation(status);
   if (explanation) detail({ text: explanation, tone: "muted" });
@@ -259,8 +241,8 @@ function shares(counts: number[], cells: number): number[] {
 /** The outcomes a session has, in display order, with their labels and tones. */
 export function outcomeShares(summary: ReviewSummary): { outcome: ReviewOutcome; count: number; label: string; tone: Tone }[] {
   const outcomes: [ReviewOutcome, string, Tone][] = [
-    ["approved", summary.mode === "auto" ? "approved" : "would approve", "success"],
-    ["manual", "manual", "caution"], ["skipped", "skipped", "faint"], ["failed", "failed", "error"],
+    ["approved", summary.mode === "auto" ? "approved" : "would approve", "pass"],
+    ["manual", "manual", "warning"], ["skipped", "skipped", "faint"], ["failed", "failed", "high"],
   ];
   return outcomes.filter(([outcome]) => summary[outcome] > 0)
     .map(([outcome, label, tone]) => ({ outcome, count: summary[outcome], label, tone }));
@@ -293,7 +275,7 @@ function totalLines(summary: ReviewSummary): PanelLine[] {
 function checkRows(summary: ReviewSummary): PanelLine[] {
   return checkRates(summary).map(({ key, passed, scored, average }) => {
     const filled = Math.round((passed / scored) * CHECK_CELLS);
-    const tone: Tone = passed === scored ? "success" : "caution";
+    const tone: Tone = passed === scored ? "pass" : "warning";
     return [
       { text: `  ${CHECKS[key].name.padEnd(NAME_WIDTH)}`, tone: "base" },
       { text: "━".repeat(filled), tone },
@@ -307,12 +289,12 @@ function checkRows(summary: ReviewSummary): PanelLine[] {
 function collapsedState(summary: ReviewSummary | undefined, latest: ReviewStatus | undefined, failure: string | undefined): PanelLine {
   const count: Segment[] = summary ? [{ text: ` · ${reviewCount(summary.reviews)}`, tone: "muted" }] : [];
   if (latest?.phase !== "completed" && latest) {
-    return [{ text: `${INDICATORS.reviewing.glyph} reviewing ${latest.action}`, tone: "info" }, ...count];
+    return [{ text: `${INDICATORS.reviewing.glyph} ${INDICATORS.reviewing.label} ${latest.action}`, tone: "reviewing" }, ...count];
   }
-  if (failure !== undefined) return [{ text: "unavailable", tone: "warning" }, ...count];
+  if (failure !== undefined) return [{ text: "unavailable", tone: "confirm" }, ...count];
   if (!latest) return summary ? [{ text: reviewCount(summary.reviews), tone: "muted" }] : [{ text: "no reviews", tone: "muted" }];
   const { indicator, label } = reviewIndicator(latest);
-  return [{ text: `${INDICATORS[indicator].glyph} ${label}`, tone: TONES[indicator] }, ...count];
+  return [{ text: `${INDICATORS[indicator].glyph} ${label}`, tone: indicator }, ...count];
 }
 
 /**
@@ -332,19 +314,19 @@ export function panelSection(
   const empty = !summary && !latest;
   if (empty && (availability === undefined || failure === "rpc.unavailable")) return undefined;
   const source = summary ?? latest;
-  const header: PanelLine = [{ text: "⛨ Guard", tone: "base", style: "bold" }];
+  const header: PanelLine = [{ text: `${MARKS.guard} Guard`, tone: "base", style: "bold" }];
   if (source) {
     // The text API relaxes the positive limit; the latest status says whether it applies.
     const limits = `≥${formatPercent(positiveThreshold(source.threshold, latest?.explains))} ≤${formatPercent(negativeThreshold(source.threshold))}`;
     header.push(
       { text: " ", tone: "base" },
-      { text: ` ${source.mode.toUpperCase()} `, tone: source.mode === "auto" ? "info" : "warning", style: "soft" },
+      { text: ` ${source.mode.toUpperCase()} `, tone: source.mode === "auto" ? "reviewing" : "confirm", style: "soft" },
       { text: ` ${limits}`, tone: "faint" },
     );
   }
   const notices: PanelLine[] = [];
   if (failure !== undefined) {
-    notices.push([{ text: `⚠ Status unavailable (${failure})`, tone: "warning" }, ...(empty ? [] : [{ text: "; showing cached data", tone: "muted" as const }])]);
+    notices.push([{ text: `${MARKS.notice} Status unavailable (${failure})`, tone: "confirm" }, ...(empty ? [] : [{ text: "; showing cached data", tone: "muted" as const }])]);
   }
   if (empty && failure === undefined) notices.push([{ text: "No reviews in this session yet.", tone: "muted" }]);
   const totals = summary ? totalLines(summary) : [];

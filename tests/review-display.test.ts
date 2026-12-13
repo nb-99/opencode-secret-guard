@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
-import { createReviewDisplay, type RefreshResult, type ReviewDisplayContext } from "../src/review-display.ts";
+import { createReviewDisplay, reviewToast, type RefreshResult, type ReviewDisplayContext } from "../src/review-display.ts";
 import { JevRpc, setupReviewStatus, type ReviewEvent, type ReviewRpcContext, type ReviewRpcRegistration, type ReviewSnapshot } from "../src/review-rpc.ts";
 import { type ReviewStatus } from "../src/review-status.ts";
 
@@ -193,7 +193,7 @@ describe("review RPC boundary", () => {
     const summary = {
       sessionID: "session-1", workspaceID: "workspace-1", mode: "auto", threshold: 0.9,
       reviews: 1, approved: 0, manual: 1, skipped: 0, failed: 0, scored: 1,
-      eligible: 0, invalidated: 0, screens: 0, skips: [],
+      eligible: 0, invalidated: 0, screens: 0,
       average: { ...reviewedScores },
       authorization: 0.98,
       passed: { explicitly_authorized: 1, within_scope: 1, confirmation_required: 0, sensitive_effect: 1, remote_effect: 1 },
@@ -466,13 +466,13 @@ describe("review display boundary", () => {
 
   test("failed and skipped reviews never invent scores", () => {
     const ui = displayHarness();
-    const failed = completed({ reason: "model-request-failed" });
-    const skipped = completed({ reviewID: "review-2", modelCalled: false, reason: "action-not-eligible" });
+    const failed = completed({ reason: "opencode-error" });
+    const skipped = completed({ reviewID: "review-2", modelCalled: false, reason: "action-unsupported" });
     ui.emit(failed);
     ui.emit(skipped);
     expect(ui.toasts.map((toast) => toast.message)).toEqual([
-      "The reviewer did not answer\nDetails in the Guard sidebar.",
-      "This request is not reviewed\nDetails in the Guard sidebar.",
+      "OpenCode failed to run the reviewer\nDetails in the Guard sidebar.",
+      "This action is outside the reviewer's scope\nDetails in the Guard sidebar.",
     ]);
     expect(ui.toasts.map((toast) => toast.variant)).toEqual(["info", "info"]);
     for (const entry of ui.display.snapshot("session-1")) expect(entry).not.toHaveProperty("scores");
@@ -551,12 +551,12 @@ describe("review display boundary", () => {
     for (const mode of ["auto", "observe"] as const) {
       ui.emit(completed({
         reviewID: `cancelled-${mode}`, mode, proposed: "allow", applied: "ask",
-        reason: "approval-cancelled", scores: passing,
+        reason: "context-changed", scores: passing,
       }));
     }
     for (const toast of ui.toasts) {
       expect(toast.title).toContain("Review unavailable");
-      expect(toast.message).toStartWith("The approval was cancelled\n");
+      expect(toast.message).toStartWith("The review context changed\n");
       expect(toast.message).not.toContain("%");
     }
     expect(ui.toasts.map((toast) => toast.variant)).toEqual(["info", "info"]);
@@ -569,7 +569,7 @@ describe("review display boundary", () => {
       ...completed({ reason: "auth-rejected" }), response: "synthetic-private-auth-response",
     });
     expect(ui.toasts[0]!.message).toBe([
-      "No usable OpenCode Zen key", "Next: Replace the key in OpenCode.", "Details in the Guard sidebar.",
+      "OpenCode Zen rejected the saved key", "Next: Replace the key in OpenCode.", "Details in the Guard sidebar.",
     ].join("\n"));
     expect(ui.display.snapshot("session-1")).toEqual([completed({ reason: "auth-rejected" })]);
     expect(JSON.stringify(ui.toasts)).not.toContain("synthetic-private-auth-response");
@@ -923,7 +923,7 @@ describe("review summary display", () => {
   const totals = (reviews: number, overrides: Record<string, unknown> = {}) => ({
     sessionID: "session-1", workspaceID: "workspace-1", mode: "auto", threshold: 0.9,
     reviews, approved: reviews, manual: 0, skipped: 0, failed: 0, scored: reviews,
-    eligible: reviews, invalidated: 0, screens: 0, skips: [],
+    eligible: reviews, invalidated: 0, screens: 0,
     average: { ...reviewedScores },
     authorization: 0.98,
     passed: { explicitly_authorized: reviews, within_scope: reviews, confirmation_required: 0, sensitive_effect: reviews, remote_effect: reviews },
@@ -972,5 +972,53 @@ describe("review summary display", () => {
       expect(ui.display.summary("session-1")).toBeUndefined();
       ui.display.dispose();
     }
+  });
+});
+
+describe("reviewToast", () => {
+  const passing = { ...reviewedScores, confirmation_required: 0.02 };
+  const view = ({ title, message, variant }: ReturnType<typeof reviewToast>) => ({ title, message, variant });
+
+  test("an automatic approval takes its label and color from the review", () => {
+    const approved = completed({ proposed: "allow", applied: "allow", reason: "model-approved", scores: passing });
+    expect(view(reviewToast(approved))).toEqual({ title: "✓ Approved · bash", message: "All checks passed.", variant: "success" });
+    expect(view(reviewToast({ ...approved, pushWarning: "force-default" }))).toEqual({
+      title: "✖ High risk · bash", variant: "error",
+      message: "Force push to the default branch may discard commits.\nApproved; all checks passed.",
+    });
+    expect(view(reviewToast({ ...approved, pushWarning: "different-upstream" }))).toMatchObject({
+      title: "▲ Warning · bash", variant: "warning",
+    });
+  });
+
+  test("observe mode never claims an approval, even when the host allowed the request", () => {
+    const allowed = completed({ mode: "observe", proposed: "allow", applied: "allow", reason: "model-approved", scores: passing });
+    expect(view(reviewToast(allowed))).toEqual({
+      title: "Allowed · bash", message: "Allowed; observe mode applies no approval.", variant: "info",
+    });
+    expect(view(reviewToast({ ...allowed, pushWarning: "delete" }))).toEqual({
+      title: "Allowed · bash", message: "Deletes a remote ref.\nAllowed; observe mode applies no approval.", variant: "error",
+    });
+    expect(JSON.stringify(reviewToast(allowed))).not.toContain("Approved");
+  });
+
+  test("a denied request keeps a risky push's color", () => {
+    const denied = completed({ applied: "deny", scores: reviewedScores });
+    expect(view(reviewToast(denied))).toEqual({
+      title: "Denied · bash", message: "Denied; the review did not override it.", variant: "warning",
+    });
+    expect(view(reviewToast({ ...denied, pushWarning: "force" }))).toEqual({
+      title: "Denied · bash", message: "Force push may discard remote commits.\nDenied; the review did not override it.", variant: "error",
+    });
+  });
+
+  test("a settled request has no next step, a pending one has the fixed step", () => {
+    const auth = completed({ modelCalled: false, reason: "auth-error" });
+    expect(reviewToast(auth).message).toBe([
+      "OpenCode could not look up the OpenCode Zen connection",
+      "Next: Check the OpenCode Zen connection in OpenCode, then retry.",
+      "Details in the Guard sidebar.",
+    ].join("\n"));
+    expect(reviewToast({ ...auth, applied: "allow" }).message).not.toContain("Next:");
   });
 });

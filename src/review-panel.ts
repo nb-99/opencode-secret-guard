@@ -6,8 +6,8 @@ import type { ReviewAvailability, ReviewStatus } from "./review-status.ts";
 import { panelSection, reviewIndicator, type PanelLine, type PanelSection, type ReviewSummary, type Segment } from "./review-summary.ts";
 import type { ReviewDisplay, ReviewDisplayContext } from "./review-display.ts";
 import { matchesReview, permissionReview, pinnedRequest, type PendingPermission, type PromptReview } from "./review-prompt.ts";
-import { nextStep, parseNote } from "./review-notes.ts";
-import { CHECKS, INDICATORS, strongest, TONES, type Severity, type Tone } from "./review-vocabulary.ts";
+import { requestNextStep } from "./review-notes.ts";
+import { CHECKS, INDICATORS, MARKS, nextText, strongest, type Severity, type Tone } from "./review-vocabulary.ts";
 
 /** Colors are opaque to the plugin and passed straight to OpenTUI, except where it mixes them. */
 type Color = ColorInput & ThemeColor;
@@ -66,12 +66,19 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
   // Keep getters: the host reads them, so the theme and data stay reactive.
   const h = (component: string, props: Record<string, unknown> = {}) =>
     createComponent(Dynamic, Object.defineProperties({ component }, Object.getOwnPropertyDescriptors(props)));
+  // The desktop app's TOKENS_CSS maps the same indicators to its theme.
   const color = (tone: Tone): Color | undefined => {
     const text = ctx.theme?.text;
     if (!text) return undefined;
-    if (tone === "base" || tone === "muted" || tone === "faint") return text[tone];
-    if (tone === "caution") return (mixHue(text.feedback.error.base, text.feedback.warning.base) as Color | undefined) ?? text.feedback.warning.base;
-    return text.feedback[tone]?.base;
+    switch (tone) {
+      case "base": case "muted": case "faint": return text[tone];
+      case "unavailable": return text.muted;
+      case "high": return text.feedback.error?.base;
+      case "warning": return (mixHue(text.feedback.error?.base, text.feedback.warning?.base) as Color | undefined) ?? text.feedback.warning?.base;
+      case "confirm": return text.feedback.warning?.base;
+      case "pass": return text.feedback.success?.base;
+      case "reviewing": return text.feedback.info?.base;
+    }
   };
   const sidebarSurface = () => ctx.theme?.background?.raised?.base;
   const composerSurface = () => ctx.theme?.background?.base;
@@ -167,19 +174,19 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
   /** The severity's color down the left edge, on a tint of it, so the request stands out above the prompt. */
   const callout = (severity: Severity, children: unknown[]) => h("box", {
     border: ["left"],
-    get borderColor() { return color(TONES[severity]); },
+    get borderColor() { return color(severity); },
     customBorderChars: { ...NO_BORDER, vertical: "▌" },
-    get backgroundColor() { return tint(composerSurface(), color(TONES[severity]), 0.12); },
+    get backgroundColor() { return tint(composerSurface(), color(severity), 0.12); },
     flexDirection: "column", flexShrink: 0, paddingLeft: 1, paddingRight: 1,
     children,
   });
 
   function Warning(review: PromptReview, request: PendingPermission, subagent: boolean) {
-    const tone = TONES[review.severity];
+    const tone = review.severity;
     const at = (segments: PanelLine) => line(segments, composerSurface);
     const shown = review.checks.slice(0, MAX_CALLOUT_CHECKS);
     const rest = review.checks.slice(MAX_CALLOUT_CHECKS);
-    const remedy = nextStep(parseNote(request.message)?.reason ?? "");
+    const remedy = requestNextStep(request.message);
     return callout(review.severity, [
       h("box", {
         flexDirection: "row", justifyContent: "space-between",
@@ -189,7 +196,7 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
             { text: `  ${request.action}`, tone: "base", style: "bold" },
             ...(subagent ? [{ text: " · subagent", tone: "muted" as const }] : []),
           ]),
-          at([{ text: `⛨ ${review.judge ?? "Guard"}`, tone: "faint" }]),
+          at([{ text: `${MARKS.guard} ${review.judge ?? "Guard"}`, tone: "faint" }]),
         ],
       }),
       h("box", {
@@ -198,7 +205,7 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
           ...(review.effect ? [at([{ text: review.effect, tone, style: "bold" }])] : []),
           ...review.notes.map((note) => at([{ text: note, tone: "base" }])),
           ...shown.map((check) => at([
-            { text: "✗ ", tone },
+            { text: `${MARKS.failed} `, tone },
             { text: CHECKS[check.key].sentence.padEnd(SENTENCE_WIDTH), tone: "base" },
             ...(check.score === undefined ? [{ text: check.limit, tone: "muted" as const }] : [
               { text: check.score.padStart(5), tone, style: "bold" as const },
@@ -206,7 +213,7 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
             ]),
           ])),
           ...(rest.length ? [at([{ text: `+ ${rest.length} more: ${rest.map((check) => CHECKS[check.key].name.toLowerCase()).join(" · ")}`, tone: "muted" }])] : []),
-          ...(remedy ? [at([{ text: `→ Next: ${remedy}`, tone: "warning" }])] : []),
+          ...(remedy ? [at([{ text: `${MARKS.next} ${nextText(remedy)}`, tone: "confirm" }])] : []),
         ],
       }),
     ]);
@@ -215,12 +222,11 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
   /** Several requests and no way to tell which one the prompt shows: name none of them. */
   function Pending(severities: Severity[], count: number) {
     const top = strongest(severities)!;
-    const tone = TONES[top];
     return callout(top, [
       line([
-        { text: ` ${INDICATORS[top].glyph} ${count} REQUESTS PENDING `, tone, style: "badge" },
+        { text: ` ${INDICATORS[top].glyph} ${count} REQUESTS PENDING `, tone: top, style: "badge" },
         { text: "  strongest: ", tone: "muted" },
-        { text: INDICATORS[top].label, tone, style: "bold" },
+        { text: INDICATORS[top].label, tone: top, style: "bold" },
       ], composerSurface),
       line([{ text: "  Details appear when one request is active.", tone: "muted" }], composerSurface),
     ]);
@@ -293,11 +299,11 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
           const current = status();
           const { indicator, label } = reviewIndicator(current);
           if (indicator === "reviewing") {
-            return line([{ text: ` ${INDICATORS.reviewing.glyph} Reviewing ${current.action} `, tone: "info", style: "soft" }], surface);
+            return line([{ text: ` ${INDICATORS.reviewing.glyph} ${INDICATORS.reviewing.label} ${current.action} `, tone: "reviewing", style: "soft" }], surface);
           }
           return line([
-            { text: `⛨ ${current.mode} · `, tone: "faint" },
-            { text: `${INDICATORS[indicator].glyph} ${label}`, tone: TONES[indicator] },
+            { text: `${MARKS.guard} ${current.mode} · `, tone: "faint" },
+            { text: `${INDICATORS[indicator].glyph} ${label}`, tone: indicator },
             { text: ` · ${current.action}`, tone: "muted" },
           ], surface);
         },
@@ -307,7 +313,7 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
 
   const unregister = [ctx.ui.slot({ append: "sidebar.content", render: (props) => createComponent(Summary, props as { sessionID: string }) })];
   const optional = (append: Slot, render: (props: { readonly sessionID?: string }) => unknown) => {
-    try { unregister.push(ctx.ui.slot({ append, render })); } catch { /* Older hosts lack the slot. */ }
+    try { unregister.push(ctx.ui.slot({ append, render })); } catch { /* Display only: the sidebar section works without it. */ }
   };
   if (session?.permission) optional("session.composer.top", (props) => createComponent(Prompt, props as { sessionID: string }));
   optional("prompt.footer.status", (props) => createComponent(Footer, props));

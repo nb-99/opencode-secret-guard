@@ -23,6 +23,12 @@ export const severityLabel = (severity: Severity, mode?: "observe" | "auto") =>
 export const strongest = (severities: readonly Severity[]): Severity | undefined =>
   SEVERITIES.find((severity) => severities.includes(severity));
 
+/** What a review in progress is doing. */
+export const REVIEWING_PHASES = {
+  checking: "Checking whether Guard can review this request.",
+  evaluating: "The reviewer is evaluating this request.",
+} as const;
+
 /** Each check's short name, for numbers and tables, and the sentence that explains a failure. */
 export const CHECKS: Readonly<Record<CheckKey, { name: string; sentence: string }>> = {
   explicitly_authorized: { name: "Consent", sentence: "You did not clearly ask for this." },
@@ -39,13 +45,24 @@ export type FailedCheck = { key: CheckKey; score?: string; limit: string };
 export const checkText = (check: FailedCheck) =>
   check.score === undefined ? `${CHECKS[check.key].name} ${check.limit}` : `${CHECKS[check.key].name} ${check.score} (${check.limit})`;
 
+/** `May affect sensitive data or systems (98%).`, for notices with room for one sentence. */
+export const checkSentence = (check: FailedCheck) =>
+  check.score === undefined ? CHECKS[check.key].sentence : `${CHECKS[check.key].sentence.slice(0, -1)} (${check.score}).`;
+
+/** Terminal marks: the plugin, a failed check, a next step and a context warning. */
+export const MARKS = { guard: "⛨", failed: "✗", next: "→", notice: "⚠" } as const;
+
+export const nextText = (step: string) => `Next: ${step}`;
+
 /** OpenCode toasts have four colors; the warning and confirmation tiers share one. */
 export const TOAST_VARIANTS: Readonly<Record<Indicator, "error" | "warning" | "info" | "success">> = {
   high: "error", warning: "warning", confirm: "warning", unavailable: "info", pass: "success", reviewing: "info",
 };
 
-/** Terminal colors: theme feedback colors, plus `caution`, an orange between error and warning. */
-export type Tone = "base" | "muted" | "faint" | "error" | "caution" | "warning" | "success" | "info";
-export const TONES: Readonly<Record<Indicator, Tone>> = {
-  high: "error", warning: "caution", confirm: "warning", unavailable: "muted", pass: "success", reviewing: "info",
+/** Desktop composer pill tones; the host has three, so High risk and Warning share one. */
+export const PILL_TONES: Readonly<Record<Indicator, "success" | "warning" | "danger" | undefined>> = {
+  high: "danger", warning: "danger", confirm: "warning", unavailable: undefined, pass: "success", reviewing: undefined,
 };
+
+/** Text colors: the theme's text colors, or the color of an indicator. */
+export type Tone = "base" | "muted" | "faint" | Indicator;

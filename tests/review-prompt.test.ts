@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createReviewDisplay, type ReviewDisplayContext } from "../src/review-display.ts";
 import { formatNote } from "../src/review-notes.ts";
-import { permissionReview, pinnedRequest, promptLines, promptMessage, reviewPrompt, type PendingPermission } from "../src/review-prompt.ts";
+import { permissionReview, pinnedRequest, promptLines, promptMessage, reviewPrompt, unavailableReason, type PendingPermission } from "../src/review-prompt.ts";
 import { registerReviewPush, type ReviewPush } from "../src/review-push.ts";
 import { createReviewStatusStore, parseReviewStatus, type ReviewStatus } from "../src/review-status.ts";
 
@@ -161,5 +161,82 @@ describe("request-bound review", () => {
     expect(remedy.body).toContain("Next: Connect OpenCode Zen with an API key");
     expect(remedy.data).not.toHaveProperty("truncated");
     dispose();
+  });
+});
+
+/** A small deterministic generator, so a failing case reproduces. */
+function random(seed: number) {
+  let state = seed;
+  const next = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return { next, pick: <T>(values: readonly T[]): T => values[Math.floor(next() * values.length)]! };
+}
+
+const SERVER_REASONS = [
+  "deadline", "busy", "auth-unsupported", "auth-no-connection", "auth-unresolved", "auth-not-key", "auth-empty-key",
+  "auth-rejected", "auth-error", "key-unreadable", "key-empty", "opencode-unsupported", "opencode-model-unsupported",
+  "opencode-model-not-found", "opencode-invalid-request", "opencode-unavailable", "opencode-error", "decision-error",
+  "request-aborted", "response-read", "response-json", "response-shape", "response-oversize", "request-oversize",
+  "events-unavailable", "events-ended", "input-shape", "action-unsupported", "agent-mismatch", "call-unknown",
+  "no-tool-source", "call-ambiguous", "call-shape", "call-unserialisable", "call-ended", "context-shape",
+  "context-compacted", "context-no-human", "history-incomplete", "session-unknown", "session-location",
+  "session-subpath", "session-ancestry", "session-event", "session-rejected", "context-changed", "target-changed",
+  "call-changed", "session-changed", "scratch-changed", "context-rejected-turn",
+] as const;
+
+describe("unavailable reasons", () => {
+  test.each(SERVER_REASONS)("%s has its own sentence that fits the prompt message", (reason) => {
+    const sentence = unavailableReason(reason);
+    expect(sentence.toLowerCase()).not.toBe(reason.replaceAll("-", " "));
+    const status = { ...high, scores: undefined, pushWarning: undefined, judge: undefined, reason };
+    expect(permissionReview(pending(status))?.notes).toEqual([sentence]);
+  });
+
+  test.each([
+    ["opencode-provider-rate-limit", "The model provider failed the request"],
+    ["http-503", "The reviewer endpoint answered with an error"],
+    ["some-new-reason", "Some new reason"],
+    [undefined, "Missing evidence"],
+  ])("%s falls back to a family or the reason's words", (reason, sentence) => {
+    expect(unavailableReason(reason)).toBe(sentence);
+  });
+});
+
+describe("prompt message round trip", () => {
+  const values = [0, 0.02, 0.05, 0.1, 0.10001, 0.123456, 0.2, 0.5, 0.62, 0.8, 0.8999, 0.9, 0.93, 0.98, 1];
+  const judgments = ["model-approved", "model-confirmation-required", "model-sensitive-effect", "model-remote-unnamed",
+    "consent-unverified", "model-not-authorized", "model-out-of-scope"] as const;
+
+  test("the pending request reads back the review the status produced", () => {
+    const { next, pick } = random(90);
+    const score = () => (next() < 0.7 ? pick(values) : next());
+    let checked = 0;
+    for (let index = 0; index < 3_000; index++) {
+      const judged = next() < 0.8;
+      const status: ReviewStatus = {
+        ...high, reviewID: `review-${index}`,
+        mode: pick(["auto", "observe"] as const),
+        threshold: pick([0.5000001, 0.51, 0.75, 0.8, 0.9, 0.93, 0.99, 1]),
+        pushWarning: pick([undefined, undefined, "force", "force-default", "delete", "different-upstream"] as const),
+        judge: pick([undefined, "claude-haiku-5.5#low", "gpt-6-luna"]),
+        explains: next() < 0.5, explicitOnly: next() < 0.3, consentUnverified: next() < 0.2,
+        modelCalled: judged || next() < 0.5,
+        reason: judged ? pick(judgments) : pick([...SERVER_REASONS, "http-500", "opencode-provider-overloaded"]),
+        scores: judged ? {
+          explicitly_authorized: score(), within_scope: score(), confirmation_required: score(), sensitive_effect: score(),
+          remote_effect: score(), named_by_user: score(), read_only: score(), local_reversible: score(),
+        } : undefined,
+      };
+      const review = reviewPrompt(status);
+      // Auto mode applies a pass itself, so no request ever shows one.
+      if (review.label === "Approved") continue;
+      expect({ index, review: permissionReview(pending(status)) }).toEqual({ index, review });
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(2_000);
   });
 });

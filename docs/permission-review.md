@@ -32,7 +32,9 @@ Anything else still reaches you as a normal prompt.
   2.2.5 or later; its `text` API was checked against 2.2.6 ([Backends](#backends)). The V2 plugin and credential
   contracts it relies on were checked against the 2.0.20 and 2.0.23 source
   ([details](v2-migration.md#permission-review-dependencies)). The TUI contracts
-  described below were checked against the V2.1.4 source.
+  described below were checked against the V2.1.4 source. The desktop plugin
+  registries appear in 2.2.0, and the native approval dock shows the request
+  message from 2.2.6; the desktop display was tested on 2.5.1 only.
   If a required permission, session, integration or event API is missing,
   the reviewer prints a notice and leaves prompts in place.
   It also stops reviewing if its server event stream ends.
@@ -125,14 +127,16 @@ Needs confirmation · Consent 72% (need 80%)
 
 The reviewer uses existing evidence and scores. A low approval score alone
 does not mean an action is dangerous. The labels do not change approval rules.
-Every display uses the same labels, symbols and colors:
+Every display uses the same labels and symbols. The terminal and the desktop
+review history also use the same colors. Toasts have one color for Warning and
+Needs confirmation, and the desktop composer pill has one for High risk and Warning:
 
 | Symbol | Label | Color | Meaning |
 | --- | --- | --- | --- |
 | `✖` | High risk | Error | Sensitivity is at least `confidenceThreshold`, or Git evidence shows a force push or remote deletion. |
 | `▲` | Warning | Orange, between error and warning | Sensitivity exceeds `1 - confidenceThreshold`, or the push destination differs from the tracked upstream. |
 | `●` | Needs confirmation | Warning | Consent, scope, confirmation or the remote check failed. |
-| `○` | Review unavailable | Muted | The review was skipped, failed, timed out or lost its supporting evidence. The prompt omits invalidated scores. Verified Git warnings can still appear. |
+| `○` | Review unavailable | Muted | The review was skipped, failed, timed out or lost its supporting evidence. A sentence names the reason, and the sidebar and desktop history also show its code. The prompt omits invalidated scores. Verified Git warnings can still appear. |
 | `✓` | Would approve | Success | The checks passed in `observe`. You still decide. In `auto`, the label is `Approved`. |
 | `…` | Reviewing | Info | The review is still running. |
 
@@ -140,7 +144,7 @@ Each failed check has a short name and a sentence:
 
 | Check | Sentence | Fails when |
 | --- | --- | --- |
-| Consent | You did not clearly ask for this. | The authorization score is below the positive limit, or consent evidence is missing (`not verified`). |
+| Consent | You did not clearly ask for this. | The authorization score is below the positive limit, or consent evidence is missing (`not verified`). The display shows the explicit-consent score. |
 | Scope | Goes beyond the current task. | The scope score is below the positive limit. |
 | Confirmation | Looks like it needs your confirmation. | The confirmation score is above the negative limit. |
 | Sensitivity | May affect sensitive data or systems. | The sensitive-effect score is above the negative limit. |
@@ -257,9 +261,9 @@ example `▶ ⛨ Guard  AUTO  ≥90% ≤10%  ✖ High risk · 5 reviews`.
 - The header shows the mode and the effective positive and negative limits.
 - The latest review comes first: the newest review in progress, otherwise the
   newest completed review. `AWAITING YOU` marks a review whose request is still
-  pending. It shows the Git push risk, each failed check, changed evidence and
-  retry status, context warnings, a `Next:` step for reasons you can act on,
-  and the judge.
+  pending. It shows the Git push risk, each failed check, the reason code of a
+  review without a judgment, changed evidence and retry status, context
+  warnings, a `Next:` step for reasons you can act on, and the judge.
 - The bar splits completed reviews by outcome. The legend below it omits
   outcomes with no reviews:
   - `approved` (`would approve` in `observe`): the model passed every check, and the reason is `model-approved`.
@@ -283,8 +287,7 @@ The prompt footer also shows a short status chip, for example
 is pending, so the callout above the prompt covers that case.
 
 The session totals behind the section also count eligible asks, approvals
-that code cancelled (`invalidated`), restriction screen runs and skips by
-reason (at most 12 reasons; the rest count as `other`).
+that code cancelled (`invalidated`) and restriction screen runs.
 
 Colours come from the host theme's text and feedback colours.
 Every incoming `ask` gets checking and completion status, including skipped
@@ -315,9 +318,9 @@ status line and reports approvals silently. Every status carries the setting,
 so the TUI applies it without reading the policy. A status without the setting
 counts as `attention`.
 
-With `toasts` `all`, each live phase can produce a toast in both modes. If the
-composer already shows the matching review, the TUI suppresses its completion
-toast.
+With `toasts` `all`, each live phase can produce a toast in both modes. With
+either setting, if the composer already shows the matching review, the TUI
+suppresses its completion toast.
 
 | Phase | Meaning | Toast |
 | ----- | ------- | ----- |
@@ -329,6 +332,8 @@ Duplicate or older live phase updates do not produce another toast.
 With `all`, automatic approvals and negative `auto` judgments therefore have
 notifications, even when no permission prompt appears. The reviewer emits
 completion status for skipped and failed reviews too.
+A toast for an allowed request says it was approved only when the reviewer
+approved it in `auto`. A Git push risk keeps the toast's label and color.
 
 A toast is short. Its title is the symbol, the label and the action. Its body
 names the strongest reason with a count of the others, the `Next:` step when
@@ -358,9 +363,10 @@ It does not prove that a command ran or that later hooks kept that effect.
 If context changes after a passing judgment, the review keeps all its scores
 and proposed `allow`, but applies `ask` with the invalidation reason.
 In `observe`, even a valid proposed `allow` leaves manual approval in place.
-For reasons with a remedy, the callout, the sidebar's latest review and the toast also show a `Next:` line.
-`guidanceFor` selects fixed, safe text from a validated reason code.
-It covers credential problems, timeouts and `events-unavailable`.
+For reasons with a remedy, the callout, the sidebar's latest review and the toast also show a `Next:` line,
+until the request is allowed.
+`nextStep` selects a fixed, safe step from a validated reason code.
+It covers credential problems and `events-unavailable`.
 
 #### Reconnection and privacy
 
@@ -370,7 +376,7 @@ The totals do not depend on the status store, so evicted statuses still count.
 Its read-only `JevRpc` definition has ID `opencode-secret-guard.jev`, a `snapshot`
 method, `review` events and `summary` events. Each session snapshot contains at
 most four reviews and, after the first completed review, the session totals.
-Totals contain only counts, averages, skip reason codes, the mode and the threshold.
+Totals contain only counts, averages, the mode and the threshold.
 See the [plugin RPC documentation](https://opencode.ai/v2/docs/build/plugins/rpc).
 
 This state survives a TUI client disconnect, not a server restart or plugin unload.
@@ -634,7 +640,7 @@ visible only as described above.
 | `auth-not-key`       | The connection is not an API key, for example OAuth, which review does not support. Connect with an API key. |
 | `auth-empty-key`     | The saved key is empty. Reconnect with a valid key. |
 | `auth-rejected`      | OpenCode Zen answered HTTP 401 for the saved key. Replace the key. |
-| `auth-error`         | OpenCode failed while looking up the connection. |
+| `auth-error`         | OpenCode failed while looking up the connection. Check the connection in OpenCode, then retry. |
 | `auth-unsupported`   | Defensive: this OpenCode does not expose saved credentials to plugins. V2.0.20 does. |
 | `key-unreadable`    | `endpoint` backend: the `apiKeyFile` cannot be read. Check the path and its permissions. |
 | `key-empty`         | `endpoint` backend: the `apiKeyFile` is empty. Write the key to it. |

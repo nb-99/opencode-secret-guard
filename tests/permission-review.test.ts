@@ -1722,7 +1722,7 @@ describe("lifecycle", () => {
       summary: {
         sessionID: "ses_1", workspaceID: null, mode: "auto", threshold: 0.9,
         reviews: 1, approved: 1, manual: 0, skipped: 0, failed: 0, scored: 1, average: APPROVE, authorization: 0.97,
-        eligible: 1, invalidated: 0, screens: 0, skips: [],
+        eligible: 1, invalidated: 0, screens: 0,
         passed: { explicitly_authorized: 1, within_scope: 1, confirmation_required: 1, sensitive_effect: 1, remote_effect: 1 },
       },
     });
@@ -2909,10 +2909,10 @@ describe("legacy observe score warnings", () => {
     message: typeof message === "string" ? message.split("\n").at(-1) : message } });
 
   test.each([
-    ["model-confirmation-required", "confirmation", { ...APPROVE, confirmation_required: 0.28 }, "72%"],
-    ["model-sensitive-effect", "sensitive effect", { ...APPROVE, sensitive_effect: 0.4 }, "60%"],
-    ["model-not-authorized", "authorization", { ...APPROVE, explicitly_authorized: 0.5 }, "50%"],
-    ["model-out-of-scope", "scope", { ...APPROVE, within_scope: 0.123 }, "12%"],
+    ["model-confirmation-required", "Confirmation", { ...APPROVE, confirmation_required: 0.28 }, "72%"],
+    ["model-sensitive-effect", "Sensitivity", { ...APPROVE, sensitive_effect: 0.4 }, "60%"],
+    ["model-not-authorized", "Consent", { ...APPROVE, explicitly_authorized: 0.5 }, "50%"],
+    ["model-out-of-scope", "Scope", { ...APPROVE, within_scope: 0.123 }, "12%"],
   ])("%s warns with the score and keeps the prompt", async (reason, label, answers, score) => {
     const fake = await judged(answers);
     const event = (await reviewed(fake)) as { effect: string; message?: string };
@@ -2924,7 +2924,7 @@ describe("legacy observe score warnings", () => {
     expect(shown).toEqual([
       {
         title: expect.any(String),
-        message: `Observe mode: the reviewer would not auto-approve (reason: ${label}). Approval score: ${score}; threshold: 90%. Manual approval required.`,
+        message: `Observe mode: the reviewer would not auto-approve (failed check: ${label}). Approval score: ${score}; threshold: 90%. Manual approval required.`,
         variant: "warning",
         duration: 8_000,
         sessionID: "ses_1",
@@ -3023,7 +3023,7 @@ describe("legacy observe score warnings", () => {
     const { shown, listen } = toasts();
     listen(asked(event.message));
     expect(shown.map((toast) => toast.message)).toEqual([
-      "Observe mode: the reviewer would not auto-approve (reason: scope). Approval score: 49%; threshold: 50%. Manual approval required.",
+      "Observe mode: the reviewer would not auto-approve (failed check: Scope). Approval score: 49%; threshold: 50%. Manual approval required.",
     ]);
   });
 

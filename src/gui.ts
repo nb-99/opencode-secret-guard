@@ -5,17 +5,18 @@
  * processes, as well as in hermetic unit tests without Solid installed.
  */
 import { createReviewDisplay } from "./review-display.ts";
-import { nextStep, parseNote } from "./review-notes.ts";
+import { requestNextStep } from "./review-notes.ts";
 import {
-  currentJudgment, matchesReview, permissionReview, reviewPrompt, type PendingPermission, type PromptReview,
+  currentJudgment, matchesReview, permissionReview, type PendingPermission, type PromptReview,
 } from "./review-prompt.ts";
 import type { ReviewClient } from "./review-snapshot.ts";
 import {
-  changeText, formatPercent, negativeThreshold, positiveThreshold, scoreRows, type ReviewStatus,
+  formatPercent, negativeThreshold, positiveThreshold, scoreRows, type ReviewStatus,
 } from "./review-status.ts";
-import { checkRates, outcomeShares, reviewIndicator, type ReviewSummary } from "./review-summary.ts";
+import { checkRates, outcomeShares, reviewContext, reviewIndicator, reviewNextStep, type ReviewSummary } from "./review-summary.ts";
 import {
-  CHECKS, INDICATORS, strongest, type FailedCheck, type Indicator, type Severity, type Tone,
+  CHECKS, INDICATORS, MARKS, nextText, PILL_TONES, REVIEWING_PHASES, strongest,
+  type FailedCheck, type Indicator, type Severity, type Tone,
 } from "./review-vocabulary.ts";
 
 export type ComposerPillTone = "success" | "warning" | "danger";
@@ -118,7 +119,6 @@ const PANEL_TAB_ID = "review-history";
 const PANEL_TITLE = "Guard";
 /** The capsule's accessible name starts with this, so the plugin's style can find its own pill. */
 const PILL_TITLE = "Guard · ";
-const MAX_RECENT = 20;
 
 // ---- Icons ------------------------------------------------------------------------------------------------------
 // Each draws in its severity's color from the plugin's style, and falls back to the place's color without it.
@@ -168,12 +168,13 @@ const iconNames = (icons: GuiContext["icons"]): IconName => (key) => icons?.[key
 
 // ---- Styles -----------------------------------------------------------------------------------------------------
 
-const TONE_VARS: Readonly<Record<Tone, string>> = {
-  base: "var(--v2-text-text-base)", muted: "var(--v2-text-text-muted)", faint: "var(--v2-text-text-faint)",
-  error: "var(--sg-high)", caution: "var(--sg-warning)", warning: "var(--sg-confirm)", success: "var(--sg-pass)", info: "var(--sg-reviewing)",
-};
+const toneVar = (tone: Tone) =>
+  tone === "base" || tone === "muted" || tone === "faint" ? `var(--v2-text-text-${tone})` : `var(--sg-${tone})`;
 
-/** Severity colors from the theme; warning is the orange between the theme's danger and warning colors. */
+/**
+ * Indicator colors from the theme, as the terminal maps them; warning is the orange between the theme's danger and
+ * warning colors.
+ */
 const TOKENS_CSS = `
 :root {
   --sg-high: var(--v2-state-fg-danger);
@@ -315,10 +316,6 @@ export function attentionCss(severity: Severity | undefined): string | undefined
 
 // ---- Composer pill ----------------------------------------------------------------------------------------------
 
-const PILL_TONES: Readonly<Record<Indicator, ComposerPillTone | undefined>> = {
-  high: "danger", warning: "danger", confirm: "warning", unavailable: undefined, pass: "success", reviewing: undefined,
-};
-
 /** The host mounts pills on the root composer and indexes the session family reactively. */
 export function pendingPermissions(session: GuiSession | undefined): PendingPermission[] {
   if (!session?.server.connected) return [];
@@ -358,28 +355,26 @@ export function composerPillView(session: GuiSession | undefined, options: PillO
   if (reviewed.length === 0) {
     const latest = pending.length ? undefined : options.latest?.(session);
     if (!latest || latest.phase === "completed") return undefined;
+    const reviewing = `${INDICATORS.reviewing.label} ${latest.action}`;
     return {
-      label: `Reviewing ${latest.action}…`,
+      label: `${reviewing}…`,
       icon: icon("severity-reviewing"),
-      title: `${PILL_TITLE}Reviewing ${latest.action}`,
-      rows: [
-        { id: "reviewing", label: latest.phase === "checking" ? "Checking whether Guard can review this request" : "The reviewer is evaluating this request", icon: icon("severity-reviewing") },
-        ...historyRow,
-      ],
+      title: `${PILL_TITLE}${reviewing}`,
+      rows: [{ id: "reviewing", label: REVIEWING_PHASES[latest.phase], icon: icon("severity-reviewing") }, ...historyRow],
     };
   }
 
   if (pending.length === 1 && reviewed.length === 1) {
     const { request, review } = reviewed[0]!;
     const tone = PILL_TONES[review.severity];
-    const next = nextStep(parseNote(request.message)?.reason ?? "");
+    const next = requestNextStep(request.message);
     const rows: ComposerPillRow[] = [
       ...(review.effect ? [{ id: "effect", label: review.effect, icon: icon(`severity-${review.severity}`), tone }] : []),
       ...review.notes.map((note, index) => ({ id: `note-${index}`, label: note, icon: icon(`severity-${review.severity}`), tone })),
       ...review.checks.map((check) => ({
         id: `check-${check.key}`, label: CHECKS[check.key].sentence, icon: icon(`fail-${review.severity}`), tone, detail: checkDetail(check),
       })),
-      ...(next ? [{ id: "next", label: `Next: ${next}`, icon: icon("next") }] : []),
+      ...(next ? [{ id: "next", label: nextText(next), icon: icon("next") }] : []),
       ...(review.judge ? [{ id: "judge", label: "Judge", detail: review.judge }] : []),
       ...(request.sessionID !== session.id ? [{ id: "source", label: "Source", detail: "subagent" }] : []),
       ...historyRow,
@@ -416,7 +411,7 @@ export function composerPillView(session: GuiSession | undefined, options: PillO
 
 // ---- Live reviews -----------------------------------------------------------------------------------------------
 
-type Live = { display: ReturnType<typeof createReviewDisplay>; version: () => number; dispose(): void };
+type Live = { display: ReturnType<typeof createReviewDisplay>; version(sessionID: string): number; dispose(): void };
 
 /** One live review store per server and location, shared by the pill and the panel. */
 function createLiveReviews(solid: SolidModule | undefined) {
@@ -441,10 +436,24 @@ function createLiveReviews(solid: SolidModule | undefined) {
           // The desktop app shows reviews in the pill and the panel; it has no toasts for them.
           ui: { toast: { show() {} } },
         });
-        let count = 0;
-        const [version, setVersion] = solid?.createSignal(0) ?? [() => count, (next: number) => (count = next)];
-        display.subscribe(() => { setVersion(version() + 1); });
-        return { display, version, dispose: () => { display.dispose(); dispose(); } };
+        // One counter per session, so an update in another session of this location renders nothing.
+        type Counter = [() => number, (next: number) => number];
+        const versions = new Map<string, Counter>();
+        const counter = (sessionID: string): Counter => {
+          let signal = versions.get(sessionID);
+          if (!signal) {
+            let count = 0;
+            signal = solid?.createSignal(0) ?? [() => count, (next: number) => (count = next)];
+            versions.set(sessionID, signal);
+          }
+          return signal;
+        };
+        display.subscribe((sessionID) => {
+          for (const [id, [get, set]] of versions) {
+            if (sessionID === undefined || id === sessionID) set(get() + 1);
+          }
+        });
+        return { display, version: (sessionID) => counter(sessionID)[0](), dispose: () => { display.dispose(); dispose(); } };
       };
       const live = solid?.createRoot ? solid.createRoot(create) : create(() => {});
       byLocation.set(key, live);
@@ -543,7 +552,7 @@ function createHistoryPanelView(
       ];
     }
     const { request, review } = reviewed[0]!;
-    const next = nextStep(parseNote(request.message)?.reason ?? "");
+    const next = requestNextStep(request.message);
     return [
       text("section", "Awaiting you"),
       el("div", {
@@ -578,14 +587,14 @@ function createHistoryPanelView(
         children: [
           el("div", { "data-sg": "big", children: [el("b", { children: String(summary.reviews) }), el("span", { children: summary.reviews === 1 ? "review" : "reviews" })] }),
           ...(shares.length ? [
-            text("bar", shares.map((share) => el("i", { title: `${share.count} ${share.label}`, style: { flex: String(share.count), background: TONE_VARS[share.tone] } }))),
-            text("legend", shares.map((share) => el("span", { style: { "--c": TONE_VARS[share.tone] }, children: `${share.count} ${share.label}` }))),
+            text("bar", shares.map((share) => el("i", { title: `${share.count} ${share.label}`, style: { flex: String(share.count), background: toneVar(share.tone) } }))),
+            text("legend", shares.map((share) => el("span", { style: { "--c": toneVar(share.tone) }, children: `${share.count} ${share.label}` }))),
           ] : []),
           rates.length ? details("checks", [
               el("summary", { children: `Checks · pass rate over ${summary.scored} scored` }),
               ...rates.map((rate) => el("div", {
                 "data-sg": "rate",
-                style: { "--c": rate.passed === rate.scored ? "var(--sg-pass)" : "var(--sg-warning)" },
+                style: { "--c": toneVar(rate.passed === rate.scored ? "pass" : "warning") },
                 children: [
                   el("span", { children: CHECKS[rate.key].name }),
                   el("span", { "data-sg": "track", children: el("i", { style: { width: `${(rate.passed / rate.scored) * 100}%` } }) }),
@@ -600,26 +609,22 @@ function createHistoryPanelView(
   }
 
   function item(status: ReviewStatus, isAwaiting: boolean) {
-    const { indicator, label } = reviewIndicator(status);
+    const { indicator, label, review } = reviewIndicator(status);
     const action = el("span", { "data-sg": "action", children: status.rootSessionID ? `${status.action} · subagent` : status.action });
-    if (indicator === "reviewing") {
+    if (!review) {
       return el("div", {
         "data-sg": "item", "data-sg-severity": "reviewing",
         children: el("div", {
           "data-sg": "top",
-          children: [host(ui.Loader, { size: "small" }, () => glyph("severity-reviewing")), el("span", { "data-sg": "label", children: "Reviewing" }), action],
+          children: [host(ui.Loader, { size: "small" }, () => glyph("severity-reviewing")), el("span", { "data-sg": "label", children: label }), action],
         }),
       });
     }
-    const review = reviewPrompt(status);
     const scores = currentJudgment(status);
     const rows = scores ? scoreRows(scores, status.threshold, status.explicitOnly, status.explains, status.consentUnverified) : [];
-    const context = [
-      ...(status.contextWarnings?.compacted ? ["Compacted context"] : []),
-      ...(status.contextWarnings?.outside_project ? ["Outside-project access"] : []),
-      ...[changeText(status), status.related ? "Related target" : undefined].filter((fact): fact is string => Boolean(fact)),
-    ];
-    const next = status.reason ? nextStep(status.reason) : undefined;
+    const { facts, warnings } = reviewContext(status);
+    const context = [...warnings, ...facts];
+    const next = reviewNextStep(status);
     const explanation = scores ? status.explanation : undefined;
     return el("div", {
       "data-sg": "item", "data-sg-severity": indicator,
@@ -635,11 +640,11 @@ function createHistoryPanelView(
         }),
         ...(review.effect ? [text("effect", review.effect)] : []),
         ...(review.checks.length ? [text("tags", review.checks.map((check) => el("span", {
-          "data-sg": "tag", children: `✗ ${CHECKS[check.key].name} ${check.score ?? check.limit}`,
+          "data-sg": "tag", children: `${MARKS.failed} ${CHECKS[check.key].name} ${check.score ?? check.limit}`,
         })))] : []),
         ...review.notes.map((note) => text("muted", note)),
         ...(context.length ? [text("tags", context.map((fact) => el("span", { "data-sg": "tag", "data-neutral": "", children: fact })))] : []),
-        ...(next && status.applied !== "allow" ? [text("next", [glyph("next", "small"), el("span", { children: next })])] : []),
+        ...(next ? [text("next", [glyph("next", "small"), el("span", { children: next })])] : []),
         ...(rows.length || explanation ? [details(`review-${status.reviewID}`, [
             el("summary", { children: "Details" }),
             ...(explanation ? [text("quote", [
@@ -722,7 +727,7 @@ function createHistoryPanelView(
         const session = props.session;
         const current = state();
         const entry = live.get(session);
-        entry?.version();
+        entry?.version(session.id);
         const reviews = entry?.display.snapshot(session.id) ?? [];
         const summary = entry?.display.summary(session.id);
         const latest = reviews[0];
@@ -747,7 +752,7 @@ function createHistoryPanelView(
         }
         const now = awaiting(session, pending);
         const isAwaiting = (status: ReviewStatus) => status.applied === "ask" && pending.some((request) => matchesReview(request, status));
-        const recent = reviews.slice(0, MAX_RECENT).filter((status) => !(now.length && isAwaiting(status)));
+        const recent = reviews.filter((status) => !(now.length && isAwaiting(status)));
         return [
           head,
           ...notice,
@@ -799,7 +804,7 @@ export function setupGui(ctx: GuiContext, hostModules?: GuiHostModules): () => v
       : undefined;
   const latest = (session: GuiSession) => {
     const entry = live.get(session);
-    entry?.version();
+    entry?.version(session.id);
     return entry?.display.snapshot(session.id)[0];
   };
 
@@ -859,7 +864,7 @@ export function setupGui(ctx: GuiContext, hostModules?: GuiHostModules): () => v
         const session = ctx.sessions?.current();
         return {
           id: PANEL_TAB_ID,
-          title: "Open Guard Review History",
+          title: "Open Guard review history",
           section: "session" as const,
           enabled: Boolean(session),
           run: () => {

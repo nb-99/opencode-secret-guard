@@ -3,7 +3,7 @@ import { guidanceFor, hasLogUnavailableNote, hasPayloadLogUnavailableNote, parse
 import { createReviewDisplay, type ReviewDisplayContext } from "./review-display.ts";
 import type { ReviewPanelContext } from "./review-panel.ts";
 import { permissionReview, promptLines, type PendingPermission } from "./review-prompt.ts";
-import { INDICATORS, TOAST_VARIANTS } from "./review-vocabulary.ts";
+import { CHECKS, INDICATORS, TOAST_VARIANTS } from "./review-vocabulary.ts";
 
 type ToastVariant = "info" | "success" | "warning" | "error";
 
@@ -33,13 +33,14 @@ const LOG_WARNING =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** The check behind each negative judgment, by the name the sidebar uses. */
 const MODEL_JUDGMENTS: Readonly<Record<string, string>> = {
-  "consent-unverified": "explicit consent could not be verified",
-  "model-not-authorized": "authorization",
-  "model-out-of-scope": "scope",
-  "model-confirmation-required": "confirmation",
-  "model-sensitive-effect": "sensitive effect",
-  "model-remote-unnamed": "remote effect not named by the user",
+  "consent-unverified": `${CHECKS.explicitly_authorized.name} not verified`,
+  "model-not-authorized": CHECKS.explicitly_authorized.name,
+  "model-out-of-scope": CHECKS.within_scope.name,
+  "model-confirmation-required": CHECKS.confirmation_required.name,
+  "model-sensitive-effect": CHECKS.sensitive_effect.name,
+  "model-remote-unnamed": CHECKS.remote_effect.name,
 };
 
 /**
@@ -103,7 +104,7 @@ export function createTuiListener(ui: TuiContext["ui"], now: () => number = Date
         const [score, threshold] = percents(note.observed.score, note.observed.threshold);
         ui.toast.show({
           title: TITLE,
-          message: `Observe mode: the reviewer would not auto-approve (reason: ${judgment}). Approval score: ${score}; threshold: ${threshold}. Manual approval required.`,
+          message: `Observe mode: the reviewer would not auto-approve (failed check: ${judgment}). Approval score: ${score}; threshold: ${threshold}. Manual approval required.`,
           variant: "warning",
           duration: 8_000,
           sessionID,

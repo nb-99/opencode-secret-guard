@@ -26,7 +26,7 @@ Requires **OpenCode 2**.
 | Feature | Minimum OpenCode version |
 | --- | --- |
 | Core file and shell guard | 2.0 |
-| Optional permission review | 2.0.20+ (TUI sidebar: 2.1.4+; `opencode` backend: 2.2.5+) |
+| Optional permission review | 2.0.20+ (TUI sidebar and callout: 2.1.4+; desktop plugin: 2.2.0+; `opencode` backend: 2.2.5+) |
 | Permission warnings | Verified in the 2.5.1 TUI and desktop app. The [tested iPhone app](docs/permission-review.md#iphone-verification) showed only the command. |
 | `cleanup_temp` tool | 2.0.29+ |
 
