@@ -1,5 +1,17 @@
-import { analyzeSegments } from "./command-policy.ts";
+import {
+  analyzeSegments, isInertAwk, isInertFilter, isPatternFilter, parseCommand, type CommandSegment,
+} from "./command-policy.ts";
 import type { EvidenceInput } from "./review-evidence.ts";
+
+function isPipeFilter(step: CommandSegment): boolean {
+  if (!step.receivesPipe) return false;
+  const parsed = parseCommand(step.command);
+  if (!parsed || parsed.hasEnvironmentAssignments) return false;
+  const { binary, args } = parsed;
+  return isInertFilter(step.command, binary, args) ||
+    isInertAwk(step.command, binary, args, true) ||
+    isPatternFilter(step.command, binary, args, true, false);
+}
 
 /** A workload classification, never a source of consent. Only fixed codes reach the log. */
 export function reviewRoute(
@@ -27,7 +39,7 @@ export function reviewRoute(
   if (explicitOnly) return "explicit-command";
   const segments = analyzeSegments(action.requested_command);
   // A leading directory change and a pipeline of filters are common on routine reads.
-  if (!segments || segments.filter((step, i) => !step.receivesPipe && !(i === 0 && /^cd\s/.test(step.command))).length > 1) {
+  if (!segments || segments.filter((step, i) => !isPipeFilter(step) && !(i === 0 && /^cd\s/.test(step.command))).length > 1) {
     return "compound-command";
   }
   return "routine";

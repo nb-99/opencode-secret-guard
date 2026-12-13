@@ -3363,7 +3363,9 @@ describe("deterministic judge routing", () => {
 
   test.each([
     ["cd src && git status | head -5", "routine"],
+    ["git status | grep README | wc -l", "routine"],
     ["git status && git add README.md", "compound-command"],
+    ["git status | git add README.md", "compound-command"],
     ["git push", "git-target"],
     ["git push unknown HEAD", "explicit-command"],
     ["MY_VAULT=abc bun test", "redacted-action"],
