@@ -13,8 +13,8 @@ const ENDPOINT = { baseURL: "https://judge.example.com/v1", model: "judge" };
 
 describe("permission review backend selection", () => {
   test("defaults to jev with no extra block", () => {
-    expect(withReview(undefined).permissionReview).toEqual({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "all", restrictionScreen: true });
-    expect(withReview({ mode: "observe" }).permissionReview).toEqual({ mode: "observe", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "all", restrictionScreen: true });
+    expect(withReview(undefined).permissionReview).toEqual({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "attention", restrictionScreen: true });
+    expect(withReview({ mode: "observe" }).permissionReview).toEqual({ mode: "observe", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "attention", restrictionScreen: true });
   });
 
   test("keeps the opencode model reference, with an optional variant", () => {
@@ -117,10 +117,10 @@ describe("permission review toasts", () => {
   const withVersion = (configVersion: number, permissionReview: unknown) =>
     validateConfig({ ...withoutVersion9Keys(raw), configVersion, permissionReview }, "test-policy", HOME, "/tmp").permissionReview;
 
-  test("defaults to all and keeps attention", () => {
-    expect(withReview({ mode: "auto" }).permissionReview.toasts).toBe("all");
-    expect(withReview({ mode: "auto", toasts: "attention" }).permissionReview.toasts).toBe("attention");
-    expect(withVersion(6, { mode: "auto" }).toasts).toBe("all");
+  test("defaults to attention and keeps all", () => {
+    expect(withReview({ mode: "auto" }).permissionReview.toasts).toBe("attention");
+    expect(withReview({ mode: "auto", toasts: "all" }).permissionReview.toasts).toBe("all");
+    expect(withVersion(6, { mode: "auto" }).toasts).toBe("attention");
   });
 
   test("rejects the key in a version 6 policy", () => {

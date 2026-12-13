@@ -2,7 +2,8 @@
 import { guidanceFor, hasLogUnavailableNote, hasPayloadLogUnavailableNote, parseNote } from "./review-notes.ts";
 import { createReviewDisplay, type ReviewDisplayContext } from "./review-display.ts";
 import type { ReviewPanelContext } from "./review-panel.ts";
-import { permissionReview, type PendingPermission } from "./review-prompt.ts";
+import { permissionReview, promptLines, type PendingPermission } from "./review-prompt.ts";
+import { INDICATORS, TOAST_VARIANTS } from "./review-vocabulary.ts";
 
 type ToastVariant = "info" | "success" | "warning" | "error";
 
@@ -87,9 +88,9 @@ export function createTuiListener(ui: TuiContext["ui"], now: () => number = Date
       if (!review && typeof data.message === "string" && data.message.includes(" · Secret Guard #")) return;
       const guidance = guidanceFor(note.reason);
       // Keep the dedicated observe reminder and rate-limited remedies on older hosts.
-      if (review && review.label !== "Would approve" && !(review.label === "Review unavailable" && guidance)) {
-        ui.toast.show({ title: `${review.label} · Secret Guard`, message: review.lines.join("\n"),
-          variant: review.tone, duration: 8_000, sessionID });
+      if (review && review.severity !== "pass" && !(review.severity === "unavailable" && guidance)) {
+        ui.toast.show({ title: `${INDICATORS[review.severity].glyph} ${review.label} · ${(data as PendingPermission).action}`,
+          message: promptLines(review).join("\n"), variant: TOAST_VARIANTS[review.severity], duration: 8_000, sessionID });
         return;
       }
       if (note.proposal === "would allow") {

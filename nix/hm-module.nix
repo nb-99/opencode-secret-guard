@@ -291,11 +291,11 @@ in
           "all"
           "attention"
         ];
-        default = "all";
+        default = "attention";
         description = ''
-          `all` shows a toast for every review phase. `attention` shows only
-          completed reviews that need you, such as a manual approval or a
-          failure; progress and automatic approvals stay in the sidebar.
+          `attention` shows only completed reviews that need you, such as a
+          manual approval or a failure; progress and automatic approvals stay
+          in the sidebar. `all` shows a toast for every review phase.
         '';
       };
 

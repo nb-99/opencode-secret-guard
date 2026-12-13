@@ -104,8 +104,9 @@ export type EndpointReviewApi = "systemone" | "decisions" | "text";
 export type ReviewApi = OpencodeReviewApi | EndpointReviewApi;
 
 /**
- * Which review toasts the terminal shows. "all" shows every phase. "attention"
- * shows only completed reviews that need the user; the sidebar shows the rest.
+ * Which review toasts the terminal shows. "attention", the default, shows only
+ * completed reviews that need the user; the sidebar shows the rest. "all" shows
+ * every phase.
  */
 export type ReviewToasts = "all" | "attention";
 
@@ -164,7 +165,7 @@ export const DEFAULT_PERMISSION_REVIEW: Readonly<PermissionReviewSettings> = {
   logPayloads: false,
   confidenceThreshold: 0.9,
   backend: "jev",
-  toasts: "all",
+  toasts: "attention",
   restrictionScreen: true,
 };
 

@@ -1,6 +1,8 @@
 import { JevRpc } from "./review-rpc.ts";
+import { nextStep } from "./review-notes.ts";
 import { matchesReview, reviewPrompt, type PendingPermission } from "./review-prompt.ts";
-import { createReviewStatusStore, MAX_REVIEW_STATUSES, parseReviewStatus, reviewLines, statusForSession, wantsToast, type ReviewAvailability, type ReviewStatus } from "./review-status.ts";
+import { createReviewStatusStore, MAX_REVIEW_STATUSES, parseReviewStatus, statusForSession, wantsToast, type ReviewAvailability, type ReviewStatus } from "./review-status.ts";
+import { CHECKS, INDICATORS, TOAST_VARIANTS } from "./review-vocabulary.ts";
 import { readReviewSnapshot, type ReviewClient } from "./review-snapshot.ts";
 import { parseReviewSummary, type ReviewSummary } from "./review-summary.ts";
 
@@ -21,6 +23,49 @@ export interface ReviewDisplayContext {
     readonly toast: { show(options: {
       title: string; message: string; variant: "info" | "success" | "warning" | "error"; duration: number; sessionID: string;
     }): void };
+  };
+}
+
+type Toast = { title: string; message: string; variant: "info" | "success" | "warning" | "error"; duration: number };
+
+/**
+ * A short notice: what happened, the strongest reason with a count of the rest, and where the details are.
+ * Fixed sentences only; reason codes, score tables and model prose stay in the sidebar and the logs.
+ */
+export function reviewToast(status: ReviewStatus): Toast {
+  const where = `${status.action}${status.rootSessionID ? " · subagent" : ""}`;
+  if (status.phase !== "completed") {
+    return {
+      title: `${INDICATORS.reviewing.glyph} Reviewing ${where}…`,
+      message: status.phase === "checking" ? "Checking whether Guard can review this request." : "The reviewer is evaluating this request.",
+      variant: "info", duration: 4_000,
+    };
+  }
+  const review = reviewPrompt(status);
+  const lines = (...rest: string[]) => [...(review.effect ? [review.effect] : []), ...rest].join("\n");
+  if (status.applied === "deny") {
+    return { title: `Denied · ${where}`, message: lines("Denied; the review did not override it."), variant: "warning", duration: 10_000 };
+  }
+  if (status.applied === "allow") {
+    return status.proposed === "allow" && status.reason === "model-approved"
+      ? { title: `${INDICATORS.pass.glyph} Approved · ${where}`, message: lines("All checks passed."), variant: "success", duration: 10_000 }
+      : { title: `Allowed · ${where}`, message: lines("Allowed; the review did not approve it."), variant: "info", duration: 10_000 };
+  }
+  const reasons = [
+    ...(review.effect ? [review.effect] : []),
+    ...review.checks.map((check) => check.score === undefined ? CHECKS[check.key].sentence :
+      `${CHECKS[check.key].sentence.slice(0, -1)} (${check.score}).`),
+    ...review.notes,
+  ];
+  const next = nextStep(status.reason!);
+  return {
+    title: `${INDICATORS[review.severity].glyph} ${review.label} · ${where}`,
+    message: [
+      `${reasons[0]}${reasons.length > 1 ? ` +${reasons.length - 1} more` : ""}`,
+      ...(next ? [`Next: ${next}`] : []),
+      "Details in the Guard sidebar.",
+    ].join("\n"),
+    variant: TOAST_VARIANTS[review.severity], duration: 10_000,
   };
 }
 
@@ -54,14 +99,7 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
   const notify = (status: ReviewStatus) => {
     try {
       if ([...visible].some((request) => matchesReview(request, status))) return;
-      const prompt = status.phase === "completed" && (status.applied === "ask" || status.pushWarning) ? reviewPrompt(status) : undefined;
-      ctx.ui.toast.show({
-        title: prompt ? `${prompt.label} · Secret Guard` : "Permission review",
-        message: [...(status.pushWarning && prompt ? [prompt.lines[0]] : []), ...reviewLines(status)].join("\n"),
-        variant: prompt?.tone === "error" ? "error" : status.phase !== "completed" ? "info" : status.applied === "allow" ? "success" : "warning",
-        duration: status.phase === "completed" ? 10_000 : 4_000,
-        sessionID: status.rootSessionID ?? status.sessionID,
-      });
+      ctx.ui.toast.show({ ...reviewToast(status), sessionID: status.rootSessionID ?? status.sessionID });
     } catch { /* Display only. */ }
   };
   const requests = new Set<{ controller: AbortController; sessionID: string; live: ReturnType<typeof createReviewStatusStore> }>();

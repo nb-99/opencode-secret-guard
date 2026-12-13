@@ -298,7 +298,7 @@ in
         permissionReview = {
           mode = "auto";
           backend = "opencode";
-          toasts = "attention";
+          toasts = "all";
           restrictionScreen = false;
           opencode = {
             model = "github-copilot/gpt-6-luna#low";
@@ -358,10 +358,10 @@ in
         const assert = (ok, message) => { if (!ok) throw new Error(message); };
         const review = (file) => JSON.stringify(loadConfig(file, "/home/example").permissionReview);
         assert(review("${policyOf plain}") ===
-          JSON.stringify({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "all", restrictionScreen: true }),
+          JSON.stringify({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "attention", restrictionScreen: true }),
           "default review settings changed");
         const endpoint = (api) => JSON.stringify({
-          mode: "observe", logPayloads: false, confidenceThreshold: 0.9, backend: "endpoint", toasts: "all", restrictionScreen: true,
+          mode: "observe", logPayloads: false, confidenceThreshold: 0.9, backend: "endpoint", toasts: "attention", restrictionScreen: true,
           endpoint: { baseURL: "http://127.0.0.1:11434/v1", model: "local-judge",
             apiKeyFile: "/home/example/.config/secrets/judge", deadlineMs: 20000, api, maxRequestBytes: null },
         });
@@ -370,7 +370,7 @@ in
         assert(review("${policyOf endpointSystemOne}") === endpoint("systemone"), "endpoint System One API not written");
         assert(JSON.parse(review("${policyOf opencodeV9}")).opencode.model === "opencode/jev-1.13-free", "version 9 review settings changed");
         assert(review("${policyOf opencodeText}") === JSON.stringify({
-          mode: "auto", logPayloads: false, confidenceThreshold: 0.9, backend: "opencode", toasts: "attention", restrictionScreen: false,
+          mode: "auto", logPayloads: false, confidenceThreshold: 0.9, backend: "opencode", toasts: "all", restrictionScreen: false,
           opencode: { model: "github-copilot/gpt-6-luna#low", complexModel: "github-copilot/claude-haiku-5.5#low",
             api: "text", deadlineMs: 15000, maxRequestBytes: 64000 },
         }), "opencode text API, toasts, screen or request limit not written");

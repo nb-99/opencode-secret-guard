@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { MAX_REVIEW_STATUSES, type ReviewScores, type ReviewStatus } from "../src/review-status.ts";
 import {
-  createReviewSummaryStore, lineText, MAX_SKIP_REASONS, panelSection, parseReviewSummary, reviewOutcome, type PanelLine, type ReviewSummary,
+  createReviewSummaryStore, lineText, MAX_SKIP_REASONS, panelSection, parseReviewSummary, reviewOutcome, type PanelLine, type PanelSection,
+  type ReviewSummary,
 } from "../src/review-summary.ts";
 
 function completed(overrides: Partial<ReviewStatus> = {}): ReviewStatus {
@@ -182,130 +183,136 @@ describe("parseReviewSummary", () => {
 });
 
 describe("panelSection", () => {
+  const view = (section: PanelSection | undefined) => section && {
+    header: lineText(section.header),
+    collapsed: lineText(section.collapsed),
+    notices: text(section.notices),
+    latest: section.latest && [lineText(section.latest.head), ...text(section.latest.details)],
+    totals: text(section.totals),
+    checks: section.checks && [lineText(section.checks.title), ...text(section.checks.rows)],
+  };
+  const totals = ["4 reviews this session", "█".repeat(32), "2 approved  1 manual  1 skipped"];
+  const checks = [
+    "Checks · pass rate over 3 scored",
+    "  Consent      ━━━━━━━━━━ 2/3 96%",
+    "  Scope        ━━━━━━━━━━ 3/3 95%",
+    "  Confirmation ━━━━━━━━━━ 3/3 7%",
+    "  Sensitivity  ━━━━━━━━━━ 3/3 4%",
+    "  Remote       ━━━━━━━━━━ 2/3 30%",
+  ];
+
   test("stays hidden while pending or when no review RPC is registered", () => {
     expect(panelSection(undefined, undefined, undefined)).toBeUndefined();
     expect(panelSection(undefined, undefined, { ok: false, code: "rpc.unavailable" })).toBeUndefined();
   });
 
   test("shows an empty session and other failures", () => {
-    const empty = panelSection(undefined, undefined, { ok: true })!;
-    expect(empty.title).toBe("Guard Review");
-    expect(empty.collapsed).toBe("no reviews");
-    expect(text(empty.lines)).toEqual(["No reviews in this session yet."]);
-
-    const timedOut = panelSection(undefined, undefined, { ok: false, code: "timeout" })!;
-    expect(timedOut.title).toBe("Guard Review");
-    expect(timedOut.collapsed).toBe("unavailable");
-    expect(text(timedOut.lines)).toEqual(["Status unavailable (timeout)"]);
+    expect(view(panelSection(undefined, undefined, { ok: true }))).toEqual({
+      header: "⛨ Guard", collapsed: "no reviews", notices: ["No reviews in this session yet."], latest: undefined, totals: [], checks: undefined,
+    });
+    expect(view(panelSection(undefined, undefined, { ok: false, code: "timeout" }))).toMatchObject({
+      collapsed: "unavailable", notices: ["⚠ Status unavailable (timeout)"],
+    });
   });
 
-  test("shows the threshold once, outcome totals, skip reasons, one row per check and the latest review", () => {
+  test("puts the current state first, then outcome totals and pass rates by check", () => {
     const latest = completed({ modelCalled: false, reason: "context-rejected-turn" });
-    const section = panelSection(summary(), latest, { ok: true }, clock)!;
-    expect(section.title).toBe("Guard Review");
-    expect(section.collapsed).toBe("4 reviews, 1 manual");
-    expect(text(section.lines)).toEqual([
-      "4 reviews · auto · limits ≥90% ≤10%",
-      "2 approved · 1 manual · 1 skipped",
-      "Skips: context-rejected-turn 1",
-      "",
-      "Session averages · passed/3 scored",
-      "Authorization ━━━━━━━━━━  96%  2/3",
-      "Within scope  ━━━━━━━━━━  95%  3/3",
-      "Confirmation  ━─────────   7%  3/3",
-      "Sensitive     ──────────   4%  3/3",
-      "Remote        ━━━───────  30%  2/3",
-      "",
-      "Latest – bash · skipped · 14:04",
-      "  Review unavailable",
-      "  context-rejected-turn",
-    ]);
+    expect(view(panelSection(summary(), latest, { ok: true }, false, clock))).toEqual({
+      header: "⛨ Guard  AUTO  ≥90% ≤10%",
+      collapsed: "○ Review unavailable · 4 reviews",
+      notices: [],
+      latest: ["○ Review unavailable · bash · 14:04", "You already rejected a request this turn"],
+      totals,
+      checks,
+    });
   });
 
-  test("colours a category by whether every review passed it", () => {
-    const rows = panelSection(summary(), undefined, { ok: true }, clock)!.lines.slice(5, 10);
-    expect(rows.map((row) => row[1]!.tone)).toEqual(["warning", "success", "success", "success", "warning"]);
+  test("colors a check by whether every review passed it", () => {
+    const rows = panelSection(summary(), undefined, { ok: true }, false, clock)!.checks!.rows;
+    expect(rows.map((row) => row[1]!.tone)).toEqual(["caution", "success", "success", "success", "caution"]);
     expect(rows.map((row) => row[2]!.tone)).toEqual(["faint", "faint", "faint", "faint", "faint"]);
+    expect(rows.map((row) => row[1]!.text.length)).toEqual([7, 10, 10, 10, 7]);
   });
 
   test("keeps cached totals visible beside a failure code", () => {
-    const section = panelSection(summary(), undefined, { ok: false, code: "rpc.unavailable" }, clock)!;
-    expect(section.collapsed).toBe("4 reviews, unavailable");
-    expect(text(section.lines).slice(0, 2)).toEqual([
-      "4 reviews · auto · limits ≥90% ≤10%",
-      "Status unavailable (rpc.unavailable); showing cached data",
-    ]);
+    expect(view(panelSection(summary(), undefined, { ok: false, code: "rpc.unavailable" }, false, clock))).toMatchObject({
+      collapsed: "unavailable · 4 reviews",
+      notices: ["⚠ Status unavailable (rpc.unavailable); showing cached data"],
+      totals,
+    });
   });
 
   test("uses observe wording and says when nothing was scored yet", () => {
     const observed = summary({ mode: "observe", reviews: 1, approved: 1, manual: 0, skipped: 0, scored: 1, skips: [],
       passed: passed(1, 1, 1, 1, 1) });
     const latest = completed({ mode: "observe", proposed: "allow", reason: "model-approved", scores: scores(0.96, 0.95, 0.07, 0.04) });
-    const observedSection = panelSection(observed, latest, { ok: true }, clock)!;
-    expect(observedSection.collapsed).toBe("1 review");
-    const lines = text(observedSection.lines);
-    expect(lines.slice(0, 2)).toEqual(["1 review · observe · limits ≥90% ≤10%", "1 would approve"]);
-    expect(lines.at(-1)).toBe("  Would approve");
+    expect(view(panelSection(observed, latest, { ok: true }, false, clock))).toMatchObject({
+      header: "⛨ Guard  OBSERVE  ≥90% ≤10%",
+      collapsed: "✓ Would approve · 1 review",
+      latest: ["✓ Would approve · bash · 14:04", "All checks passed. You decide."],
+      totals: ["1 review this session", "█".repeat(32), "1 would approve"],
+    });
     const unscored = summary({ reviews: 1, approved: 0, manual: 0, skipped: 1, scored: 0, skips: [{ reason: "busy", count: 1 }],
       passed: passed(0, 0, 0, 0, 0) });
     delete unscored.average;
-    const unscoredSection = panelSection(unscored, undefined, { ok: true }, clock)!;
-    expect(unscoredSection.collapsed).toBe("1 review");
-    expect(text(unscoredSection.lines)).toEqual([
-      "1 review · auto · limits ≥90% ≤10%", "1 skipped", "Skips: busy 1", "", "No scored reviews yet.",
-    ]);
+    expect(view(panelSection(unscored, undefined, { ok: true }, false, clock))).toMatchObject({
+      collapsed: "1 review", totals: ["1 review this session", "█".repeat(32), "1 skipped", "No scored reviews yet."], checks: undefined,
+    });
   });
 
-  test("prioritizes live phase, unavailability and failures in the collapsed summary", () => {
-    const evaluating = completed({ phase: "evaluating", proposed: undefined, applied: undefined, reason: undefined });
-    expect(panelSection(summary(), evaluating, { ok: true }, clock)!.collapsed).toBe("4 reviews, evaluating");
-    const withFailure = summary({ reviews: 3, approved: 1, manual: 1, skipped: 0, failed: 1, scored: 2, skips: [],
-      passed: passed(1, 2, 2, 2, 2) });
-    expect(panelSection(withFailure, undefined, { ok: true }, clock)!.collapsed).toBe("3 reviews, 1 failed");
+  test("splits the outcome bar by count, with at least one cell for each outcome", () => {
+    const bar = panelSection(summary({ reviews: 40, approved: 37, manual: 1, skipped: 1, failed: 1 }), undefined, { ok: true })!.totals[1]!;
+    expect(bar.map((segment) => [segment.text.length, segment.tone])).toEqual([[29, "success"], [1, "caution"], [1, "faint"], [1, "error"]]);
   });
 
-  test("shows a review in progress, remedy text and context warnings", () => {
+  test("shows a review in progress in the collapsed header", () => {
     const evaluating = completed({ phase: "evaluating", proposed: undefined, applied: undefined, reason: undefined });
-    const live = panelSection(undefined, evaluating, undefined, clock)!;
-    expect(live.collapsed).toBe("evaluating");
-    expect(text(live.lines)).toEqual([
-      "auto · limits ≥90% ≤10%",
-      "Latest … bash · evaluating · 14:04",
-    ]);
+    expect(view(panelSection(summary(), evaluating, { ok: true }, false, clock))!.collapsed).toBe("… reviewing bash · 4 reviews");
+    expect(view(panelSection(undefined, evaluating, undefined, false, clock))).toMatchObject({
+      collapsed: "… reviewing bash", latest: ["… Reviewing · bash · 14:04"],
+    });
+  });
+
+  test("shows remedy text and context warnings", () => {
     const failing = completed({ modelCalled: false, reason: "auth-no-connection", contextWarnings: { compacted: true, outside_project: true } });
-    const skipped = panelSection(undefined, failing, { ok: true }, clock)!;
-    expect(skipped.collapsed).toBe("skipped");
-    expect(text(skipped.lines).slice(1)).toEqual([
-      "Latest – bash · skipped · 14:04",
-      "  Review unavailable",
-      "  auth-no-connection",
-      "  Next: no active OpenCode Zen connection; connect OpenCode Zen with an API key in OpenCode, then retry.",
-      "  ⚠ compacted context, outside-project access",
+    expect(view(panelSection(undefined, failing, { ok: true }, false, clock))!.latest).toEqual([
+      "○ Review unavailable · bash · 14:04",
+      "No active OpenCode Zen connection",
+      "⚠ compacted context · outside-project access",
+      "→ Next: Connect OpenCode Zen with an API key in OpenCode, then retry.",
     ]);
   });
 
-  test("shows the latest failed checks, changed evidence and text-API limits", () => {
+  test("shows failed checks, changed evidence, the judge and text-API limits", () => {
     const latest = completed({
       explains: true, reason: "context-changed", proposed: "ask",
       explanation: { summary: "Runs a script.", rationale: "Stale rationale." },
       scores: scores(0.96, 0.6, 0.07, 0.04), changes: ["user"], retried: false,
     });
-    const lines = text(panelSection(summary(), latest, { ok: true }, clock)!.lines);
-    expect(lines[0]).toBe("4 reviews · auto · limits ≥80% ≤10%");
-    expect(lines.join(" ")).not.toContain("Stale rationale");
-    expect(lines.slice(-4)).toEqual([
-      "Latest ✗ bash · manual · 14:04",
-      "  Review unavailable",
-      "  context-changed",
-      "  Changed: user · not retried",
-    ]);
+    const section = view(panelSection(summary(), latest, { ok: true }, false, clock))!;
+    expect(section.header).toBe("⛨ Guard  AUTO  ≥80% ≤10%");
+    expect(JSON.stringify(section)).not.toContain("Stale rationale");
+    expect(section.latest).toEqual(["○ Review unavailable · bash · 14:04", "The review context changed", "Changed: user · not retried"]);
     const fractional = completed({
-      threshold: 0.75, explains: true, reason: "model-out-of-scope", proposed: "ask",
-      scores: scores(1, 0.62, 0, 0),
+      threshold: 0.75, explains: true, reason: "model-out-of-scope", proposed: "ask", judge: "gpt-6-luna#low",
+      scores: scores(1, 0.62, 0, 0), explanation: { summary: "Runs a script.", rationale: "Outside the task." },
     });
-    const fractionalLines = text(panelSection({ ...summary(), threshold: 0.75 }, fractional, { ok: true }, clock)!.lines);
-    expect(fractionalLines[0]).toBe("4 reviews · auto · limits ≥62.5% ≤25%");
-    expect(fractionalLines).toContain("  ✗ Within scope 62% (need 62.5%)");
+    const awaiting = panelSection({ ...summary(), threshold: 0.75 }, fractional, { ok: true }, true, clock)!;
+    expect(view(awaiting)).toMatchObject({
+      header: "⛨ Guard  AUTO  ≥62.5% ≤25%",
+      latest: [
+        "● Needs confirmation · bash · 14:04", " AWAITING YOU ", "✗ Scope 62%", "Judge gpt-6-luna#low",
+        "Judge's explanation: Runs a script. Outside the task.",
+      ],
+    });
+    expect(awaiting.latest!.details[0]).toEqual([{ text: " AWAITING YOU ", tone: "warning", style: "badge" }]);
+  });
+
+  test("pairs failed checks two to a line", () => {
+    const latest = completed({ reason: "model-sensitive-effect", scores: scores(0.2, 0.3, 0.5, 0.95, 0.9, 0) });
+    expect(view(panelSection(undefined, latest, { ok: true }, false, clock))!.latest).toEqual([
+      "✖ High risk · bash · 14:04", "✗ Sensitivity 95%  ✗ Consent 20%", "✗ Scope 30%  ✗ Confirmation 50%", "✗ Remote 90%",
+    ]);
   });
 
   test("tags subagent reviews in latest line and rolls them into the root summary", () => {
@@ -321,7 +328,6 @@ describe("panelSection", () => {
       sessionID: "root-1", reviews: 1, approved: 1, scored: 1,
       passed: { explicitly_authorized: 1, within_scope: 1, confirmation_required: 1, sensitive_effect: 1, remote_effect: 1 },
     });
-    expect(text(panelSection(rootSummary, sub, { ok: true }, clock)!.lines).at(-1))
-      .toBe("Latest ✓ bash · subagent · approved · 14:04");
+    expect(view(panelSection(rootSummary, sub, { ok: true }, false, clock))!.latest![0]).toBe("✓ Approved · bash · subagent · 14:04");
   });
 });
