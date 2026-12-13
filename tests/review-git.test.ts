@@ -63,6 +63,8 @@ describe("gitEvidence", () => {
 
   test("reports force, delete and a mismatched target", async () => {
     expect(await evidence("git push --force-with-lease origin HEAD:main")).toMatchObject({ requested_target: "main", force: true, destination_matches_upstream: false });
+    expect(await evidence("git push --force-with-lease --force-if-includes origin feature")).toMatchObject({ force: true });
+    expect(await evidence("git push --force-if-includes origin feature")).toMatchObject({ force: false, destination_matches_upstream: true });
     expect(await evidence("git push origin main:feature")).toMatchObject({ requested_source: "main", source_is_current: false, destination_matches_upstream: true });
     expect(await evidence("git push origin +main")).toMatchObject({ force: true });
     expect(await evidence("git push origin :feature")).toMatchObject({ delete: true, requested_target: "feature" });

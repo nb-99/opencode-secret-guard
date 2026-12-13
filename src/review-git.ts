@@ -25,9 +25,9 @@ export interface GitEvidence {
 }
 
 const WORD = /^[A-Za-z0-9_./:@+^~=%,-]+$/;
-const FORCE = new Set(["-f", "--force", "--force-with-lease", "--force-if-includes"]);
+const FORCE = new Set(["-f", "--force", "--force-with-lease"]);
 const DELETE = new Set(["-d", "--delete"]);
-const NEUTRAL = new Set(["-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--atomic", "--porcelain"]);
+const NEUTRAL = new Set(["-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--atomic", "--porcelain", "--force-if-includes"]);
 const TIMEOUT_MS = 2_000;
 
 interface Parsed {

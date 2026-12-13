@@ -411,7 +411,7 @@ describe("setupGui fake host integration", () => {
     expect(pillView?.tone).toBe("danger");
     expect(JSON.stringify(pillView)).not.toContain("Updates a remote ref.");
     pillView?.rows?.find((row) => row.id === "open-history")?.run?.();
-    expect(layoutOpened).toEqual([["opencode-secret-guard:review-history", "session-1", { tab: "select" }]]);
+    expect(layoutOpened).toEqual([["opencode-secret-guard:review-history", "session-1", { tab: "open" }]]);
 
     // Panel list returns a stable cached tab only when open.
     const panel = added.get(tokens.Panel)![0] as {
@@ -452,7 +452,11 @@ describe("setupGui fake host integration", () => {
     const command = (added.get(tokens.Command)![0] as () => { run(): void; enabled: boolean })();
     expect(command.enabled).toBe(true);
     command.run();
-    expect(layoutOpened).toHaveLength(3);
+    expect(layoutOpened).toEqual([
+      ["opencode-secret-guard:review-history", "session-1", { tab: "open" }],
+      ["opencode-secret-guard:review-history", "session-1", { tab: "open" }],
+      ["opencode-secret-guard:review-history", "session-1", { tab: "open" }],
+    ]);
 
     cleanup();
     fakeSolid.cleanup();
