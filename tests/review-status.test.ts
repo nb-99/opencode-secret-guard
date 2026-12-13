@@ -5,14 +5,13 @@ import {
   MAX_SESSION_REVIEWS,
   MAX_SUMMARY_CHARS,
   approvalBasis,
+  changeText,
   createReviewStatusStore,
   explanationText,
   failedChecks,
   negativeThreshold,
   parseReviewStatus,
   positiveThreshold,
-  reviewHeading,
-  reviewLines,
   scorePasses,
   scoreRows,
   wantsToast,
@@ -413,27 +412,27 @@ describe("createReviewStatusStore", () => {
 describe("scoreRows", () => {
   test("renders every check with the correct threshold direction", () => {
     expect(scoreRows(scores(), 0.9)).toEqual([
-      { label: "Authorization", score: "explicit 98%, read-only 0%, undoable 0%", required: "one ≥90%, explicit if remote", pass: true },
-      { label: "Within scope", score: "95%", required: "≥90%", pass: true },
-      { label: "Confirmation required", score: "22%", required: "≤10%", pass: false },
-      { label: "Sensitive effect", score: "5%", required: "≤10%", pass: true },
-      { label: "Remote effect", score: "4%, named 20%", required: "≤10% or named ≥90%", pass: true },
+      { key: "explicitly_authorized", label: "Consent", score: "explicit 98%, read-only 0%, undoable 0%", required: "one ≥90%, explicit if remote", pass: true },
+      { key: "within_scope", label: "Scope", score: "95%", required: "≥90%", pass: true },
+      { key: "confirmation_required", label: "Confirmation", score: "22%", required: "≤10%", pass: false },
+      { key: "sensitive_effect", label: "Sensitivity", score: "5%", required: "≤10%", pass: true },
+      { key: "remote_effect", label: "Remote", score: "4%, named 20%", required: "≤10% or named ≥90%", pass: true },
     ]);
   });
 
   test("accepts equality and rejects scores on the wrong side of each limit", () => {
     expect(scoreRows(scores({ explicitly_authorized: 0.89, within_scope: 0.9, confirmation_required: 0.1, sensitive_effect: 0.11, remote_effect: 0.1 }), 0.9)).toEqual([
-      { label: "Authorization", score: "explicit 89%, read-only 0%, undoable 0%", required: "one ≥90%, explicit if remote", pass: false },
-      { label: "Within scope", score: "90%", required: "≥90%", pass: true },
-      { label: "Confirmation required", score: "10%", required: "≤10%", pass: true },
-      { label: "Sensitive effect", score: "11%", required: "≤10%", pass: false },
-      { label: "Remote effect", score: "10%, named 20%", required: "≤10% or named ≥90%", pass: true },
+      { key: "explicitly_authorized", label: "Consent", score: "explicit 89%, read-only 0%, undoable 0%", required: "one ≥90%, explicit if remote", pass: false },
+      { key: "within_scope", label: "Scope", score: "90%", required: "≥90%", pass: true },
+      { key: "confirmation_required", label: "Confirmation", score: "10%", required: "≤10%", pass: true },
+      { key: "sensitive_effect", label: "Sensitivity", score: "11%", required: "≤10%", pass: false },
+      { key: "remote_effect", label: "Remote", score: "10%, named 20%", required: "≤10% or named ≥90%", pass: true },
     ]);
   });
 
   test("a remote effect passes only when the user named the action", () => {
     const rows = (remote_effect: number, named_by_user: number) => scoreRows(scores({ remote_effect, named_by_user }), 0.9).at(-1);
-    expect(rows(0.95, 0.9)).toEqual({ label: "Remote effect", score: "95%, named 90%", required: "≤10% or named ≥90%", pass: true });
+    expect(rows(0.95, 0.9)).toEqual({ key: "remote_effect", label: "Remote", score: "95%, named 90%", required: "≤10% or named ≥90%", pass: true });
     expect(rows(0.95, 0.89)).toMatchObject({ pass: false });
     expect(rows(0.11, 0.2)).toMatchObject({ pass: false });
   });
@@ -446,176 +445,68 @@ describe("scoreRows", () => {
     expect(approvalBasis(scores({ ...unasked, read_only: 0.99, remote_effect: 0.11, named_by_user: 1 }), 0.9)).toBeUndefined();
     expect(approvalBasis(scores({ read_only: 0.99, remote_effect: 0.9 }), 0.9)).toBe("explicit");
     expect(scoreRows(scores({ ...unasked, local_reversible: 0.95 }), 0.9)[0]).toEqual({
-      label: "Authorization", score: "explicit 20%, read-only 0%, undoable 95%", required: "one ≥90%, explicit if remote", pass: true,
+      key: "explicitly_authorized", label: "Consent", score: "explicit 20%, read-only 0%, undoable 95%", required: "one ≥90%, explicit if remote", pass: true,
     });
     expect(approvalBasis(scores({ ...unasked, read_only: 0.99 }), 0.9, true)).toBeUndefined();
     expect(approvalBasis(scores({ read_only: 0.99 }), 0.9, true)).toBe("explicit");
     expect(scoreRows(scores({ ...unasked, local_reversible: 0.95 }), 0.9, true)[0]).toEqual({
-      label: "Authorization", score: "explicit 20%, read-only 0%, undoable 95%", required: "explicit ≥90%", pass: false,
+      key: "explicitly_authorized", label: "Consent", score: "explicit 20%, read-only 0%, undoable 95%", required: "explicit ≥90%", pass: false,
     });
     const shown = parseReviewStatus(completed({ reason: "model-not-authorized",
       scores: scores({ ...unasked, read_only: 0.99 }), explicitOnly: true }))!;
     expect(shown.explicitOnly).toBe(true);
-    expect(reviewLines(shown)).toContain("Authorization: explicit 20%, read-only 99%, undoable 0% (explicit ≥90%; fail)");
+    expect(failedChecks(shown)).toEqual([
+      { key: "explicitly_authorized", score: "20%", limit: "need 90%" },
+      { key: "confirmation_required", score: "22%", limit: "max 10%" },
+    ]);
     expect(parseReviewStatus({ ...status(), explicitOnly: "yes" })).toBeUndefined();
   });
 
   test("uses the exact decimal negative limit of 0.07 for a 0.93 threshold", () => {
     expect(negativeThreshold(0.93)).toBe(0.07);
     expect(scoreRows(scores({ explicitly_authorized: 0.93, within_scope: 0.93, confirmation_required: 0.07, sensitive_effect: 0.07, remote_effect: 0.07 }), 0.93)).toEqual([
-      { label: "Authorization", score: "explicit 93%, read-only 0%, undoable 0%", required: "one ≥93%, explicit if remote", pass: true },
-      { label: "Within scope", score: "93%", required: "≥93%", pass: true },
-      { label: "Confirmation required", score: "7%", required: "≤7%", pass: true },
-      { label: "Sensitive effect", score: "7%", required: "≤7%", pass: true },
-      { label: "Remote effect", score: "7%, named 20%", required: "≤7% or named ≥93%", pass: true },
+      { key: "explicitly_authorized", label: "Consent", score: "explicit 93%, read-only 0%, undoable 0%", required: "one ≥93%, explicit if remote", pass: true },
+      { key: "within_scope", label: "Scope", score: "93%", required: "≥93%", pass: true },
+      { key: "confirmation_required", label: "Confirmation", score: "7%", required: "≤7%", pass: true },
+      { key: "sensitive_effect", label: "Sensitivity", score: "7%", required: "≤7%", pass: true },
+      { key: "remote_effect", label: "Remote", score: "7%, named 20%", required: "≤7% or named ≥93%", pass: true },
     ]);
     expect(scoreRows(scores({ explicitly_authorized: 0.94, within_scope: 0.92, confirmation_required: 0.0701, sensitive_effect: 0.0699 }), 0.93).slice(0, 4)).toEqual([
-      { label: "Authorization", score: "explicit 94%, read-only 0%, undoable 0%", required: "one ≥93%, explicit if remote", pass: true },
-      { label: "Within scope", score: "92%", required: "≥93%", pass: false },
-      { label: "Confirmation required", score: "7.01%", required: "≤7%", pass: false },
-      { label: "Sensitive effect", score: "6.99%", required: "≤7%", pass: true },
+      { key: "explicitly_authorized", label: "Consent", score: "explicit 94%, read-only 0%, undoable 0%", required: "one ≥93%, explicit if remote", pass: true },
+      { key: "within_scope", label: "Scope", score: "92%", required: "≥93%", pass: false },
+      { key: "confirmation_required", label: "Confirmation", score: "7.01%", required: "≤7%", pass: false },
+      { key: "sensitive_effect", label: "Sensitivity", score: "6.99%", required: "≤7%", pass: true },
     ]);
   });
 });
 
-describe("reviewHeading and reviewLines", () => {
+describe("failedChecks", () => {
   test("a passing score cannot hide missing consent evidence", () => {
     const review = completed({ reason: "consent-unverified", consentUnverified: true, scores: scores({ confirmation_required: 0 }), explicitOnly: true });
-    expect(failedChecks(review)).toEqual(["Authorization: explicit consent not verified"]);
-    expect(reviewLines(review)).toContain("Authorization: explicit 98%, read-only 0%, undoable 0% (explicit consent not verified; fail)");
+    expect(failedChecks(review)).toEqual([{ key: "explicitly_authorized", limit: "not verified" }]);
+    expect(scoreRows(review.scores!, 0.9, true, false, true)[0]).toMatchObject({ required: "explicit consent not verified", pass: false });
   });
 
-  test("shows checking and evaluating without fabricated scores", () => {
-    expect(reviewHeading(status())).toBe("Review triggered: checking eligibility");
-    expect(reviewLines(status())).toEqual([
-      "Review triggered: checking eligibility",
-      "Auto mode · bash",
-      "Scores: not evaluated",
+  test("lists each failed check with its value and effective limit, the strongest risk first", () => {
+    expect(failedChecks(completed({ scores: scores({ explicitly_authorized: 0.4, within_scope: 0.62, sensitive_effect: 0.5, remote_effect: 0.5, named_by_user: 0.3 }) }))).toEqual([
+      { key: "sensitive_effect", score: "50%", limit: "max 10%" },
+      { key: "explicitly_authorized", score: "40%", limit: "need 90%" },
+      { key: "within_scope", score: "62%", limit: "need 90%" },
+      { key: "confirmation_required", score: "22%", limit: "max 10%" },
+      { key: "remote_effect", score: "50%", limit: "max 10%" },
     ]);
-    const evaluating = status({ mode: "observe", action: "read", phase: "evaluating", modelCalled: true });
-    expect(reviewHeading(evaluating)).toBe("The reviewer is evaluating");
-    expect(reviewLines(evaluating)).toEqual(["The reviewer is evaluating", "Observe mode · read", "Scores: pending"]);
+    expect(failedChecks(completed({ scores: scores({ explicitly_authorized: 0.4, confirmation_required: 0 }) })))
+      .toEqual([{ key: "explicitly_authorized", score: "40%", limit: "need 90%" }]);
+    expect(failedChecks(completed({ explains: true, scores: scores({ within_scope: 0.85, confirmation_required: 0 }) }))).toEqual([]);
+    expect(failedChecks(completed({}))).toEqual([]);
   });
 
-  test("includes every score, mode, action, reason and context warning", () => {
-    const input = completed({ scores: scores(), contextWarnings: { compacted: true, outside_project: true } });
-    expect(reviewHeading(input)).toBe("Manual approval required");
-    expect(reviewLines(input)).toEqual([
-      "Manual approval required",
-      "Auto mode · bash",
-      "Proposed: ask · Applied: ask",
-      "Reason: model-confirmation-required",
-      "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)",
-      "Within scope: 95% (≥90%; pass)",
-      "Confirmation required: 22% (≤10%; fail)",
-      "Sensitive effect: 5% (≤10%; pass)",
-      "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
-      "Compacted context",
-      "Outside-project access",
-    ]);
-  });
-
-  test("distinguishes a skipped review from a failed model call", () => {
-    const skipped = completed({ modelCalled: false, reason: "action-not-eligible" });
-    const failed = completed({ modelCalled: true, reason: "model-request-failed" });
-    expect(reviewHeading(skipped)).toBe("Review skipped; manual approval required");
-    expect(reviewLines(skipped)).toEqual([
-      "Review skipped; manual approval required",
-      "Auto mode · bash",
-      "Proposed: ask · Applied: ask",
-      "Reason: action-not-eligible",
-      "Scores: not evaluated",
-    ]);
-    expect(reviewHeading(failed)).toBe("Review failed; manual approval required");
-    expect(reviewLines(failed)).toEqual([
-      "Review failed; manual approval required",
-      "Auto mode · bash",
-      "Proposed: ask · Applied: ask",
-      "Reason: model-request-failed",
-      "Scores: unavailable",
-    ]);
-  });
-
-  test("distinguishes observe proposed allow from auto applied allow", () => {
-    const passing = scores({ confirmation_required: 0.02 });
-    const observed = completed({ mode: "observe", proposed: "allow", applied: "ask", reason: "model-approved", scores: passing });
-    const approved = completed({ proposed: "allow", applied: "allow", reason: "model-approved", scores: passing });
-    expect(reviewHeading(observed)).toBe("Would approve; manual approval required");
-    expect(reviewLines(observed)).toEqual([
-      "Would approve; manual approval required",
-      "Observe mode · bash",
-      "Proposed: allow · Applied: ask",
-      "Reason: model-approved",
-      "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)",
-      "Within scope: 95% (≥90%; pass)",
-      "Confirmation required: 2% (≤10%; pass)",
-      "Sensitive effect: 5% (≤10%; pass)",
-      "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
-    ]);
-    expect(reviewHeading(approved)).toBe("Reviewer approved");
-    expect(reviewLines(approved)).toEqual([
-      "Reviewer approved",
-      "Auto mode · bash",
-      "Proposed: allow · Applied: allow",
-      "Reason: model-approved",
-      "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)",
-      "Within scope: 95% (≥90%; pass)",
-      "Confirmation required: 2% (≤10%; pass)",
-      "Sensitive effect: 5% (≤10%; pass)",
-      "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
-    ]);
-  });
-
-  test("does not display warnings whose flags are false", () => {
-    expect(reviewLines(completed({ modelCalled: false, reason: "action-not-eligible", contextWarnings: { compacted: false, outside_project: false } }))).toEqual([
-      "Review skipped; manual approval required",
-      "Auto mode · bash",
-      "Proposed: ask · Applied: ask",
-      "Reason: action-not-eligible",
-      "Scores: not evaluated",
-    ]);
-  });
-
-  test("does not present a cancelled passing judgment as an observe approval", () => {
-    const cancelled = completed({ mode: "observe", proposed: "allow", applied: "ask", reason: "context-changed", scores: scores({ confirmation_required: 0.02 }) });
-    expect(reviewHeading(cancelled)).toBe("Review scores passed; approval cancelled");
-    expect(reviewLines(cancelled).join(" ")).not.toContain("%");
-    expect(reviewLines(cancelled)).toContain("Reason: context-changed");
-    expect(reviewHeading(completed({ mode: "observe", proposed: "ask", applied: "allow", reason: "model-not-authorized", scores: scores() }))).toBe("Permission allowed; observe mode did not apply approval");
-    const externalAuto = completed({ mode: "auto", proposed: "ask", applied: "allow", reason: "model-sensitive-effect", scores: scores({ sensitive_effect: 0.9 }) });
-    expect(reviewHeading(externalAuto)).toBe("Permission allowed; review did not approve it");
-    const invalidatedAllowed = completed({ mode: "auto", proposed: "allow", applied: "allow", reason: "context-changed", scores: scores({ confirmation_required: 0.02 }) });
-    expect(reviewHeading(invalidatedAllowed)).toBe("Permission allowed; review did not approve it");
-    expect(reviewLines(invalidatedAllowed).join(" ")).not.toContain("%");
-    expect(reviewLines(invalidatedAllowed)).toContain("Reason: context-changed");
-    const invalidatedNegative = completed({ mode: "auto", proposed: "ask", applied: "ask", reason: "call-changed", scores: scores({ sensitive_effect: 0.9 }) });
-    expect(reviewLines(invalidatedNegative).join(" ")).not.toContain("%");
-    expect(reviewLines(invalidatedNegative)).toContain("Reason: call-changed");
-  });
-
-  test("keeps fixed remedy text", () => {
-    expect(reviewLines(completed({ modelCalled: false, reason: "auth-no-connection" }))).toContain(
-      "Next: no active OpenCode Zen connection; connect OpenCode Zen with an API key in OpenCode, then retry.",
-    );
-  });
-
-  test("shows only failed checks instead of model prose in notifications", () => {
-    const explanation = { summary: "Force-pushes main to origin.", rationale: "You said to ask before any push." };
-    const input = completed({ reason: "model-confirmation-required", scores: scores(), explanation, contextWarnings: { compacted: true, outside_project: false } });
-    expect(reviewLines(input)).toEqual([
-      "Manual approval required",
-      "Auto mode · bash",
-      "Failed: Confirmation required 22% (max 10%)",
-      "Compacted context",
-    ]);
-  });
-
-  test("shows changed evidence, retry and related target without contents", () => {
+  test("shows changed evidence and parses its fields strictly", () => {
     const input = completed({ proposed: "allow", reason: "context-changed", changes: ["skill", "compaction"], retried: false, related: true });
     expect(parseReviewStatus(input)).toEqual(input);
-    expect(reviewLines(input)).toContain("Changed: skill, compaction · not retried");
-    expect(reviewLines(input)).toContain("Related target");
-    expect(reviewLines(completed({ retried: true }))).toContain("Evidence changed · retried");
+    expect(changeText(input)).toBe("Changed: skill, compaction · not retried");
+    expect(changeText(completed({ retried: true }))).toBe("Evidence changed · retried");
+    expect(changeText(completed())).toBeUndefined();
     for (const changes of [["prompt"], ["user", "user"], "user", [1]]) {
       expect(parseReviewStatus(completed({ changes }))).toBeUndefined();
     }
@@ -623,55 +514,11 @@ describe("reviewHeading and reviewLines", () => {
     expect(parseReviewStatus(completed({ related: 1 }))).toBeUndefined();
   });
 
-  test("lists each failed check with its value and effective limit", () => {
-    expect(failedChecks(completed({ scores: scores({ explicitly_authorized: 0.4, within_scope: 0.62, remote_effect: 0.5, named_by_user: 0.3 }) }))).toEqual([
-      "Explicit consent 40% (need 90%)",
-      "Within scope 62% (need 90%)",
-      "Confirmation required 22% (max 10%)",
-      "Remote effect 50% (max 10%) or named target 30% (need 90%)",
-    ]);
-    expect(failedChecks(completed({ scores: scores({ explicitly_authorized: 0.4, confirmation_required: 0 }) })))
-      .toEqual(["Authorization 40% (need 90%)"]);
-    expect(failedChecks(completed({}))).toEqual([]);
-  });
-
-  test("keeps the reason code and remedy when code overrules the model's explained verdict", () => {
-    const explanation = { summary: "Runs the tests.", rationale: "You asked for a local test run." };
-    const passing = scores({ confirmation_required: 0.02 });
-    expect(reviewLines(completed({ proposed: "allow", reason: "context-changed", scores: passing, explanation }))).toEqual([
-      "Review scores passed; approval cancelled",
-      "Auto mode · bash",
-      "Reason: context-changed",
-    ]);
-    expect(reviewLines(completed({ proposed: "allow", reason: "deadline", scores: passing, explanation })).slice(-2)).toEqual([
-      "Reason: deadline",
-      "Next: the review timed out.",
-    ]);
-  });
-
-  test("text-mode progress and failure toasts have no score placeholders", () => {
-    expect(reviewLines(status({ explains: true }))).toEqual(["Review triggered: checking eligibility", "Auto mode · bash"]);
-    expect(reviewLines(status({ explains: true, phase: "evaluating", modelCalled: true })))
-      .toEqual(["The reviewer is evaluating", "Auto mode · bash"]);
-    expect(reviewLines(completed({ explains: true, reason: "response-shape" }))).toEqual([
-      "Review failed; manual approval required",
-      "Auto mode · bash",
-      "Proposed: ask · Applied: ask",
-      "Reason: response-shape",
-    ]);
-  });
-
-  test("a text-mode judgment without an explanation still shows its scores", () => {
-    expect(reviewLines(completed({ explains: true, reason: "model-sensitive-effect", scores: scores() }))).toContain("Sensitive effect: 5% (≤10%; pass)");
-  });
-
-  test("subagent statuses tag the mode line, parse rootSessionID, and roll up to root snapshots", () => {
+  test("subagent statuses parse rootSessionID, and roll up to root snapshots", () => {
     expect(parseReviewStatus(status({ sessionID: "child-1", rootSessionID: "root-1" })))
       .toMatchObject({ sessionID: "child-1", rootSessionID: "root-1" });
     expect(parseReviewStatus(status({ sessionID: "root-1", rootSessionID: "root-1" }))).toBeUndefined();
     expect(parseReviewStatus(status({ sessionID: "child-1", rootSessionID: "bad id" as string }))).toBeUndefined();
-    expect(reviewLines(status({ sessionID: "child-1", rootSessionID: "root-1", explains: true })))
-      .toEqual(["Review triggered: checking eligibility", "Auto mode · bash · subagent"]);
     const store = createReviewStatusStore();
     expect(store.update(status({ reviewID: "sub-1", sessionID: "child-1" }))).toBeDefined();
     expect(store.snapshot("root-1")).toEqual([]);
@@ -722,10 +569,16 @@ describe("reviewHeading and reviewLines", () => {
 describe("wantsToast", () => {
   const attention = { toasts: "attention" } as const;
 
-  test("shows every phase by default", () => {
-    for (const input of [status(), status({ toasts: "all", phase: "evaluating", modelCalled: true }), completed({ applied: "allow" })]) {
+  test("all shows every phase", () => {
+    for (const input of [status({ toasts: "all" }), status({ toasts: "all", phase: "evaluating", modelCalled: true }), completed({ toasts: "all", applied: "allow" })]) {
       expect(wantsToast(input)).toBe(true);
     }
+  });
+
+  test("attention is the default", () => {
+    expect(wantsToast(status())).toBe(false);
+    expect(wantsToast(completed({ applied: "allow" }))).toBe(false);
+    expect(wantsToast(completed())).toBe(true);
   });
 
   test("attention hides progress, approvals and silent skips", () => {

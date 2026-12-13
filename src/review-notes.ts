@@ -25,6 +25,12 @@ const REASON_GUIDANCE: Readonly<Record<string, string>> = {
 export const guidanceFor = (reason: string): string | undefined =>
   Object.prototype.hasOwnProperty.call(REASON_GUIDANCE, reason) ? REASON_GUIDANCE[reason] : undefined;
 
+/** The action part of a reason's guidance as a sentence, or undefined when there is nothing to do. */
+export function nextStep(reason: string): string | undefined {
+  const step = guidanceFor(reason)?.split("; ")[1];
+  return step && `${step[0]!.toUpperCase()}${step.slice(1)}`;
+}
+
 /** A separate line, so it never hides the review note's reason. */
 export const LOG_UNAVAILABLE_NOTE = "secret-guard log: unavailable";
 

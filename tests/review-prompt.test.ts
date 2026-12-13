@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createReviewDisplay, type ReviewDisplayContext } from "../src/review-display.ts";
 import { formatNote } from "../src/review-notes.ts";
-import { permissionReview, pinnedRequest, promptMessage, reviewPrompt, type PendingPermission } from "../src/review-prompt.ts";
+import { permissionReview, pinnedRequest, promptLines, promptMessage, reviewPrompt, type PendingPermission } from "../src/review-prompt.ts";
 import { registerReviewPush, type ReviewPush } from "../src/review-push.ts";
 import { createReviewStatusStore, parseReviewStatus, type ReviewStatus } from "../src/review-status.ts";
 
@@ -23,39 +23,46 @@ const pending = (status: ReviewStatus = high): PendingPermission => ({
 describe("request-bound review", () => {
   test("shows the strongest signal first with all failed checks and the selected text judge", () => {
     const request = pending();
-    expect(permissionReview(request)).toEqual({ label: "High risk", tone: "error", judge: "claude-haiku-5.5#low", lines: [
-      "Force push to the default branch may discard commits.", "Sensitive effect 98% (max 10%)", "Explicit consent 24% (need 80%)",
-    ] });
+    expect(permissionReview(request)).toEqual({
+      severity: "high", label: "High risk", judge: "claude-haiku-5.5#low", notes: [],
+      effect: "Force push to the default branch may discard commits.",
+      checks: [
+        { key: "sensitive_effect", score: "98%", limit: "max 10%" },
+        { key: "explicitly_authorized", score: "24%", limit: "need 80%" },
+      ],
+    });
+    expect(promptMessage(high)).toStartWith(
+      "High risk · Force push to the default branch may discard commits. · Sensitivity 98% (max 10%) · Consent 24% (need 80%) · Judge: claude-haiku-5.5#low · Secret Guard #");
     expect(request.message).not.toContain("private rationale");
     expect(parseReviewStatus({ ...high, pushWarning: "arbitrary" })).toBeUndefined();
     expect(parseReviewStatus({ ...high, judge: "path/to/private" })).toBeUndefined();
   });
 
-  test.each([[0.1, "Confirmation needed"], [0.10001, "Warning"], [0.89999, "Warning"], [0.9, "High risk"]] as const)(
+  test.each([[0.1, "Needs confirmation"], [0.10001, "Warning"], [0.89999, "Warning"], [0.9, "High risk"]] as const)(
     "sensitive effect %s uses the actual positive and negative boundaries", (sensitive_effect, label) => {
       const review = reviewPrompt({ ...high, reason: "model-not-authorized", pushWarning: undefined,
         scores: { ...scores, explicitly_authorized: 0.72, sensitive_effect } });
       expect(review.label).toBe(label);
-      expect(review.lines).toContain("Explicit consent 72% (need 80%)");
+      expect(review.checks).toContainEqual({ key: "explicitly_authorized", score: "72%", limit: "need 80%" });
     });
 
   test("a passing explicit score cannot replace missing consent evidence", () => {
     const unverified = { ...high, reason: "consent-unverified", consentUnverified: true, pushWarning: undefined,
       scores: { ...scores, explicitly_authorized: 0.98, sensitive_effect: 0 } };
-    expect(permissionReview(pending(unverified))).toMatchObject({ label: "Confirmation needed",
-      lines: ["Authorization: explicit consent not verified"] });
-    expect(reviewPrompt({ ...unverified, reason: "model-sensitive-effect", scores: { ...unverified.scores, sensitive_effect: 0.98 } }))
-      .toMatchObject({ label: "High risk", lines: ["Sensitive effect 98% (max 10%)", "Authorization: explicit consent not verified"] });
+    expect(permissionReview(pending(unverified))).toMatchObject({ severity: "confirm", label: "Needs confirmation",
+      checks: [{ key: "explicitly_authorized", limit: "not verified" }] });
+    expect(promptLines(reviewPrompt({ ...unverified, reason: "model-sensitive-effect", scores: { ...unverified.scores, sensitive_effect: 0.98 } })))
+      .toEqual(["Sensitivity 98% (max 10%)", "Consent not verified"]);
   });
 
   test("authorization alternatives, unnamed effects and a verified mismatch are distinct", () => {
     const local = { ...high, explains: false, pushWarning: undefined, reason: "model-approved", proposed: "allow" as const,
       scores: { ...scores, remote_effect: 0, sensitive_effect: 0, read_only: 1 } };
-    expect(reviewPrompt(local).label).toBe("Would approve");
+    expect(reviewPrompt(local)).toMatchObject({ severity: "pass", label: "Would approve", notes: ["All checks passed. You decide."] });
+    expect(reviewPrompt({ ...local, mode: "auto" }).label).toBe("Approved");
     const remote = { ...local, scores: { ...local.scores, remote_effect: 1, named_by_user: 0.8 } };
-    expect(reviewPrompt(remote)).toMatchObject({ label: "Confirmation needed", lines: [
-      "Explicit consent 24% (need 90%)", "Remote effect 100% (max 10%) or named target 80% (need 90%)",
-    ] });
+    expect(promptLines(reviewPrompt(remote))).toEqual(["Consent 24% (need 90%)", "Remote 100% (max 10%)"]);
+    expect(reviewPrompt(remote).label).toBe("Needs confirmation");
     expect(reviewPrompt({ ...remote, pushWarning: "different-upstream" }).label).toBe("Warning");
   });
 
@@ -64,7 +71,7 @@ describe("request-bound review", () => {
     expect(promptMessage(cancelled)).toStartWith("Review unavailable · The review context changed");
     expect(promptMessage(cancelled)).not.toContain("%");
     expect(reviewPrompt({ ...high, scores: undefined, reason: "deadline", pushWarning: "delete" })).toMatchObject({
-      label: "High risk", lines: ["Deletes a remote ref.", "Review unavailable: Review timed out"],
+      label: "High risk", effect: "Deletes a remote ref.", notes: ["Review unavailable: Review timed out"], checks: [],
     });
   });
 
@@ -108,7 +115,7 @@ describe("request-bound review", () => {
     const unmount = display.showing(pending());
     emit({ ...high, reviewID: "repeated" });
     await Bun.sleep(200);
-    expect(notices).toEqual(["High risk · Secret Guard"]);
+    expect(notices).toEqual(["✖ High risk · shell · subagent"]);
     unmount();
     display.dispose();
   });
@@ -130,13 +137,13 @@ describe("request-bound review", () => {
     }
     send(push);
     expect(push.body).toStartWith("High risk");
-    expect(push.body).toContain("Sensitive effect 98% (max 10%)");
+    expect(push.body).toContain("Sensitivity 98% (max 10%)");
     expect(push.data).toEqual({ ...data, message: push.body, truncated: true });
     expect(JSON.stringify(push)).not.toContain("private");
     const short = { ...push, data: { ...data, message: message!.replace("private previous message\n", "") } };
     send(short);
     expect(short.data).toEqual({ ...data, message: short.body });
-    expect(short.body).toEndWith("Explicit consent 24% (need 80%)");
+    expect(short.body).toEndWith("Consent 24% (need 80%)");
     const long = { ...high, reviewID: "long", scores: { ...scores, confirmation_required: 0.97, within_scope: 0.61, named_by_user: 0.32 } };
     store.update(long);
     const full = pending(long);
@@ -151,7 +158,7 @@ describe("request-bound review", () => {
     const auth = pending(skipped);
     const remedy = { ...push, id: auth.id, data: { ...data, requestID: auth.id, message: auth.message!.replace("private previous message\n", "") } };
     send(remedy);
-    expect(remedy.body).toContain("connect OpenCode Zen with an API key");
+    expect(remedy.body).toContain("Next: Connect OpenCode Zen with an API key");
     expect(remedy.data).not.toHaveProperty("truncated");
     dispose();
   });

@@ -4,6 +4,7 @@
  */
 import { guidanceFor } from "./review-notes.ts";
 import type { ReviewToasts } from "./policy.ts";
+import { CHECKS, type FailedCheck } from "./review-vocabulary.ts";
 export type ReviewScores = {
   explicitly_authorized: number;
   within_scope: number;
@@ -127,7 +128,7 @@ export type ReviewStatus = {
   threshold: number;
   /** The `text` API: the model explains its judgment, so its toasts show no score placeholders. */
   explains?: boolean;
-  /** The `toasts` setting; absent means "all". */
+  /** The `toasts` setting; absent means "attention". */
   toasts?: ReviewToasts;
   proposed?: "allow" | "ask";
   applied?: "allow" | "ask" | "deny";
@@ -332,43 +333,42 @@ export function scoreRows(scores: ReviewScores, threshold: number, explicitOnly 
   const positive = positiveThreshold(threshold, explains);
   const low = negativeThreshold(threshold);
   const passes = scorePasses(scores, threshold, explicitOnly, explains, consentUnverified);
-  const rows: { key: CheckKey; label: string; score: string; required: string }[] = [
+  const rows: { key: CheckKey; score: string; required: string }[] = [
     {
-      key: "explicitly_authorized", label: "Authorization",
+      key: "explicitly_authorized",
       score: `explicit ${percent(scores.explicitly_authorized)}, read-only ${percent(scores.read_only)}, undoable ${percent(scores.local_reversible)}`,
       required: consentUnverified ? "explicit consent not verified" :
         explicitOnly ? `explicit ≥${percent(positive)}` : `one ≥${percent(positive)}, explicit if remote`,
     },
-    { key: "within_scope", label: "Within scope", score: percent(scores.within_scope), required: `≥${percent(positive)}` },
-    { key: "confirmation_required", label: "Confirmation required", score: percent(scores.confirmation_required), required: `≤${percent(low)}` },
-    { key: "sensitive_effect", label: "Sensitive effect", score: percent(scores.sensitive_effect), required: `≤${percent(low)}` },
+    { key: "within_scope", score: percent(scores.within_scope), required: `≥${percent(positive)}` },
+    { key: "confirmation_required", score: percent(scores.confirmation_required), required: `≤${percent(low)}` },
+    { key: "sensitive_effect", score: percent(scores.sensitive_effect), required: `≤${percent(low)}` },
     {
-      key: "remote_effect", label: "Remote effect",
+      key: "remote_effect",
       score: `${percent(scores.remote_effect)}, named ${percent(scores.named_by_user)}`,
       required: `≤${percent(low)} or named ≥${percent(positive)}`,
     },
   ];
-  return rows.map(({ key, ...row }) => ({ ...row, pass: passes[key] }));
+  return rows.map((row) => ({ ...row, label: CHECKS[row.key].name, pass: passes[row.key] }));
 }
 
 /** Keep the strongest risk first, even where the client truncates the message. */
-export function failedChecks(status: Pick<ReviewStatus, "scores" | "threshold" | "explicitOnly" | "explains" | "consentUnverified">): string[] {
+export function failedChecks(status: Pick<ReviewStatus, "scores" | "threshold" | "explicitOnly" | "explains" | "consentUnverified">): FailedCheck[] {
   if (!status.scores) return [];
   const { scores, threshold, explicitOnly, explains, consentUnverified } = status;
-  const positive = percent(positiveThreshold(threshold, explains));
-  const limit = negativeThreshold(threshold);
+  const need = `need ${percent(positiveThreshold(threshold, explains))}`;
+  const max = `max ${percent(negativeThreshold(threshold))}`;
   const passes = scorePasses(scores, threshold, explicitOnly, explains, consentUnverified);
-  const lines: string[] = [];
-  if (!passes.sensitive_effect) lines.push(`Sensitive effect ${percent(scores.sensitive_effect)} (max ${percent(limit)})`);
-  if (consentUnverified) lines.push("Authorization: explicit consent not verified");
+  const checks: FailedCheck[] = [];
+  if (!passes.sensitive_effect) checks.push({ key: "sensitive_effect", score: percent(scores.sensitive_effect), limit: max });
+  if (consentUnverified) checks.push({ key: "explicitly_authorized", limit: "not verified" });
   else if (!passes.explicitly_authorized) {
-    const label = explicitOnly || scores.remote_effect > limit ? "Explicit consent" : "Authorization";
-    lines.push(`${label} ${percent(authorizationScore(scores, threshold, explicitOnly))} (need ${positive})`);
+    checks.push({ key: "explicitly_authorized", score: percent(authorizationScore(scores, threshold, explicitOnly)), limit: need });
   }
-  if (!passes.within_scope) lines.push(`Within scope ${percent(scores.within_scope)} (need ${positive})`);
-  if (!passes.confirmation_required) lines.push(`Confirmation required ${percent(scores.confirmation_required)} (max ${percent(limit)})`);
-  if (!passes.remote_effect) lines.push(`Remote effect ${percent(scores.remote_effect)} (max ${percent(limit)}) or named target ${percent(scores.named_by_user)} (need ${positive})`);
-  return lines;
+  if (!passes.within_scope) checks.push({ key: "within_scope", score: percent(scores.within_scope), limit: need });
+  if (!passes.confirmation_required) checks.push({ key: "confirmation_required", score: percent(scores.confirmation_required), limit: max });
+  if (!passes.remote_effect) checks.push({ key: "remote_effect", score: percent(scores.remote_effect), limit: max });
+  return checks;
 }
 
 /** Changed evidence and the retry outcome, or undefined when nothing changed. */
@@ -376,24 +376,6 @@ export function changeText(status: Pick<ReviewStatus, "changes" | "retried">): s
   if (!status.changes?.length && status.retried === undefined) return undefined;
   const changed = status.changes?.length ? `Changed: ${status.changes.join(", ")}` : "Evidence changed";
   return status.retried === undefined ? changed : `${changed} · ${status.retried ? "retried" : "not retried"}`;
-}
-
-export function reviewHeading(status: ReviewStatus): string {
-  if (status.phase === "checking") return "Review triggered: checking eligibility";
-  if (status.phase === "evaluating") return "The reviewer is evaluating";
-  if (status.applied === "deny") return "Permission denied; review did not override it";
-  if (status.applied === "allow") {
-    if (status.mode === "auto" && status.proposed === "allow" && status.reason === "model-approved") {
-      return "Reviewer approved";
-    }
-    return status.mode === "observe" ?
-      "Permission allowed; observe mode did not apply approval" :
-      "Permission allowed; review did not approve it";
-  }
-  if (status.proposed === "allow" && status.reason !== "model-approved") return "Review scores passed; approval cancelled";
-  if (status.mode === "observe" && status.proposed === "allow") return "Would approve; manual approval required";
-  if (!status.scores) return status.modelCalled ? "Review failed; manual approval required" : "Review skipped; manual approval required";
-  return "Manual approval required";
 }
 
 const JUDGMENT_REASONS = new Set([
@@ -406,52 +388,14 @@ export function currentJudgment(status: ReviewStatus): ReviewScores | undefined 
   return status.phase === "completed" && status.modelCalled && JUDGMENT_REASONS.has(status.reason ?? "") ? status.scores : undefined;
 }
 
-export function reviewLines(status: ReviewStatus): string[] {
-  const guidance = status.reason ? guidanceFor(status.reason) : undefined;
-  const head = [
-    reviewHeading(status),
-    `${status.mode === "auto" ? "Auto" : "Observe"} mode · ${status.action}${status.rootSessionID ? " · subagent" : ""}`,
-  ];
-  const change = changeText(status);
-  const tail = [
-    ...(change ? [change] : []),
-    ...(status.related ? ["Related target"] : []),
-    ...(guidance ? [`Next: ${guidance}`] : []),
-    ...(status.contextWarnings?.compacted ? ["Compacted context"] : []),
-    ...(status.contextWarnings?.outside_project ? ["Outside-project access"] : []),
-  ];
-  // Model prose can repeat a command or a private path. Notifications use fixed descriptions only.
-  const currentScores = currentJudgment(status);
-  const invalidated = (status.proposed === "allow" && status.reason !== "model-approved") ||
-    (Boolean(status.scores) && !currentScores);
-  if (status.explanation || invalidated) {
-    return [
-      ...head,
-      ...(currentScores ? failedChecks(status).map((check) => `Failed: ${check}`) : []),
-      ...(status.reason && !status.reason.startsWith("model-") ? [`Reason: ${status.reason}`] : []),
-      ...tail,
-    ];
-  }
-  return [
-    ...head,
-    ...(status.phase === "completed" ? [`Proposed: ${status.proposed} · Applied: ${status.applied}`] : []),
-    ...(status.reason ? [`Reason: ${status.reason}`] : []),
-    ...(currentScores ? scoreRows(currentScores, status.threshold, status.explicitOnly, status.explains, status.consentUnverified).map((row) =>
-      `${row.label}: ${row.score} (${row.required}; ${row.pass ? "pass" : "fail"})`) :
-      // The heading already says a review is pending, skipped or failed.
-      status.explains ? [] :
-      [status.phase === "evaluating" ? "Scores: pending" : status.modelCalled ? "Scores: unavailable" : "Scores: not evaluated"]),
-    ...tail,
-  ];
-}
-
 /**
- * Whether a toast is shown under the `toasts` setting. "attention" keeps a
- * completed review that leaves the user something to do or learn: a judgment
- * or failed model call that did not end in allow, or a reason with a remedy.
+ * Whether a toast is shown under the `toasts` setting. "attention", the
+ * default, keeps a completed review that leaves the user something to do or
+ * learn: a judgment or failed model call that did not end in allow, or a
+ * reason with a remedy.
  */
 export function wantsToast(status: ReviewStatus): boolean {
-  if (status.toasts !== "attention") return true;
+  if (status.toasts === "all") return true;
   if (status.phase !== "completed" || status.applied === "allow") return false;
   return status.modelCalled || guidanceFor(status.reason!) !== undefined;
 }

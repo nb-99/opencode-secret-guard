@@ -1,5 +1,5 @@
-import { matchesReview, reviewPrompt, type PendingPermission } from "./review-prompt.ts";
-import { guidanceFor } from "./review-notes.ts";
+import { matchesReview, promptLines, reviewPrompt, type PendingPermission } from "./review-prompt.ts";
+import { nextStep } from "./review-notes.ts";
 import type { ReviewStatus } from "./review-status.ts";
 
 interface PushEvent {
@@ -26,13 +26,14 @@ export function registerReviewPush(push: ReviewPush | undefined, match: (predica
       const request = { id: requestID, sessionID: replySessionID, action, source, message };
       const status = match((item) => item.applied === "ask" && matchesReview(request, item));
       if (!status) return;
-      const { label, lines } = reviewPrompt(status);
-      const guidance = guidanceFor(status.reason ?? "");
-      if (guidance) lines.push(`Next: ${guidance}`);
+      const review = reviewPrompt(status);
+      const lines = promptLines(review);
+      const next = nextStep(status.reason ?? "");
+      if (next) lines.push(`Next: ${next}`);
       // Phones render known types from data, with body as fallback. Keep the native reply and clear lifecycle.
       // Never cut a number or its limit in half. If a check or a separate note is missing,
       // the phone must fetch the full request before offering an approval (push spec v1).
-      let compact: string = label;
+      let compact: string = review.label;
       let truncated = message.split("\n").length > 2;
       for (const line of lines) {
         const next = `${compact} · ${line}`;

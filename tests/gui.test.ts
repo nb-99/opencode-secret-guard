@@ -206,65 +206,61 @@ describe("GUI plugin entry", () => {
 });
 
 describe("ComposerPill pending reviews", () => {
+  const icon = (key: string) => key;
+
   test("shows colored pill and expandable rows for a single high-risk request", () => {
     const highRisk = status();
     const request = reviewedPermission(highRisk);
     const session = makeSession({ permissions: { "session-1": [request] } });
     const opened: GuiSession[] = [];
 
-    const view = composerPillView(session, (s) => opened.push(s));
+    const view = composerPillView(session, { openHistory: (s) => opened.push(s), icon });
     expect(view).toBeDefined();
     expect(view!.label).toBe("High risk · bash");
     expect(view!.tone).toBe("danger");
-    expect(view!.icon).toBe("warning");
-    expect(view!.title).toBe("High risk · bash (claude-haiku-5.5#low)");
-    expect(view!.rows?.map((r) => r.label)).toEqual([
-      "Sensitive effect 98% (max 10%)",
-      "Authorization 24% (need 80%)",
-      "Judge",
-      "Open review history",
+    expect(view!.icon).toBe("severity-high");
+    expect(view!.title).toBe("Guard · High risk · bash");
+    expect(view!.rows?.map(({ id, label, icon, tone, detail }) => ({ id, label, icon, tone, detail }))).toEqual([
+      { id: "check-sensitive_effect", label: "May affect sensitive data or systems.", icon: "fail-high", tone: "danger", detail: "98% · max 10%" },
+      { id: "check-explicitly_authorized", label: "You did not clearly ask for this.", icon: "fail-high", tone: "danger", detail: "24% · need 80%" },
+      { id: "judge", label: "Judge", icon: undefined, tone: undefined, detail: "claude-haiku-5.5#low" },
+      { id: "open-history", label: "Open review history", icon: "guard", tone: undefined, detail: undefined },
     ]);
-    expect(view!.rows?.find((r) => r.id === "judge")?.detail).toBe("claude-haiku-5.5#low");
     view!.rows?.find((r) => r.id === "open-history")?.run?.();
     expect(opened).toEqual([session]);
   });
 
-  test("maps warning, info, and success review tones accurately", () => {
-    const cases: [ReviewStatus, string, ComposerPillView["tone"], string][] = [
+  test("falls back to an app icon when the host registered none", () => {
+    const session = makeSession({ permissions: { "session-1": [reviewedPermission(status())] } });
+    expect(composerPillView(session)?.icon).toBe("shield-lock");
+  });
+
+  test("maps each severity to its label, tone and icon", () => {
+    const cases: [ReviewStatus, string, ComposerPillView["tone"], string, string][] = [
       [
         status({ reviewID: "rev-warn", reason: "model-not-authorized", scores: SCORES_CONFIRM, judge: "gpt-6-luna#low" }),
-        "Confirmation needed · bash",
-        "warning",
-        "warning",
+        "Needs confirmation · bash", "warning", "severity-confirm", "You did not clearly ask for this.",
       ],
       [
         status({ reviewID: "rev-info", modelCalled: false, reason: "deadline", scores: undefined, judge: undefined }),
-        "Review unavailable · bash",
-        undefined,
-        "info",
+        "Review unavailable · bash", undefined, "severity-unavailable", "Review timed out",
       ],
       [
         status({
-          reviewID: "rev-pass",
-          mode: "observe",
-          proposed: "allow",
-          applied: "ask",
-          reason: "model-approved",
-          scores: SCORES_PASS,
-          judge: "gpt-6-luna#low",
+          reviewID: "rev-pass", mode: "observe", proposed: "allow", applied: "ask", reason: "model-approved",
+          scores: SCORES_PASS, judge: "gpt-6-luna#low",
         }),
-        "Would approve · bash",
-        "success",
-        "circle-check",
+        "Would approve · bash", "success", "severity-pass", "All checks passed. You decide.",
       ],
     ];
 
-    for (const [reviewStatus, expectedLabel, expectedTone, expectedIcon] of cases) {
+    for (const [reviewStatus, expectedLabel, expectedTone, expectedIcon, firstRow] of cases) {
       const session = makeSession({ permissions: { "session-1": [reviewedPermission(reviewStatus)] } });
-      const view = composerPillView(session);
+      const view = composerPillView(session, { icon });
       expect(view?.label).toBe(expectedLabel);
       expect(view?.tone).toBe(expectedTone);
       expect(view?.icon).toBe(expectedIcon);
+      expect(view?.rows?.[0]?.label).toBe(firstRow);
     }
   });
 
@@ -278,6 +274,16 @@ describe("ComposerPill pending reviews", () => {
       },
     });
     expect(composerPillView(session)).toBeUndefined();
+  });
+
+  test("says a review is running while nothing is pending", () => {
+    const session = makeSession();
+    const evaluating = status({ phase: "evaluating", proposed: undefined, applied: undefined, reason: undefined, scores: undefined });
+    expect(composerPillView(session, { icon, latest: () => evaluating })).toMatchObject({
+      label: "Reviewing bash…", icon: "severity-reviewing",
+      rows: [{ id: "reviewing", label: "The reviewer is evaluating this request" }],
+    });
+    expect(composerPillView(session, { icon, latest: () => status() })).toBeUndefined();
   });
 
   test("includes subagent and grandchild pending permissions from the session tree", () => {
@@ -316,18 +322,17 @@ describe("ComposerPill pending reviews", () => {
       },
     });
 
-    const view = composerPillView(session);
+    const view = composerPillView(session, { icon });
     expect(view).toBeDefined();
-    expect(view!.label).toBe("2 pending reviews");
+    expect(view!.label).toBe("2 pending · strongest High risk");
     expect(view!.tone).toBe("danger");
-    expect(view!.icon).toBe("warning");
+    expect(view!.icon).toBe("severity-high");
+    expect(view!.title).toBe("Guard · 2 requests pending; details appear when one request is active");
     expect(view!.rows).toEqual([
-      { id: "request-perm-rev-1", label: "bash · Confirmation needed", icon: "warning", tone: "warning", detail: "gpt-6-luna#low" },
-      { id: "request-perm-rev-2", label: "git · High risk", icon: "warning", tone: "danger", detail: "subagent" },
+      { id: "request-perm-rev-1", label: "bash · Needs confirmation", icon: "severity-confirm", tone: "warning" },
+      { id: "request-perm-rev-2", label: "git · High risk", icon: "severity-high", tone: "danger", detail: "subagent" },
     ]);
-    for (const row of view!.rows ?? []) {
-      expect(row.label).not.toContain("%");
-    }
+    expect(JSON.stringify(view)).not.toContain("%");
   });
 
   test("treats one reviewed and one unreviewed pending request as ambiguous", () => {
@@ -336,9 +341,9 @@ describe("ComposerPill pending reviews", () => {
     const session = makeSession({ permissions: { "session-1": [unreviewed, reviewed] } });
 
     const view = composerPillView(session);
-    expect(view?.label).toBe("1 of 2 pending reviewed");
+    expect(view?.label).toBe("1 of 2 pending reviewed · strongest High risk");
     expect(view?.tone).toBe("danger");
-    expect(view?.rows?.every((row) => !row.label.includes("%"))).toBe(true);
+    expect(JSON.stringify(view)).not.toContain("%");
   });
 });
 
@@ -353,6 +358,11 @@ describe("setupGui fake host integration", () => {
     };
     const summaries = createReviewSummaryStore();
     const done = status({ reviewID: "rev-done", explanation: { summary: "Updates a remote ref.", rationale: "The change may discard commits." } });
+    const earlier = status({
+      reviewID: "rev-earlier", startedAt: 500, proposed: "allow", applied: "allow", reason: "model-approved", scores: SCORES_PASS,
+      explanation: { summary: "Reads a file.", rationale: "The user asked for it." },
+    });
+    summaries.add(earlier);
     const summary = summaries.add(done)!;
     const active = status({
       reviewID: "rev-live",
@@ -366,7 +376,7 @@ describe("setupGui fake host integration", () => {
     let snapshotCalls = 0;
     const snapshot = mock(async (_input: { sessionID: string }) => {
       snapshotCalls++;
-      return { reviews: [active, done], summary };
+      return { reviews: [active, done, earlier], summary };
     });
     const session = makeSession({
       permissions: { "session-1": [reviewedPermission(done)] },
@@ -400,7 +410,7 @@ describe("setupGui fake host integration", () => {
 
     const cleanup = setupGui(ctx, modules);
     expect(added.get(tokens.ComposerPill)).toHaveLength(1);
-    expect(added.get(tokens.Style)).toHaveLength(1);
+    expect(added.get(tokens.Style)).toHaveLength(3);
     expect(added.get(tokens.Panel)).toHaveLength(1);
     expect(added.get(tokens.MenuItem)).toHaveLength(1);
     expect(added.get(tokens.Command)).toHaveLength(1);
@@ -431,15 +441,18 @@ describe("setupGui fake host integration", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(snapshotCalls).toBe(1);
     const text = collectText(rendered).join("\n");
-    expect(text).toContain("Session summary");
-    expect(text).toContain("High risk");
-    expect(text).toContain("Judge: claude-haiku-5.5#low");
-    expect(text).toContain("Sensitive effect 98% (max 10%)");
-    expect(text).toContain("Judge's explanation: Updates a remote ref. The change may discard commits.");
-    expect(text).toContain("In progress (evaluating)");
+    expect(text).toContain("Guard\nauto\n≥80% · ≤10%");
+    expect(text).toContain("Awaiting you\nHigh risk\nbash");
+    expect(text).toContain("May affect sensitive data or systems.\n98%\nmax 10%");
+    expect(text).toContain("Judge claude-haiku-5.5#low");
+    expect(text).toContain("This session\n2\nreviews\n1 approved\n1 manual");
+    expect(text).toContain("Checks · pass rate over 2 scored\nConsent\n1/2");
+    expect(text).toContain("Recent\nReviewing\nbash\nApproved\nbash");
+    expect(text).toContain("Judge's explanation · claude-haiku-5.5#low\nReads a file. The user asked for it.");
+    expect(text).not.toContain("Updates a remote ref.");
 
-    // Clicking Refresh re-fetches the snapshot.
-    const refreshButton = findNode(rendered, (node) => node.component === "button" && node.props["data-slot"] === "refresh");
+    // Clicking Refresh re-fetches the snapshot; without the host's UI kit it is a plain button.
+    const refreshButton = findNode(rendered, (node) => node.component === "button");
     expect(refreshButton).toBeDefined();
     (refreshButton!.props.onClick as () => void)();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -460,7 +473,7 @@ describe("setupGui fake host integration", () => {
 
     cleanup();
     fakeSolid.cleanup();
-    expect(disposed).toHaveLength(5);
+    expect(disposed).toHaveLength(7);
   });
 
   test("partial host without Solid registers only ComposerPill without throwing", () => {

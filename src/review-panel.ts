@@ -1,18 +1,21 @@
 import type { ColorInput } from "@opentui/core";
 import { createComponent, createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { Dynamic } from "@opentui/solid";
+import { mixHue, tint, type ThemeColor } from "./review-colors.ts";
 import type { ReviewAvailability, ReviewStatus } from "./review-status.ts";
-import { panelSection, type PanelLine, type PanelSection, type ReviewSummary, type Tone } from "./review-summary.ts";
+import { panelSection, reviewIndicator, type PanelLine, type PanelSection, type ReviewSummary, type Segment } from "./review-summary.ts";
 import type { ReviewDisplay, ReviewDisplayContext } from "./review-display.ts";
-import { permissionReview, pinnedRequest, type PendingPermission } from "./review-prompt.ts";
-import { guidanceFor, parseNote } from "./review-notes.ts";
+import { matchesReview, permissionReview, pinnedRequest, type PendingPermission, type PromptReview } from "./review-prompt.ts";
+import { nextStep, parseNote } from "./review-notes.ts";
+import { CHECKS, INDICATORS, strongest, TONES, type Severity, type Tone } from "./review-vocabulary.ts";
 
-/** Colours are opaque to the plugin and passed straight to OpenTUI. */
-type Color = ColorInput;
+/** Colors are opaque to the plugin and passed straight to OpenTUI, except where it mixes them. */
+type Color = ColorInput & ThemeColor;
+type Slot = "sidebar.content" | "session.composer.top" | "prompt.footer.status";
 export interface ReviewPanelContext {
   readonly data?: ReviewDisplayContext["data"];
   readonly ui: {
-    slot(claim: { append: "sidebar.content" | "session.composer.top"; render(props: { readonly sessionID: string }): unknown }): () => void;
+    slot(claim: { append: Slot; render(props: { readonly sessionID?: string }): unknown }): () => void;
   };
   readonly storage?: {
     store<Value extends object>(
@@ -27,49 +30,70 @@ export interface ReviewPanelContext {
       readonly faint: Color;
       readonly feedback: Readonly<Record<"success" | "warning" | "error" | "info", { readonly base: Color }>>;
     };
+    readonly background?: { readonly base: Color; readonly raised?: { readonly base: Color } };
   };
 }
 
-function toneColor(ctx: ReviewPanelContext, tone: Tone): Color | undefined {
-  const text = ctx.theme?.text;
-  if (!text) return undefined;
-  if (tone === "base" || tone === "muted" || tone === "faint") return text[tone];
-  return text.feedback[tone]?.base;
-}
+/** `TextAttributes.BOLD` in `@opentui/core`, which the plugin does not load at runtime. */
+const BOLD = 1;
+const MAX_CALLOUT_CHECKS = 3;
+const SENTENCE_WIDTH = 42;
+const NO_BORDER = {
+  topLeft: "", topRight: "", bottomLeft: "", bottomRight: "", horizontal: " ", vertical: " ",
+  topT: "", bottomT: "", leftT: "", rightT: "", cross: "",
+};
 
-function openState(
-  ctx: ReviewPanelContext,
-  fallback: () => boolean,
-  toggleFallback: () => void,
-): readonly [() => boolean, () => void] {
+type View = { open: boolean; checks: boolean };
+function viewState(ctx: ReviewPanelContext): { get(key: keyof View): boolean; toggle(key: keyof View): void } {
+  const initial: View = { open: true, checks: false };
   if (ctx.storage?.store) {
     try {
-      const [view, updateView] = ctx.storage.store("view", { initial: { open: true } });
-      return [
-        () => view.open !== false,
-        () => { void updateView((draft) => { draft.open = draft.open === false; }).catch(() => {}); },
-      ];
-    } catch { /* Fall back to in-memory toggle. */ }
+      const [view, update] = ctx.storage.store<View>("view", { initial });
+      const get = (key: keyof View) => view[key] ?? initial[key];
+      return { get, toggle: (key) => { void update((draft) => { draft[key] = !get(key); }).catch(() => {}); } };
+    } catch { /* Fall back to in-memory toggles. */ }
   }
-  return [fallback, toggleFallback];
+  const [open, setOpen] = createSignal(initial.open);
+  const [checks, setChecks] = createSignal(initial.checks);
+  return {
+    get: (key) => (key === "open" ? open() : checks()),
+    toggle: (key) => { if (key === "open") setOpen((value) => !value); else setChecks((value) => !value); },
+  };
 }
 
 /** Uses the host's shared Solid/OpenTUI runtime, without a JSX build step. */
 export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisplay): () => void {
-  const [fallbackOpen, setFallbackOpen] = createSignal(true);
-  const toggleFallback = () => { setFallbackOpen((current) => !current); };
-  // One text per line, so long lines wrap. Span colours apply only through `style`.
-  const line = (segments: PanelLine) => createComponent(Dynamic, {
-    component: "text",
-    children: segments.length ? segments.map((segment) => createComponent(Dynamic, {
-      component: "span",
-      style: { fg: toneColor(ctx, segment.tone) },
-      children: segment.text,
-    })) : " ",
+  // Keep getters: the host reads them, so the theme and data stay reactive.
+  const h = (component: string, props: Record<string, unknown> = {}) =>
+    createComponent(Dynamic, Object.defineProperties({ component }, Object.getOwnPropertyDescriptors(props)));
+  const color = (tone: Tone): Color | undefined => {
+    const text = ctx.theme?.text;
+    if (!text) return undefined;
+    if (tone === "base" || tone === "muted" || tone === "faint") return text[tone];
+    if (tone === "caution") return (mixHue(text.feedback.error.base, text.feedback.warning.base) as Color | undefined) ?? text.feedback.warning.base;
+    return text.feedback[tone]?.base;
+  };
+  const sidebarSurface = () => ctx.theme?.background?.raised?.base;
+  const composerSurface = () => ctx.theme?.background?.base;
+  const span = (segment: Segment, surface: () => Color | undefined) => h("span", {
+    get style() {
+      const fg = color(segment.tone);
+      if (segment.style === "badge") return { fg: surface(), bg: fg, attributes: BOLD };
+      if (segment.style === "soft") return { fg, bg: tint(surface(), fg, 0.22), attributes: BOLD };
+      return { fg, ...(segment.style === "bold" ? { attributes: BOLD } : {}) };
+    },
+    children: segment.text,
   });
+  // One text per line, so long lines wrap.
+  const line = (segments: PanelLine, surface = sidebarSurface) =>
+    h("text", { children: segments.length ? segments.map((segment) => span(segment, surface)) : " " });
+
+  /** Every pending request in the session and its subagents. */
+  const session = ctx.data?.session;
+  const family = (id: string) => session?.get(id)?.parentID ? [id] : [id, ...(session?.family(id) ?? []).filter((child) => child !== id)];
 
   function Summary(props: { readonly sessionID: string }) {
-    const [open, toggle] = openState(ctx, fallbackOpen, toggleFallback);
+    const view = viewState(ctx);
     const [summary, setSummary] = createSignal<ReviewSummary>();
     const [latest, setLatest] = createSignal<ReviewStatus>();
     const [available, setAvailable] = createSignal<ReviewAvailability>();
@@ -100,48 +124,38 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
       const stopReconnect = display.onReconnect(() => { void refresh(); });
       onCleanup(() => { active = false; stop(); stopReconnect(); });
     });
-    const section = createMemo(() => panelSection(summary(), latest(), available()));
+    const awaiting = createMemo(() => {
+      const status = latest();
+      if (!session || status?.applied !== "ask") return false;
+      return family(props.sessionID).some((id) => (session.permission.list(id) ?? []).some((request) => matchesReview(request, status)));
+    });
+    const section = createMemo(() => panelSection(summary(), latest(), available(), awaiting()));
+    const toggle = (key: keyof View, segments: () => PanelLine) => h("box", {
+      flexDirection: "row",
+      onMouseDown: () => view.toggle(key),
+      get children() { return line([{ text: view.get(key) ? "▼ " : "▶ ", tone: "base" }, ...segments()]); },
+    });
     return Show({
       get when() { return section(); },
-      children: (current: () => PanelSection) => createComponent(Dynamic, {
-        component: "box",
+      children: (current: () => PanelSection) => h("box", {
         flexDirection: "column",
         children: [
-          createComponent(Dynamic, {
-            component: "box",
-            flexDirection: "row",
-            gap: 1,
-            onMouseDown: toggle,
-            children: [
-              createComponent(Dynamic, {
-                component: "text",
-                fg: toneColor(ctx, "base"),
-                get children() { return open() ? "▼" : "▶"; },
-              }),
-              createComponent(Dynamic, {
-                component: "text",
-                fg: toneColor(ctx, "base"),
-                get children() {
-                  const title = createComponent(Dynamic, { component: "b", children: current().title });
-                  return open() ? title : [
-                    title,
-                    createComponent(Dynamic, {
-                      component: "span",
-                      style: { fg: toneColor(ctx, "muted") },
-                      children: ` (${current().collapsed})`,
-                    }),
-                  ];
-                },
-              }),
-            ],
-          }),
+          toggle("open", () => view.get("open") ? current().header : [...current().header, { text: "  ", tone: "base" }, ...current().collapsed]),
           Show({
-            get when() { return open(); },
+            get when() { return view.get("open"); },
             get children() {
-              return createComponent(Dynamic, {
-                component: "box",
+              return h("box", {
                 flexDirection: "column",
-                get children() { return current().lines.map(line); },
+                get children() {
+                  const { notices, latest, totals, checks } = current();
+                  const groups = [
+                    notices.map((segments) => line(segments)),
+                    latest ? [line(latest.head), h("box", { flexDirection: "column", paddingLeft: 2, children: latest.details.map((segments) => line(segments)) })] : [],
+                    totals.map((segments) => line(segments)),
+                    checks ? [toggle("checks", () => checks.title), ...(view.get("checks") ? checks.rows.map((segments) => line(segments)) : [])] : [],
+                  ].filter((group) => group.length);
+                  return groups.flatMap((group, index) => (index ? [line([]), ...group] : group));
+                },
               });
             },
           }),
@@ -149,15 +163,73 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
       }),
     });
   }
-  const session = ctx.data?.session;
+
+  /** The severity's color down the left edge, on a tint of it, so the request stands out above the prompt. */
+  const callout = (severity: Severity, children: unknown[]) => h("box", {
+    border: ["left"],
+    get borderColor() { return color(TONES[severity]); },
+    customBorderChars: { ...NO_BORDER, vertical: "▌" },
+    get backgroundColor() { return tint(composerSurface(), color(TONES[severity]), 0.12); },
+    flexDirection: "column", flexShrink: 0, paddingLeft: 1, paddingRight: 1,
+    children,
+  });
+
+  function Warning(review: PromptReview, request: PendingPermission, subagent: boolean) {
+    const tone = TONES[review.severity];
+    const at = (segments: PanelLine) => line(segments, composerSurface);
+    const shown = review.checks.slice(0, MAX_CALLOUT_CHECKS);
+    const rest = review.checks.slice(MAX_CALLOUT_CHECKS);
+    const remedy = nextStep(parseNote(request.message)?.reason ?? "");
+    return callout(review.severity, [
+      h("box", {
+        flexDirection: "row", justifyContent: "space-between",
+        children: [
+          at([
+            { text: ` ${INDICATORS[review.severity].glyph} ${review.label.toUpperCase()} `, tone, style: "badge" },
+            { text: `  ${request.action}`, tone: "base", style: "bold" },
+            ...(subagent ? [{ text: " · subagent", tone: "muted" as const }] : []),
+          ]),
+          at([{ text: `⛨ ${review.judge ?? "Guard"}`, tone: "faint" }]),
+        ],
+      }),
+      h("box", {
+        flexDirection: "column", paddingLeft: 2,
+        children: [
+          ...(review.effect ? [at([{ text: review.effect, tone, style: "bold" }])] : []),
+          ...review.notes.map((note) => at([{ text: note, tone: "base" }])),
+          ...shown.map((check) => at([
+            { text: "✗ ", tone },
+            { text: CHECKS[check.key].sentence.padEnd(SENTENCE_WIDTH), tone: "base" },
+            ...(check.score === undefined ? [{ text: check.limit, tone: "muted" as const }] : [
+              { text: check.score.padStart(5), tone, style: "bold" as const },
+              { text: `  ${check.limit}`, tone: "muted" as const },
+            ]),
+          ])),
+          ...(rest.length ? [at([{ text: `+ ${rest.length} more: ${rest.map((check) => CHECKS[check.key].name.toLowerCase()).join(" · ")}`, tone: "muted" }])] : []),
+          ...(remedy ? [at([{ text: `→ Next: ${remedy}`, tone: "warning" }])] : []),
+        ],
+      }),
+    ]);
+  }
+
+  /** Several requests and no way to tell which one the prompt shows: name none of them. */
+  function Pending(severities: Severity[], count: number) {
+    const top = strongest(severities)!;
+    const tone = TONES[top];
+    return callout(top, [
+      line([
+        { text: ` ${INDICATORS[top].glyph} ${count} REQUESTS PENDING `, tone, style: "badge" },
+        { text: "  strongest: ", tone: "muted" },
+        { text: INDICATORS[top].label, tone, style: "bold" },
+      ], composerSurface),
+      line([{ text: "  Details appear when one request is active.", tone: "muted" }], composerSurface),
+    ]);
+  }
+
   function Prompt(props: { readonly sessionID: string }) {
     if (!session) return null;
     // The session route syncs these same lists on mount, family changes and reconnect.
     // Follow its pin across new child sessions, but never carry a pin across routes or connections.
-    const family = () => {
-      const id = props.sessionID;
-      return session.get(id)?.parentID ? [id] : [id, ...session.family(id).filter((child) => child !== id)];
-    };
     const [refreshing, setRefreshing] = createSignal(false);
     createEffect(() => {
       const id = props.sessionID;
@@ -167,39 +239,77 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
         const current = ++generation;
         setRefreshing(true);
         // The host coalesces sync calls. Wait for them to settle so a transient error never wedges the prompt.
-        void Promise.allSettled(family().map(async (child) => session.permission.sync(child))).then(() => {
+        void Promise.allSettled(family(id).map(async (child) => session.permission.sync(child))).then(() => {
           if (current === generation && id === props.sessionID) setRefreshing(false);
         });
       });
       onCleanup(() => { generation++; stop(); });
     });
-    const selected = createMemo((previous?: { id: string; request?: PendingPermission }) => {
+    const selected = createMemo((previous?: { id: string; requests: PendingPermission[]; request?: PendingPermission }) => {
       const id = props.sessionID;
-      const requests = refreshing() ? [] : family().flatMap((child) => session.permission.list(child) ?? []);
-      return { id, request: pinnedRequest(requests, previous?.id === id ? previous.request : undefined) };
+      const requests = refreshing() ? [] : family(id).flatMap((child) => session.permission.list(child) ?? []);
+      return { id, requests, request: pinnedRequest(requests, previous?.id === id ? previous.request : undefined) };
     });
-    const renderPrompt = (request: PendingPermission) => {
+    const renderWarning = (request: PendingPermission) => {
       const review = permissionReview(request);
       if (!review) return null;
-      const remedy = guidanceFor(parseNote(request.message)?.reason ?? "");
-      const content = createComponent(Dynamic, {
-        component: "box", flexDirection: "column", paddingLeft: 1,
-        children: [line([
-          { text: review.label, tone: review.tone },
-          { text: ` · Secret Guard${request.sessionID !== props.sessionID ? " · subagent" : ""}`, tone: "muted" },
-          ...(review.judge ? [{ text: ` · ${review.judge}`, tone: "muted" as const }] : []),
-        ]), ...review.lines.map((text) => line([{ text, tone: "base" }])),
-        ...(remedy ? [line([{ text: `Next: ${remedy}`, tone: "warning" }])] : [])],
-      });
       onCleanup(display.showing(request));
-      return content;
+      return Warning(review, request, request.sessionID !== props.sessionID);
     };
-    return Show({ get when() { return selected().request; }, keyed: true, children: renderPrompt });
+    const ambiguous = createMemo(() => {
+      const { request, requests } = selected();
+      if (request || requests.length < 2) return undefined;
+      const severities = requests.flatMap((item) => permissionReview(item)?.severity ?? []);
+      return severities.length ? { severities, count: requests.length } : undefined;
+    });
+    return Show({
+      get when() { return selected().request; },
+      keyed: true,
+      children: renderWarning,
+      get fallback() {
+        return Show({ get when() { return ambiguous(); }, keyed: true, children: (value: { severities: Severity[]; count: number }) => Pending(value.severities, value.count) });
+      },
+    });
   }
-  const sidebar = ctx.ui.slot({ append: "sidebar.content", render: (props) => createComponent(Summary, props) });
-  if (!session?.permission) return sidebar;
-  try {
-    const prompt = ctx.ui.slot({ append: "session.composer.top", render: (props) => createComponent(Prompt, props) });
-    return () => { prompt(); sidebar(); };
-  } catch { return sidebar; }
+
+  /** The newest review beside the prompt. OpenCode hides the prompt, and this, while it asks for permission. */
+  function Footer(props: { readonly sessionID?: string }) {
+    const [latest, setLatest] = createSignal<ReviewStatus>();
+    createEffect(() => {
+      const sessionID = props.sessionID;
+      if (!sessionID) { setLatest(undefined); return; }
+      setLatest(display.snapshot(sessionID)[0]);
+      const stop = display.subscribe((changed) => {
+        if (changed === undefined || changed === sessionID) setLatest(display.snapshot(sessionID)[0]);
+      });
+      onCleanup(stop);
+    });
+    const surface = composerSurface;
+    return Show({
+      get when() { return latest(); },
+      children: (status: () => ReviewStatus) => h("box", {
+        flexShrink: 0,
+        get children() {
+          const current = status();
+          const { indicator, label } = reviewIndicator(current);
+          if (indicator === "reviewing") {
+            return line([{ text: ` ${INDICATORS.reviewing.glyph} Reviewing ${current.action} `, tone: "info", style: "soft" }], surface);
+          }
+          return line([
+            { text: `⛨ ${current.mode} · `, tone: "faint" },
+            { text: `${INDICATORS[indicator].glyph} ${label}`, tone: TONES[indicator] },
+            { text: ` · ${current.action}`, tone: "muted" },
+          ], surface);
+        },
+      }),
+    });
+  }
+
+  const unregister = [ctx.ui.slot({ append: "sidebar.content", render: (props) => createComponent(Summary, props as { sessionID: string }) })];
+  const optional = (append: Slot, render: (props: { readonly sessionID?: string }) => unknown) => {
+    try { unregister.push(ctx.ui.slot({ append, render })); } catch { /* Older hosts lack the slot. */ }
+  };
+  if (session?.permission) optional("session.composer.top", (props) => createComponent(Prompt, props as { sessionID: string }));
+  optional("prompt.footer.status", (props) => createComponent(Footer, props));
+  return () => { for (const stop of unregister.reverse()) stop(); };
 }

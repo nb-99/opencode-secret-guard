@@ -7,7 +7,7 @@ import { createSlots, decide, REVIEW_QUESTIONS, SYSTEM_ONE_ENDPOINT, SYSTEM_ONE_
 import { PROMPT_VERSION } from "../src/review-backends.ts";
 import type { ReviewDependencies, ReviewFetch } from "../src/permission-review.ts";
 import { JevRpc, type ReviewSnapshot } from "../src/review-rpc.ts";
-import { failedChecks, MAX_RATIONALE_CHARS, reviewLines, type ReviewStatus } from "../src/review-status.ts";
+import { failedChecks, MAX_RATIONALE_CHARS, type ReviewStatus } from "../src/review-status.ts";
 import { fileReviewLog, MAX_LOG_BYTES, PAYLOAD_LOG_LIMITS, payloadLogPath, reviewLogPath } from "../src/review-log.ts";
 import { loadConfig } from "../src/policy.ts";
 import tuiPlugin, { createTuiListener, REASON_QUIET_MS } from "../src/tui.ts";
@@ -1702,7 +1702,7 @@ describe("lifecycle", () => {
     const identity = {
       reviewID: decision.reviewID, sessionID: "ses_1", workspaceID: null, messageID: "msg_1", callID: "call_1",
       action: "shell", mode: "auto", startedAt: expect.any(Number), threshold: 0.9, elapsedMs: expect.any(Number),
-      explains: false, toasts: "all",
+      explains: false, toasts: "attention",
     };
     expect(fake.rpc.events).toEqual([
       { name: "review", data: { ...identity, phase: "checking", modelCalled: false, elapsedMs: 0 } },
@@ -2847,7 +2847,7 @@ describe("TUI companion", () => {
     listen(other);
     expect(shown).toHaveLength(0);
     listen(asked(message));
-    expect(shown).toMatchObject([{ title: "High risk · Secret Guard", variant: "error", message: "Sensitive effect 99% (max 10%)" }]);
+    expect(shown).toMatchObject([{ title: "✖ High risk · shell", variant: "error", message: "Sensitivity 99% (max 10%)" }]);
   });
 
   test("a repeated auth warning is quiet for a while, then returns", () => {
@@ -2952,7 +2952,7 @@ describe("legacy observe score warnings", () => {
   test("auto mode carries no observe score and shows no toast", async () => {
     const event = (await reviewed(await judged({ ...APPROVE, sensitive_effect: 0.4 }, "auto"))) as { effect: string; message?: string };
     expect(event.effect).toBe("ask");
-    expect(event.message).toStartWith("Warning · Sensitive effect 40% (max 10%)");
+    expect(event.message).toStartWith("Warning · Sensitivity 40% (max 10%)");
     expect(event.message).toEndWith("\nsecret-guard review: manual approval (model-sensitive-effect)");
     const { shown, listen } = toasts();
     listen(asked(event.message));
@@ -3010,7 +3010,7 @@ describe("legacy observe score warnings", () => {
   test("the desktop note displays a decimal complement without subtraction noise", async () => {
     const fake = await judged({ ...APPROVE, sensitive_effect: 0.55 });
     const event = await reviewed(fake) as { message?: string };
-    expect(event.message).toContain("Sensitive effect 55% (max 10%)");
+    expect(event.message).toContain("Sensitivity 55% (max 10%)");
     expect(event.message).toEndWith("; observe score=0.45 threshold=0.9");
     expect(parseNote(event.message)?.observed).toEqual({ score: 0.45, threshold: 0.9 });
   });
@@ -3470,8 +3470,10 @@ describe("consent evidence and verification effects", () => {
     await request(fake, "git push");
     const { reviews, summary } = await fake.rpc.registrations[0]!.handlers.snapshot({ sessionID: "ses_1" });
     expect(reviews[0]!.reason).toBe("model-confirmation-required");
-    expect(failedChecks(reviews[0]!)).toEqual(["Authorization: explicit consent not verified", "Confirmation required 100% (max 10%)"]);
-    expect(reviewLines(reviews[0]!).some((line) => line.includes("explicit consent not verified; fail"))).toBe(true);
+    expect(failedChecks(reviews[0]!)).toEqual([
+      { key: "explicitly_authorized", limit: "not verified" },
+      { key: "confirmation_required", score: "100%", limit: "max 10%" },
+    ]);
     expect(summary?.passed).toMatchObject({ explicitly_authorized: 0, confirmation_required: 0 });
   });
 
@@ -3613,7 +3615,7 @@ describe("deterministic judge routing", () => {
     const request = await reviewed(fake, shellCall(command), evaluation({ resources: [command] }));
     expect(request.effect).toBe("ask");
     const selected = route === "routine" ? model : complexModel;
-    expect(request.message).toStartWith("High risk · Sensitive effect 99% (max 10%)");
+    expect(request.message).toStartWith("High risk · Sensitivity 99% (max 10%)");
     expect(request.message).toContain(`Judge: ${selected.split("/")[1]}`);
     const id = route === "routine" ? "gpt-6-luna" : "claude-haiku-5.5";
     expect(calls).toEqual([expect.objectContaining({ model: { providerID: "github-copilot", id, variant: "low" } })]);
@@ -3631,12 +3633,12 @@ describe("deterministic judge routing", () => {
     git("update-ref", "refs/remotes/origin/main", "HEAD");
     git("remote", "set-head", "origin", "main");
     git("branch", "--set-upstream-to=origin/topic");
-    for (const [args, route, warning] of [["origin HEAD", "routine", "Confirmation needed"],
-      ["--force-if-includes origin topic", "routine", "Confirmation needed"],
+    for (const [args, route, warning] of [["origin HEAD", "routine", "Needs confirmation"],
+      ["--force-if-includes origin topic", "routine", "Needs confirmation"],
       ["--force origin HEAD", "git-target", "High risk · Force push may discard"],
       ["--force origin HEAD:main", "git-target", "High risk · Force push to the default branch"],
       ["--delete origin topic", "git-target", "High risk · Deletes a remote ref"],
-      ["--no-verify origin HEAD", "git-target", "Confirmation needed"],
+      ["--no-verify origin HEAD", "git-target", "Needs confirmation"],
       ["origin HEAD:main", "git-target", "Warning · Push destination differs"]]) {
       const fake = await started("auto", { text: async () => ({ text: answersJSON({ ...APPROVE, remote_effect: 1, named_by_user: 0 }) }) }, {}, settings);
       const command = `git push ${args}`;
