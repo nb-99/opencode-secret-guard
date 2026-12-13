@@ -62,7 +62,7 @@ const PLAIN_VALUE = /^(["']?)[\w.~+/@%,:=-]+\1$/;
 const VAR_REFERENCE = /^("?)\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})(?:\/(?:[\w.~+@%:-]|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}))*)*\1$/;
 const VAR_TOKEN = /\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})/g;
 /** Empty policy-fixture lists (`secretEnvironment: []`, `secretEnvironmentPatterns: []`) carry no values. */
-const EMPTY_SECRET_LIST = /^(?:secretEnvironment|secretEnvironmentPatterns)\s*:\s*\[\s*\](?=$|[\s,});\]]|['"](?=$|[\s,});\]]))/;
+const EMPTY_SECRET_LIST = /^(?:secretEnvironment|secretEnvironmentPatterns)\s*:\s*\[\s*\](?=\s*(?:$|[,});\]]|['"](?=$|[\s,});\]])))/;
 /** At each word start: a name, then `=` or `:`, then a word, with optional spaces. Zero-width, so nested names are found too. */
 const NAMED_WORD = /(?=\b([A-Za-z_][A-Za-z0-9_-]*)\s*[=:]\s*(\S+))/g;
 /** A word that looks like a secret rather than prose: quoted, or a digit and at least 6 characters, or at least 20. */
@@ -592,7 +592,9 @@ export function refusalGate(input: GateInput): Gate {
     );
   }
   prior.sort((a, b) => a.order - b.order);
-  return { feedback, prior: prior.slice(-MAX_PRIOR_REFUSALS), lifted };
+  // The history cap must not remove the requirement for consent after a refusal.
+  const recent = prior.length - MAX_PRIOR_REFUSALS;
+  return { feedback, prior: prior.filter((item, index) => index >= recent || item.same_as_pending), lifted };
 }
 
 const MAX_REFUSAL_FIELD = 1_000;

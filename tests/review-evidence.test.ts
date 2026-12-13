@@ -250,6 +250,8 @@ describe("credentials", () => {
       'bun -e \'f({ secretEnvironment: "[]" })\'',
       "secretEnvironment=[] bun test",
       "secretEnvironment: []foo",
+      'secretEnvironment: [] .concat(["alpha42"])',
+      'secretEnvironmentPatterns: []\n  .concat(["alpha42"])',
       'secretEnvironment: []"bar"',
       "secret: []",
       "MY_SECRET: []",

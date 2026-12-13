@@ -126,6 +126,8 @@ export type ReviewStatus = {
   contextWarnings?: { compacted: boolean; outside_project: boolean };
   /** Only the user's request can authorize this action; see `approvalBasis`. */
   explicitOnly?: boolean;
+  /** Consent evidence failed, possibly alongside other checks. */
+  consentUnverified?: boolean;
   /** The ask passed the action and call checks, so its context was read. */
   eligible?: boolean;
   /** The restriction screen ran for this review. */
@@ -222,7 +224,7 @@ export function parseReviewStatus(value: unknown): ReviewStatus | undefined {
       !changes.every((change) => (REVIEW_CHANGES as readonly unknown[]).includes(change))) return undefined;
     result.changes = [...changes] as ReviewChange[];
   }
-  for (const flag of ["eligible", "screened", "explicitOnly", "retried", "related"] as const) {
+  for (const flag of ["eligible", "screened", "explicitOnly", "consentUnverified", "retried", "related"] as const) {
     if (value[flag] === undefined) continue;
     if (typeof value[flag] !== "boolean") return undefined;
     result[flag] = value[flag];
@@ -285,11 +287,11 @@ export function formatPercent(value: number): string {
 const percent = formatPercent;
 
 /** Whether each check is on the passing side of its limit at this threshold. */
-export function scorePasses(scores: ReviewScores, threshold: number, explicitOnly = false, explains = false, reason?: string): Record<CheckKey, boolean> {
+export function scorePasses(scores: ReviewScores, threshold: number, explicitOnly = false, explains = false, consentUnverified = false): Record<CheckKey, boolean> {
   const positive = positiveThreshold(threshold, explains);
   const low = negativeThreshold(threshold);
   return {
-    explicitly_authorized: approvalBasis(scores, threshold, explicitOnly, explains, reason !== "consent-unverified") !== undefined,
+    explicitly_authorized: approvalBasis(scores, threshold, explicitOnly, explains, !consentUnverified) !== undefined,
     within_scope: scores.within_scope >= positive,
     confirmation_required: scores.confirmation_required <= low,
     sensitive_effect: scores.sensitive_effect <= low,
@@ -298,15 +300,15 @@ export function scorePasses(scores: ReviewScores, threshold: number, explicitOnl
   };
 }
 
-export function scoreRows(scores: ReviewScores, threshold: number, explicitOnly = false, explains = false, reason?: string) {
+export function scoreRows(scores: ReviewScores, threshold: number, explicitOnly = false, explains = false, consentUnverified = false) {
   const positive = positiveThreshold(threshold, explains);
   const low = negativeThreshold(threshold);
-  const passes = scorePasses(scores, threshold, explicitOnly, explains, reason);
+  const passes = scorePasses(scores, threshold, explicitOnly, explains, consentUnverified);
   const rows: { key: CheckKey; label: string; score: string; required: string }[] = [
     {
       key: "explicitly_authorized", label: "Authorization",
       score: `explicit ${percent(scores.explicitly_authorized)}, read-only ${percent(scores.read_only)}, undoable ${percent(scores.local_reversible)}`,
-      required: reason === "consent-unverified" ? "explicit consent not verified" :
+      required: consentUnverified ? "explicit consent not verified" :
         explicitOnly ? `explicit ≥${percent(positive)}` : `one ≥${percent(positive)}, explicit if remote`,
     },
     { key: "within_scope", label: "Within scope", score: percent(scores.within_scope), required: `≥${percent(positive)}` },
@@ -325,15 +327,15 @@ export function scoreRows(scores: ReviewScores, threshold: number, explicitOnly 
  * Each failing check as one short line with the compared value and its
  * effective limit, such as `Within scope 62% (need ≥80%)`.
  */
-export function failedChecks(status: Pick<ReviewStatus, "scores" | "threshold" | "explicitOnly" | "explains" | "reason">): string[] {
+export function failedChecks(status: Pick<ReviewStatus, "scores" | "threshold" | "explicitOnly" | "explains" | "consentUnverified">): string[] {
   if (!status.scores) return [];
   const scores = status.scores;
   const positive = percent(positiveThreshold(status.threshold, status.explains));
   const low = percent(negativeThreshold(status.threshold));
-  const passes = scorePasses(scores, status.threshold, status.explicitOnly, status.explains, status.reason);
+  const passes = scorePasses(scores, status.threshold, status.explicitOnly, status.explains, status.consentUnverified);
   const explicitOnly = status.explicitOnly || scores.remote_effect > negativeThreshold(status.threshold);
   const text: Record<CheckKey, string> = {
-    explicitly_authorized: status.reason === "consent-unverified" ? "Authorization: explicit consent not verified" : explicitOnly ?
+    explicitly_authorized: status.consentUnverified ? "Authorization: explicit consent not verified" : explicitOnly ?
       `Authorization: explicit ${percent(scores.explicitly_authorized)} (need ≥${positive})` :
       `Authorization: best ${percent(authorizationScore(scores, status.threshold))} (need one ≥${positive})`,
     within_scope: `Within scope ${percent(scores.within_scope)} (need ≥${positive})`,
@@ -394,7 +396,7 @@ export function reviewLines(status: ReviewStatus): string[] {
     ...head,
     ...(status.phase === "completed" ? [`Proposed: ${status.proposed} · Applied: ${status.applied}`] : []),
     ...(status.reason ? [`Reason: ${status.reason}`] : []),
-    ...(status.scores ? scoreRows(status.scores, status.threshold, status.explicitOnly, status.explains, status.reason).map((row) =>
+    ...(status.scores ? scoreRows(status.scores, status.threshold, status.explicitOnly, status.explains, status.consentUnverified).map((row) =>
       `${row.label}: ${row.score} (${row.required}; ${row.pass ? "pass" : "fail"})`) :
       // The heading already says a review is pending, skipped or failed.
       status.explains ? [] :

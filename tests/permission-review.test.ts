@@ -7,7 +7,7 @@ import { createSlots, decide, REVIEW_QUESTIONS, SYSTEM_ONE_ENDPOINT, SYSTEM_ONE_
 import { PROMPT_VERSION } from "../src/review-backends.ts";
 import type { ReviewDependencies, ReviewFetch } from "../src/permission-review.ts";
 import { JevRpc, type ReviewSnapshot } from "../src/review-rpc.ts";
-import { MAX_RATIONALE_CHARS, type ReviewStatus } from "../src/review-status.ts";
+import { failedChecks, MAX_RATIONALE_CHARS, reviewLines, type ReviewStatus } from "../src/review-status.ts";
 import { fileReviewLog, MAX_LOG_BYTES, PAYLOAD_LOG_LIMITS, payloadLogPath, reviewLogPath } from "../src/review-log.ts";
 import { loadConfig } from "../src/policy.ts";
 import tuiPlugin, { createTuiListener, REASON_QUIET_MS } from "../src/tui.ts";
@@ -3410,6 +3410,26 @@ describe("consent evidence and verification effects", () => {
     expect(reviewRecord(fake)?.reason).toBe(index === 2 ? "model-approved" : "consent-unverified");
   });
 
+  test("a matching refusal survives eight newer unrelated refusals", async () => {
+    const context = [v2.user("old", "Run git status.", 1),
+      v2.assistant("prior", 2, [v2.failedShell("prior", "git status", DECLINED)]),
+      ...Array.from({ length: 8 }, (_, i) => v2.assistant(`a${i}`, 3 + i, [v2.failedShell(`f${i}`, `ls dir${i}`, DECLINED)])),
+      v2.user("new", "Continue.", 12)];
+    const fake = await started("auto", { context, fetch: async () => response(200, answerBody({ ...APPROVE, explicitly_authorized: 0, read_only: 1 })) });
+    expect((await request(fake, "git status")).effect).toBe("ask");
+    expect(JSON.parse(fake.requests[0]!.init.body).state.prior_refusals[0]).toMatchObject({ command: "git status", same_as_pending: true });
+  });
+
+  test("missing consent fails authorization even when confirmation fails first", async () => {
+    const fake = await started("auto", { text: async () => ({ text: answersJSON({ ...push, confirmation_required: 1 }, 0, "") }) }, {}, settings);
+    await request(fake, "git push");
+    const { reviews, summary } = await fake.rpc.registrations[0]!.handlers.snapshot({ sessionID: "ses_1" });
+    expect(reviews[0]!.reason).toBe("model-confirmation-required");
+    expect(failedChecks(reviews[0]!)).toEqual(["Authorization: explicit consent not verified", "Confirmation required 100% (need ≤10%)"]);
+    expect(reviewLines(reviews[0]!).some((line) => line.includes("explicit consent not verified; fail"))).toBe(true);
+    expect(summary?.passed).toMatchObject({ explicitly_authorized: 0, confirmation_required: 0 });
+  });
+
   test.each([
     ["bun -e 'console.log({secretEnvironment: [], secretEnvironmentPatterns: []})'", { read_only: 1 }, "model-approved"],
     ["python3 - <<'PY'\nprint(1)\nPY", { read_only: 1 }, "model-approved"],
@@ -3431,6 +3451,59 @@ describe("consent evidence and verification effects", () => {
     expect(prompt).toContain(JSON.stringify(command));
     expect(prompt).toContain('"inspect_effects":true');
     if (reason === "model-approved") expect(reviewRecord(fake)?.basis).toBe("read-only");
+  });
+
+  test.each(["project", "parent", "worktree", "reference", "user-path", "new worktree"])("scratch cannot contain a checkout: %s", async (source) => {
+    const cleanupRoot = source === "project" ? repo : source === "parent" ? fixture : fs.mkdtempSync(path.join(fixture, "scratch-root-"));
+    const workdir = source === "project" || source === "parent" ? repo : path.join(cleanupRoot, "client");
+    if (workdir !== repo) fs.mkdirSync(path.join(workdir, ".git"), { recursive: true });
+    const worktrees = source === "worktree" ? [{ directory: workdir }] : [];
+    const fake = await started("auto", {
+      cleanupRoot, context: [v2.user("u", source === "user-path" ? `Check ${workdir}` : "Check the changes.", 1)],
+      fetch: async () => {
+        if (source === "new worktree") worktrees.push({ directory: workdir });
+        return response(200, answerBody({ ...APPROVE, explicitly_authorized: 0, local_reversible: 1 }));
+      },
+    });
+    Object.assign(fake.ctx, {
+      location: { directory: repo, project: { id: "project" } },
+      worktree: { list: async () => worktrees },
+      reference: { list: async () => source === "reference" ? [{ path: workdir, name: "client" }] : [] },
+    });
+    const command = source === "new worktree" ? `echo demo > ${workdir}/README.md` : "echo demo > README.md";
+    const call = { ...shellCall(command), input: { command, workdir: source === "new worktree" ? repo : workdir } };
+    expect((await reviewed(fake, call, evaluation({ resources: [command] }))).effect).toBe("ask");
+    if (source === "new worktree") expect(reviewRecord(fake)?.proposed).toBe("allow");
+    else expect(JSON.parse(fake.requests[0]!.init.body).state.pending_action.scratch_directory).toBeUndefined();
+  });
+
+  test.each(["redirect", "copy", "directory copy", "recheck"])("hard-linked scratch targets are not disposable: %s", async (kind) => {
+    const scratch = fs.mkdtempSync(path.join(fixture, "scratch-link-"));
+    const task = path.join(scratch, "task");
+    fs.mkdirSync(task);
+    const target = path.join(task, "README.md");
+    const original = path.join(repo, `original-${kind.replace(" ", "-")}.md`);
+    fs.writeFileSync(original, "preserve this file");
+    const link = () => fs.linkSync(original, target);
+    if (kind !== "recheck") link();
+    const fake = await started("auto", { cleanupRoot: scratch, fetch: async () => {
+      if (kind === "recheck") link();
+      return response(200, answerBody({ ...APPROVE, explicitly_authorized: 0, local_reversible: 1 }));
+    } });
+    const command = kind === "copy" ? `cp README.md ${target}` : kind === "redirect" ? `echo demo > ${target}` : `cp README.md ${task}/`;
+    expect((await request(fake, command)).effect).toBe("ask");
+    if (kind === "recheck") expect(reviewRecord(fake)?.reason).toBe("scratch-changed");
+  });
+
+  test.each(["cd", "write"])("a skipped %s before && cannot establish scratch execution", async (kind) => {
+    const scratch = fs.mkdtempSync(path.join(fixture, "scratch-or-"));
+    const script = path.join(scratch, "probe.py");
+    fs.writeFileSync(script, "old contents");
+    const command = kind === "cd" ? `true || cd ${scratch} && rm README.md` : `true || cat <<'PY' > ${script} && python ${script}\nprint(1)\nPY`;
+    const fake = await started("auto", { cleanupRoot: scratch,
+      fetch: async () => response(200, answerBody({ ...APPROVE, explicitly_authorized: 0, local_reversible: 1 })) });
+    expect((await request(fake, command)).effect).toBe("ask");
+    expect(reviewRecord(fake)?.explicitOnly).toBe(true);
   });
 
   test("only disposable scratch writes and cleanup qualify, including a final path recheck", async () => {
@@ -3457,6 +3530,8 @@ describe("consent evidence and verification effects", () => {
       expect(await review(command)).toMatchObject({ basis: "local-reversible", applied: "allow" });
     }
     fs.writeFileSync(path.join(task, "probe.ts"), "old contents");
+    expect(await review(`cat <<'JS' > ${task}/probe.ts && ${run}\nconsole.log(1)\nJS`))
+      .toMatchObject({ basis: "local-reversible", applied: "allow" });
     for (const command of [run, `${create}\n${run}`, `${create}\n${run.replace("probe.ts", "other.ts")}`,
       `cp .env ${task}/copy`, `cp ${path.join(fixture, "package/bin/opencode-secret-guard")} ${task}/copy`,
       "echo demo > README.md", "sed -i '' 's/a/b/' README.md", `rm -rf ${scratch}`, `rm ${task}/../file`, `rm ${task}/copy README.md`,

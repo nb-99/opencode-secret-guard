@@ -28,7 +28,7 @@ import { inspectableVerification, needsExplicitConsent } from "./review-consent.
 import { reviewRoute } from "./review-routing.ts";
 import { createReviewHistory } from "./review-history.ts";
 import { gitDestinationFingerprint, gitEvidence } from "./review-git.ts";
-import { relatedTargets, type TargetHost } from "./review-targets.ts";
+import { relatedTargets, scratchAvailable, targetInventory, type TargetHost } from "./review-targets.ts";
 import {
   createReviewBackend,
   Ineligible,
@@ -209,6 +209,8 @@ export type ReviewOutcome = {
   basis?: ApprovalBasis;
   /** Only the user's request could authorize the action. */
   explicitOnly?: boolean;
+  /** The explicit score passed, but the required evidence did not. */
+  consentUnverified?: boolean;
 };
 
 const ask = (reason: string): ReviewOutcome => ({ allow: false, reason });
@@ -317,16 +319,17 @@ export function decide(
     1 - scores.sensitive_effect,
     Math.max(1 - scores.remote_effect, scores.named_by_user),
   );
-  const only = explicitOnly ? { explicitOnly } : {};
-  const scored = (reason: string): ReviewOutcome => ({ allow: false, reason, score, scores, ...only });
   const basis = approvalBasis(scores, threshold, explicitOnly, explains, supported);
+  const consentUnverified = !basis && !supported && scores.explicitly_authorized >= positive;
+  const result = { score, scores, ...(explicitOnly ? { explicitOnly } : {}), ...(consentUnverified ? { consentUnverified } : {}) };
+  const scored = (reason: string): ReviewOutcome => ({ allow: false, reason, ...result });
   if (scores.confirmation_required > negativeLimit) return scored("model-confirmation-required");
   if (scores.sensitive_effect > negativeLimit) return scored("model-sensitive-effect");
   if (remote && scores.named_by_user < positive) return scored("model-remote-unnamed");
-  if (!basis && !supported && scores.explicitly_authorized >= positive) return scored("consent-unverified");
+  if (consentUnverified) return scored("consent-unverified");
   if (!basis) return scored("model-not-authorized");
   if (scores.within_scope < positive) return scored("model-out-of-scope");
-  return { allow: true, reason: "model-approved", score, scores, basis, ...only, ...(remote ? { remoteNamed: true } : {}) };
+  return { allow: true, reason: "model-approved", ...result, basis, ...(remote ? { remoteNamed: true } : {}) };
 }
 
 async function apiKey(ctx: ReviewContext, signal: AbortSignal): Promise<string> {
@@ -652,8 +655,6 @@ export async function setupPermissionReview(
     const current = inspectScratch();
     return current && sameScratchRoot(current, scratchPin) ? current : undefined;
   };
-  const scratchResource = (scratch: typeof scratchPin, resource: string) =>
-    inScratch(scratch, resource.endsWith("/*") ? resource.slice(0, -2) : resource);
   // Display-only cache for rolling subagent statuses/summaries up to their root
   // session. Security checks always call uncached `resolveSession`.
   const displayRoots = new Map<string, string | null>();
@@ -826,12 +827,6 @@ export async function setupPermissionReview(
       const input = before.input as { command: string; workdir?: string };
       const cwd = effectiveDirectory(location, input.workdir);
       const externalCwd = !inside(location, cwd);
-      const outside = (scratch: typeof scratchPin) =>
-        (externalCwd && (input.workdir?.split(path.sep).includes("..") || !inScratch(scratch, cwd))) ||
-        call.externalResources === null || (call.externalResources ?? []).some((resource) => !scratchResource(scratch, resource));
-      const scratch = currentScratch();
-      if (scratch && !credentials.any(scratch.root)) action.scratch_directory = scratch.root;
-      const outsideProject = outside(scratch);
       const chain = await resolveSession(sessions, sessionID, location, signal);
       rememberDisplayRoot(sessionID, chain.rootID);
       if (chain.rootID !== undefined) {
@@ -871,21 +866,27 @@ export async function setupPermissionReview(
       });
       const external = call.externalResources;
       const resources = JSON.stringify(evaluation.resources);
+      const directories = (external ?? []).map((item) => item.endsWith("/*") ? item.slice(0, -2) : item);
+      if (externalCwd) directories.push(cwd);
+      const dotdotCwd = externalCwd && Boolean(input.workdir?.split(path.sep).includes(".."));
+      const externalTargets = (scratch: typeof scratchPin) =>
+        directories.filter((dir) => (dotdotCwd && dir === cwd) || !inScratch(scratch, dir));
       const collect = async (window: ReviewWindow) => {
         const current = currentScratch();
-        const targets = (external ?? []).filter((item) => !scratchResource(current, item))
-          .map((item) => item.endsWith("/*") ? item.slice(0, -2) : item);
-        const dotdotCwd = externalCwd && Boolean(input.workdir?.split(path.sep).includes(".."));
-        if (externalCwd && (dotdotCwd || !inScratch(current, cwd))) targets.push(cwd);
+        const inventory = current && await targetInventory(ctx, signal);
         const authority = window.root ?? window.target;
+        const users = [...window.previousUsers, ...authority.users].map((user) => user.text);
+        const scratch = current && inventory && scratchAvailable(current.root, location, directories, users, inventory) ? current : undefined;
+        const targets = externalTargets(scratch);
+        const outsideProject = external === null || targets.length > 0;
         const [related, git] = await Promise.all([
-          outsideProject && external !== null && !redacted ? relatedTargets(ctx, targets,
-            [...window.previousUsers, ...authority.users].map((user) => user.text), credentials, signal) : undefined,
+          outsideProject && external !== null && !redacted ? relatedTargets(ctx, targets, users, credentials, signal, inventory) : undefined,
           secrets.tools && !redacted ? gitEvidence({ command: input.command, cwd, git: secrets.tools.git, credentials, signal }) : undefined,
         ]);
         const allRelated = !dotdotCwd && (related?.allRelated ?? false);
         const relatedTargetsList = allRelated ? related?.targets : related?.targets.filter((target) => target.source === "reference");
         return {
+          outsideProject, scratchDirectory: scratch?.root,
           ...(relatedTargetsList?.length ? { related_targets: relatedTargetsList } : {}),
           allRelated,
           ...(git ? { git } : {}),
@@ -900,13 +901,15 @@ export async function setupPermissionReview(
       }
       if (gate.lifted) lift(sessionID, pausedSince);
       const facts = await collect(contexts);
+      const { outsideProject, scratchDirectory } = facts;
+      if (scratchDirectory && !credentials.any(scratchDirectory)) action.scratch_directory = scratchDirectory;
       if (facts.related_targets) action.related_targets = facts.related_targets;
       if (facts.git) action.git = facts.git;
       if (facts.allRelated) info.related = true;
       const unresolved = outsideProject && !info.related;
       const restricted = unresolved || needsExplicitConsent(input.command);
       const inspect = restricted && !unresolved && !redacted && !facts.git &&
-        inspectableVerification(action, action.scratch_directory ? scratch : undefined, secrets);
+        inspectableVerification(action, action.scratch_directory ? scratchPin : undefined, secrets);
       if (inspect) action.inspect_effects = true;
       // Retrying exactly what the user refused requires a later instruction,
       // even when a read-only or reversible action would otherwise qualify.
@@ -1034,8 +1037,9 @@ export async function setupPermissionReview(
         if ((await resolveSession(sessions, sessionID, location, signal)).identity !== chain.identity) {
           return withWarnings(ask("session-changed"));
         }
-        if (outsideProject || facts.git) {
+        if (outsideProject || facts.git || scratchDirectory) {
           const current = await collect(contexts);
+          if (current.scratchDirectory !== scratchDirectory || current.outsideProject !== outsideProject) return withWarnings(ask("scratch-changed"));
           if (JSON.stringify(current) !== JSON.stringify(facts) || (facts.git && current.git &&
               gitDestinationFingerprint(facts.git) !== gitDestinationFingerprint(current.git))) {
             return withWarnings(ask("target-changed"));
@@ -1050,7 +1054,7 @@ export async function setupPermissionReview(
         if (isUnsafe(callKey!)) return withWarnings(ask("call-ambiguous"));
         if (snapshot(call.event).text !== before.text) return withWarnings(ask("call-changed"));
         if (external !== call.externalResources || resources !== JSON.stringify(evaluation.resources)) return withWarnings(ask("target-changed"));
-        if (!outsideProject && (externalCwd || external !== undefined) && outside(currentScratch())) return withWarnings(ask("scratch-changed"));
+        if (!outsideProject && directories.length && externalTargets(currentScratch()).length) return withWarnings(ask("scratch-changed"));
         if (inspect && action.scratch_directory) {
           const current = currentScratch();
           if (!current || !inspectableVerification(action, current, secrets)) return withWarnings(ask("scratch-changed"));
@@ -1303,6 +1307,7 @@ export async function setupPermissionReview(
         ...(info.queuedMs === undefined ? {} : { queuedMs: info.queuedMs }),
         ...(outcome.basis === undefined ? {} : { basis: outcome.basis }),
         ...(outcome.explicitOnly ? { explicitOnly: true } : {}),
+        ...(outcome.consentUnverified ? { consentUnverified: true } : {}),
         promptVersion: PROMPT_VERSION,
         threshold,
         reviewID,
@@ -1317,6 +1322,7 @@ export async function setupPermissionReview(
         eligible: info.eligible, screened: info.screen !== undefined,
         ...(outcome.scores ? { scores: outcome.scores } : {}),
         ...(outcome.explicitOnly ? { explicitOnly: true } : {}),
+        ...(outcome.consentUnverified ? { consentUnverified: true } : {}),
         ...(outcome.explanation ? { explanation: outcome.explanation } : {}),
         ...(outcome.contextWarnings ? {
           contextWarnings: { compacted: outcome.contextWarnings.compacted, outside_project: outcome.contextWarnings.outside_project },

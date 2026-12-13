@@ -98,16 +98,51 @@ function referenceRoots(references: unknown[] | undefined) {
   });
 }
 
-export async function relatedTargets(
-  host: TargetHost, targets: string[], users: readonly string[], credentials: CredentialCheck, signal: AbortSignal,
-): Promise<RelatedTargetsResult | undefined> {
-  if (!targets.length) return;
+export async function targetInventory(host: TargetHost, signal: AbortSignal) {
   const projectID = host.location?.project?.id;
   const worktree = host.worktree, reference = host.reference;
   const [worktrees, references] = await Promise.all([
     inventory(projectID && worktree ? () => worktree.list({ projectID }) : undefined, signal),
     inventory(reference ? async () => referenceList(await reference.list(), host.location) : undefined, signal),
   ]);
+  return { worktrees, references };
+}
+
+type TargetInventory = Awaited<ReturnType<typeof targetInventory>>;
+
+/** Only match a literal checkout root. A shared parent or basename is ambiguous. */
+function namedCheckout(dir: string, users: readonly string[]): boolean {
+  const literal = new RegExp(`(?:^|[\\s\x60"'])${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!\\/\\.\\.)\\/?(?=[.:;,)!?]*(?:$|[\\s\x60"']))`);
+  return fs.existsSync(path.join(dir, ".git")) && users.some((text) => literal.test(text));
+}
+
+/** Check the inventory before removing scratch paths from the external targets. */
+export function scratchAvailable(
+  root: string, project: string, targets: string[], users: readonly string[], { worktrees, references }: TargetInventory,
+): boolean {
+  if (!worktrees || !references) return false;
+  try {
+    if (isInside(fs.realpathSync(project), root)) return false;
+    if (referenceRoots(references).some((ref) => isInside(ref.root, root))) return false;
+    for (const item of worktrees) {
+      if (!item || typeof item !== "object" || !("directory" in item) || typeof item.directory !== "string") return false;
+      const dir = resolveForReference(item.directory, undefined);
+      if (!dir || isInside(dir, root)) return false;
+    }
+    // A user-named checkout need not appear in either host inventory.
+    return !targets.some((target) => {
+      const dir = directory(target);
+      return dir && isInside(dir, root) && namedCheckout(dir, users);
+    });
+  } catch { return false; }
+}
+
+export async function relatedTargets(
+  host: TargetHost, targets: string[], users: readonly string[], credentials: CredentialCheck, signal: AbortSignal,
+  known?: TargetInventory,
+): Promise<RelatedTargetsResult | undefined> {
+  if (!targets.length) return;
+  const { worktrees, references } = known ?? await targetInventory(host, signal);
   const roots = referenceRoots(references);
   const result: RelatedTarget[] = [];
   const matchedReferences: RelatedTarget[] = [];
@@ -165,9 +200,7 @@ export async function relatedTargets(
       result.push({ directory: dir, source: "worktree" });
       continue;
     }
-    // Only match a literal checkout root. A shared parent or basename is ambiguous.
-    const literal = new RegExp(`(?:^|[\\s\x60"'])${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!\\/\\.\\.)\\/?(?=[.:;,)!?]*(?:$|[\\s\x60"']))`);
-    if (!fs.existsSync(path.join(dir, ".git")) || !users.some((text) => literal.test(text))) {
+    if (!namedCheckout(dir, users)) {
       allRelated = false;
       continue;
     }
