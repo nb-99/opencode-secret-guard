@@ -17,7 +17,7 @@ OpenCode's `permission.bash` rules match the command string, which shell expansi
 - **Secret-printing refusals and environment scrubbing:** Refuses commands whose output is a secret (`gh auth token`, `kubectl get secret -o yaml`, `aws eks get-token`, `op read`, `sops -d`, and similar) and strips secret environment variables (`*_TOKEN`, `*_SECRET`, `*_API_KEY`, etc.) before execution.
 - **Tamper protection:** Blocks writes to OpenCode's config, plugin and tool directories, caches, this package, the policy file, `~/.zshenv`, user-writable `PATH` directories, Homebrew's CA bundle directory, and configured `writeProtectedRoots`. Prevents renaming protected directories or hard-linking secrets.
 - **Guarded temporary cleanup (`cleanup_temp`):** Opt-in tool that lets an agent delete task directories under a configured scratch root (such as `$TMPDIR/opencode`) using OpenCode `edit` permissions and a deletion worker that removes only the approved entries inside a write-confined sandbox, without weakening bash `rm` rules.
-- **Optional permission review:** Off by default. Sends eligible shell `ask` prompts to a model (Jev via OpenCode Zen, an OpenCode model, or an OpenAI-compatible endpoint) for one-time auto-approval, with live TUI sidebar status and toasts.
+- **Optional permission review:** Off by default. Sends eligible shell `ask` prompts to a model (Jev via OpenCode Zen, an OpenCode model, or an OpenAI-compatible endpoint) for one-time auto-approval. The [permission warning](docs/permission-review.md#permission-warnings) shows failed checks and limits beside the request in the TUI and desktop app.
 
 ## Requirements and modes
 
@@ -27,6 +27,7 @@ Requires **OpenCode 2**.
 | --- | --- |
 | Core file and shell guard | 2.0 |
 | Optional permission review | 2.0.20+ (TUI sidebar: 2.1.4+; `opencode` backend: 2.2.5+) |
+| Permission warnings | Verified in the 2.5.1 TUI and desktop app. The [tested iPhone app](docs/permission-review.md#iphone-verification) showed only the command. |
 | `cleanup_temp` tool | 2.0.29+ |
 
 | Mode | Shell tool | File tools | Platform |
@@ -188,7 +189,7 @@ The first snippet belongs in the guard's policy, next to the other groups. `$TMU
 Permission review is off by default. It never denies requests, never saves persistent "always" rules, and never relaxes the sandbox. It only evaluates eligible shell `ask` prompts:
 
 - `off`: Disabled (default).
-- `observe`: Reviews prompts, logs judgments, and displays results in the TUI while still asking you.
+- `observe`: Reviews prompts and logs judgments. You still decide.
 - `auto`: Grants a one-time `allow` when every check clears `confidenceThreshold`; otherwise falls back to the normal prompt.
 
 | Option | Default | Description |
@@ -255,6 +256,7 @@ ln -s ../result/bin/path-lookup bin/path-lookup
 ln -s ../result/bin/cleanup-worker bin/cleanup-worker
 ln -s ../result/bin/secret-guard-launch bin/secret-guard-launch
 bun test tests/*.test.ts
+bun --conditions=browser tests/render-review-prompt.ts  # Headless OpenTUI with the client-side Solid runtime
 ```
 
 ## License

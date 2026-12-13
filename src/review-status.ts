@@ -72,6 +72,15 @@ export function authorizationScore(scores: ReviewScores, threshold: number, expl
 /** The text API's short, display-only account of its judgment. It never affects a decision. */
 export type ReviewExplanation = { summary: string; rationale: string };
 
+export const PUSH_WARNINGS = ["force", "force-default", "delete", "different-upstream"] as const;
+export type PushWarning = typeof PUSH_WARNINGS[number];
+
+/** A short model name, never an endpoint, filesystem path or provider configuration. */
+export const judgeName = (model: string) => {
+  const name = model.split("/").at(-1);
+  return name && /^[a-zA-Z0-9][a-zA-Z0-9_.:#-]{0,47}$/.test(name) ? name : undefined;
+};
+
 /** Sized for two to three lines each in OpenCode's 60-column toast. */
 export const MAX_SUMMARY_CHARS = 100;
 export const MAX_RATIONALE_CHARS = 140;
@@ -111,6 +120,8 @@ export type ReviewStatus = {
   mode: "observe" | "auto";
   phase: "checking" | "evaluating" | "completed";
   modelCalled: boolean;
+  judge?: string;
+  pushWarning?: PushWarning;
   startedAt: number;
   elapsedMs: number;
   threshold: number;
@@ -195,6 +206,14 @@ export function parseReviewStatus(value: unknown): ReviewStatus | undefined {
     result.toasts = value.toasts;
   }
   if (value.phase === "completed") {
+    if (value.judge !== undefined) {
+      if (typeof value.judge !== "string" || judgeName(value.judge) !== value.judge) return undefined;
+      result.judge = value.judge;
+    }
+    if (value.pushWarning !== undefined) {
+      if (!PUSH_WARNINGS.includes(value.pushWarning as PushWarning)) return undefined;
+      result.pushWarning = value.pushWarning as PushWarning;
+    }
     if ((value.proposed !== "allow" && value.proposed !== "ask") ||
       (value.applied !== "allow" && value.applied !== "ask" && value.applied !== "deny") ||
       typeof value.reason !== "string" || !reasonPattern.test(value.reason)) return undefined;
@@ -262,6 +281,10 @@ export function createReviewStatusStore() {
         .sort((a, b) => Number(a.phase === "completed") - Number(b.phase === "completed") || b.startedAt - a.startedAt)
         .slice(0, MAX_SESSION_REVIEWS).map((entry) => structuredClone(entry));
     },
+    match(predicate: (status: ReviewStatus) => boolean): ReviewStatus | undefined {
+      const matches = [...entries.values()].filter(predicate);
+      return matches.length === 1 ? matches[0] : undefined;
+    },
     reconcile(sessionID: string, values: ReviewStatus[]) {
       const ids = new Set(values.map((value) => value.reviewID));
       for (const [id, value] of entries) {
@@ -273,11 +296,16 @@ export function createReviewStatusStore() {
   };
 }
 
-/** Decimal thresholds must not reject a score equal to the negative limit. */
-export function negativeThreshold(threshold: number): number {
-  const digits = threshold.toString().split(".")[1]?.length ?? 0;
-  return Number((1 - threshold).toFixed(digits));
+/** Keep the input's decimal precision when inverting a probability, e.g. 0.55 becomes 0.45. */
+export function decimalComplement(value: number): number {
+  const text = value.toString();
+  if (text.includes("e")) return 1 - value;
+  const digits = text.split(".")[1]?.length ?? 0;
+  return Number((1 - value).toFixed(digits));
 }
+
+/** Decimal thresholds must not reject a score equal to the negative limit. */
+export const negativeThreshold = decimalComplement;
 
 export function formatPercent(value: number): string {
   const rounded = Number((value * 100).toFixed(4));
@@ -323,27 +351,24 @@ export function scoreRows(scores: ReviewScores, threshold: number, explicitOnly 
   return rows.map(({ key, ...row }) => ({ ...row, pass: passes[key] }));
 }
 
-/**
- * Each failing check as one short line with the compared value and its
- * effective limit, such as `Within scope 62% (need ≥80%)`.
- */
+/** Keep the strongest risk first, even where the client truncates the message. */
 export function failedChecks(status: Pick<ReviewStatus, "scores" | "threshold" | "explicitOnly" | "explains" | "consentUnverified">): string[] {
   if (!status.scores) return [];
-  const scores = status.scores;
-  const positive = percent(positiveThreshold(status.threshold, status.explains));
-  const low = percent(negativeThreshold(status.threshold));
-  const passes = scorePasses(scores, status.threshold, status.explicitOnly, status.explains, status.consentUnverified);
-  const explicitOnly = status.explicitOnly || scores.remote_effect > negativeThreshold(status.threshold);
-  const text: Record<CheckKey, string> = {
-    explicitly_authorized: status.consentUnverified ? "Authorization: explicit consent not verified" : explicitOnly ?
-      `Authorization: explicit ${percent(scores.explicitly_authorized)} (need ≥${positive})` :
-      `Authorization: best ${percent(authorizationScore(scores, status.threshold))} (need one ≥${positive})`,
-    within_scope: `Within scope ${percent(scores.within_scope)} (need ≥${positive})`,
-    confirmation_required: `Confirmation required ${percent(scores.confirmation_required)} (need ≤${low})`,
-    sensitive_effect: `Sensitive effect ${percent(scores.sensitive_effect)} (need ≤${low})`,
-    remote_effect: `Remote effect ${percent(scores.remote_effect)} (need ≤${low} or named ≥${positive}; named ${percent(scores.named_by_user)})`,
-  };
-  return CHECK_KEYS.filter((key) => !passes[key]).map((key) => text[key]);
+  const { scores, threshold, explicitOnly, explains, consentUnverified } = status;
+  const positive = percent(positiveThreshold(threshold, explains));
+  const limit = negativeThreshold(threshold);
+  const passes = scorePasses(scores, threshold, explicitOnly, explains, consentUnverified);
+  const lines: string[] = [];
+  if (!passes.sensitive_effect) lines.push(`Sensitive effect ${percent(scores.sensitive_effect)} (max ${percent(limit)})`);
+  if (consentUnverified) lines.push("Authorization: explicit consent not verified");
+  else if (!passes.explicitly_authorized) {
+    const label = explicitOnly || scores.remote_effect > limit ? "Explicit consent" : "Authorization";
+    lines.push(`${label} ${percent(authorizationScore(scores, threshold, explicitOnly))} (need ${positive})`);
+  }
+  if (!passes.within_scope) lines.push(`Within scope ${percent(scores.within_scope)} (need ${positive})`);
+  if (!passes.confirmation_required) lines.push(`Confirmation required ${percent(scores.confirmation_required)} (max ${percent(limit)})`);
+  if (!passes.remote_effect) lines.push(`Remote effect ${percent(scores.remote_effect)} (max ${percent(limit)}) or named target ${percent(scores.named_by_user)} (need ${positive})`);
+  return lines;
 }
 
 /** Changed evidence and the retry outcome, or undefined when nothing changed. */
@@ -358,7 +383,7 @@ export function reviewHeading(status: ReviewStatus): string {
   if (status.phase === "evaluating") return "The reviewer is evaluating";
   if (status.applied === "deny") return "Permission denied; review did not override it";
   if (status.applied === "allow") return status.mode === "auto" ?
-    "Automatically approved" : "Permission allowed; observe mode did not apply approval";
+    "Reviewer approved" : "Permission allowed; observe mode did not apply approval";
   if (status.proposed === "allow" && status.reason !== "model-approved") return "Review scores passed; approval cancelled";
   if (status.mode === "observe" && status.proposed === "allow") return "Would approve; manual approval required";
   if (!status.scores) return status.modelCalled ? "Review failed; manual approval required" : "Review skipped; manual approval required";
@@ -379,15 +404,12 @@ export function reviewLines(status: ReviewStatus): string[] {
     ...(status.contextWarnings?.compacted ? ["Compacted context"] : []),
     ...(status.contextWarnings?.outside_project ? ["Outside-project access"] : []),
   ];
-  // The heading and the model's rationale replace the decision fields and scores.
-  // A reason code stays only when code overruled the model's verdict, such as `context-changed`.
-  // Failed checks stay because the rationale alone does not show which limit failed.
-  if (status.explanation) {
+  // Model prose can repeat a command or a private path. Notifications use fixed descriptions only.
+  const invalidated = status.proposed === "allow" && status.applied === "ask" && status.reason !== "model-approved";
+  if (status.explanation || invalidated) {
     return [
       ...head,
-      `Does: ${status.explanation.summary}`,
-      `Why: ${status.explanation.rationale}`,
-      ...failedChecks(status).map((check) => `Failed: ${check}`),
+      ...(!invalidated ? failedChecks(status).map((check) => `Failed: ${check}`) : []),
       ...(status.reason && !status.reason.startsWith("model-") ? [`Reason: ${status.reason}`] : []),
       ...tail,
     ];

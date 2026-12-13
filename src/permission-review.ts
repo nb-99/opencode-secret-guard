@@ -19,9 +19,12 @@ import { DEFAULT_PERMISSION_REVIEW, type GuardConfig, type PermissionReviewMode,
 import { formatNote, LOG_UNAVAILABLE_NOTE, PAYLOAD_LOG_UNAVAILABLE_NOTE } from "./review-notes.ts";
 import { fileReviewLog, PAYLOAD_LOG_LIMITS, payloadLogPath, reviewLogPath, type ReviewLogWriter, type ReviewRecord } from "./review-log.ts";
 import {
-  approvalBasis, authorizationScore, explanationText, MAX_RATIONALE_CHARS, MAX_SUMMARY_CHARS, negativeThreshold, positiveThreshold,
-  type ApprovalBasis, type ReviewChange, type ReviewExplanation, type ReviewScores,
+  approvalBasis, authorizationScore, decimalComplement, explanationText, MAX_RATIONALE_CHARS, MAX_SUMMARY_CHARS,
+  negativeThreshold, positiveThreshold,
+  judgeName, type ApprovalBasis, type PushWarning, type ReviewChange, type ReviewExplanation, type ReviewScores, type ReviewStatus,
 } from "./review-status.ts";
+import { currentJudgment, promptMessage } from "./review-prompt.ts";
+import { registerReviewPush, type ReviewPush } from "./review-push.ts";
 import { setupReviewStatus, type ReviewRpcContext } from "./review-rpc.ts";
 import { COMPACTED_QUESTIONS, QUESTION_NAMES, REVIEW_QUESTIONS } from "./review-questions.ts";
 import { inspectableVerification, needsExplicitConsent } from "./review-consent.ts";
@@ -147,6 +150,7 @@ export interface ReviewContext extends ReviewRpcContext {
   };
   /** v2.2.5+: stateless generation. A missing method makes the `opencode` API that needs it fail closed. */
   readonly experimental?: {
+    readonly push?: ReviewPush;
     readonly generate?: {
       decisions?(input: unknown): Promise<unknown>;
       text?(input: unknown): Promise<unknown>;
@@ -315,9 +319,9 @@ export function decide(
   const score = Math.min(
     authorizationScore(scores, threshold, explicitOnly),
     scores.within_scope,
-    1 - scores.confirmation_required,
-    1 - scores.sensitive_effect,
-    Math.max(1 - scores.remote_effect, scores.named_by_user),
+    decimalComplement(scores.confirmation_required),
+    decimalComplement(scores.sensitive_effect),
+    Math.max(decimalComplement(scores.remote_effect), scores.named_by_user),
   );
   const basis = approvalBasis(scores, threshold, explicitOnly, explains, supported);
   const consentUnverified = !basis && !supported && scores.explicitly_authorized >= positive;
@@ -497,6 +501,7 @@ interface ActiveReview {
 /** What a review found, for the decision log and the status; codes and counts only. */
 interface ReviewInfo {
   eligible: boolean;
+  pushWarning?: PushWarning;
   routing?: { model: string; route: ReturnType<typeof reviewRoute> };
   changes?: ReviewChange[];
   retried?: boolean;
@@ -901,8 +906,11 @@ export async function setupPermissionReview(
       }
       if (gate.lifted) lift(sessionID, pausedSince);
       const facts = await collect(contexts);
-      const { outsideProject, scratchDirectory } = facts;
+      const { outsideProject, scratchDirectory, git } = facts;
       if (scratchDirectory && !credentials.any(scratchDirectory)) action.scratch_directory = scratchDirectory;
+      if (git?.delete) info.pushWarning = "delete";
+      else if (git?.force) info.pushWarning = git.default_branch && git.default_branch === git.requested_target ? "force-default" : "force";
+      else if (git?.destination_matches_upstream === false) info.pushWarning = "different-upstream";
       if (facts.related_targets) action.related_targets = facts.related_targets;
       if (facts.git) action.git = facts.git;
       if (facts.allRelated) info.related = true;
@@ -1316,8 +1324,12 @@ export async function setupPermissionReview(
         messageID: safeID(evaluation.source?.messageID),
         callID: safeID(evaluation.source?.id),
       });
-      statuses.publish({
+      const model = info.routing?.model ?? primary.model;
+      const judge = modelCalled && !credentials.any(model) ? judgeName(model) : undefined;
+      const completed: ReviewStatus = {
         ...identity, ...withRoot(), ...details, phase: "completed", modelCalled, elapsedMs: Math.max(0, dependencies.now() - started),
+        ...(judge ? { judge } : {}),
+        ...(info.pushWarning && !info.changes?.includes("target") ? { pushWarning: info.pushWarning } : {}),
         proposed: verdict, applied: evaluation.effect, reason: outcome.reason,
         eligible: info.eligible, screened: info.screen !== undefined,
         ...(outcome.scores ? { scores: outcome.scores } : {}),
@@ -1327,17 +1339,18 @@ export async function setupPermissionReview(
         ...(outcome.contextWarnings ? {
           contextWarnings: { compacted: outcome.contextWarnings.compacted, outside_project: outcome.contextWarnings.outside_project },
         } : {}),
-      });
+      };
+      statuses.publish(completed);
       if (evaluation.effect !== "ask") return;
       const notes: string[] = [];
       if (mode === "observe" || !outcome.allow) {
-        const observed = mode === "observe" && !outcome.allow && outcome.score !== undefined ? { score: outcome.score, threshold } : undefined;
+        const observed = mode === "observe" && !outcome.allow && currentJudgment(completed) && outcome.score !== undefined ? { score: outcome.score, threshold } : undefined;
         notes.push(formatNote(mode === "observe" && outcome.allow ? "would allow" : "manual approval", outcome.reason, observed));
       }
       if (!logWritable) notes.push(LOG_UNAVAILABLE_NOTE);
       if (!payloadWritable) notes.push(PAYLOAD_LOG_UNAVAILABLE_NOTE);
       if (notes.length === 0) return;
-      evaluation.message = [evaluation.message, ...notes].filter(Boolean).join("\n");
+      evaluation.message = [promptMessage(completed), evaluation.message, ...notes].filter(Boolean).join("\n");
     });
   } catch {
     stop("unavailable");
@@ -1358,5 +1371,6 @@ export async function setupPermissionReview(
   const models = complex ? `${primary.model} (complex: ${complex.model})` : primary.model;
   say(`${mode} with ${models}, threshold ${threshold}; decision log: ${dependencies.logPath}`);
   if (settings.logPayloads) say(`delivered user messages and review bodies are logged to ${dependencies.payloadLogPath}`);
-  return () => { stop("unloaded"); statuses.dispose(); };
+  const stopPush = registerReviewPush(ctx.experimental?.push, statuses.match);
+  return () => { stopPush(); stop("unloaded"); statuses.dispose(); };
 }

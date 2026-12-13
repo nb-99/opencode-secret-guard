@@ -101,7 +101,8 @@ against the [V2.1.4][v2.1.4-tag] source. No custom OpenCode build is required.
   ([source][v2-tui-host]). The TUI appends a `sidebar.content` section through
   `ctx.ui.slot` ([contract][v2-tui-context], [slot mount][v2-tui-sidebar]).
   The section mounts with the visible sidebar and may require scrolling.
-  It is not part of the native permission prompt.
+  On V2.5.1, `session.composer.top` also shows the [pending review](permission-review.md#permission-warnings)
+  independently of the sidebar.
 - The selectable `session.panel` slot opens explicitly in side or fullscreen mode
   ([contract][v2-tui-context]). This plugin uses the sidebar instead.
 - The server registers `JevRpc` with ID `opencode-secret-guard.jev`.
@@ -129,7 +130,7 @@ against the [V2.1.4][v2.1.4-tag] source. No custom OpenCode build is required.
   absent session review IDs and preserves newer live updates received during the read.
   A separate live-only phase history deduplicates toasts.
   Snapshots neither replay old toasts nor consume a later live completion toast.
-- The sidebar shows up to four session reviews, active first and then newest.
+- The sidebar shows session totals and the latest review, with active reviews first.
   Every incoming `ask` produces checking and completion status, including
   skipped file, MCP and delegated-session requests. Only eligible shell-tool
   `shell` and `external_directory` checks call Jev.
@@ -140,7 +141,8 @@ against the [V2.1.4][v2.1.4-tag] source. No custom OpenCode build is required.
   Solid/OpenTUI modules through OpenTUI's
   [runtime plugin configuration][opentui-runtime-configure].
   Development and typecheck dependencies pin the UI declarations separately.
-- `ctx.ui.toast.show` displays each unique live phase and fixed `Next:` remedy text.
+- `ctx.ui.toast.show` reports live phases according to `toasts` and includes fixed `Next:` remedy text.
+  A visible matching prompt replaces the completion toast.
   The separate `permission.asked` listener still deduplicates decision-log and
   payload-log warnings for 10 minutes. An automatic approval has no prompt,
   so a failed log write can still lack a TUI log warning.
@@ -291,10 +293,8 @@ against live Jev responses, including summary-only ask-first restrictions.
 Reviewer stderr is not shown by default: the inspected V2.0.20 managed service
 discards it after startup (`packages/client/src/service-contender.ts`).
 A standalone server passes it through only with `--print-logs`
-(`packages/cli/src/services/standalone.ts`). The V2.0.20 TUI and desktop app
-do not display permission request `message` notes. The companion instead uses
-the sidebar and event-driven toasts described above, with a separate
-`permission.asked` listener for log warnings.
+(`packages/cli/src/services/standalone.ts`). Unlike the V2.0.20 desktop app,
+the V2.5.1 desktop approval dock displays permission request `message` notes.
 
 ## Source versions
 
@@ -302,11 +302,16 @@ Hook and tool contracts were read from [V2 2.0.16][v2-tag] and
 [V1 1.18.33][v1-tag], with V1 1.18.29 source used for minimum-version behavior.
 Plugin path loading was also checked at the `v2` branch head with
 `@opencode/plugin` 2.0.19. The [V2 plugin docs][plugins] and
-[migration guide][migrate] describe the public API. Live evidence above pins
-the tested host to V2 2.0.20.
+[migration guide][migrate] describe the public API. The original live migration
+checks above used V2 2.0.20.
 Review UI, event routing and reconnect contracts were checked against the
 tagged V2.1.4 source. Shared UI runtime mappings were checked against OpenTUI
-0.6.8. These source checks do not establish live OpenCode behavior.
+0.6.8. The [permission warning](permission-review.md#permission-warnings) uses the
+TUI composer slot, desktop GUI bundle and phone push hook checked against
+[V2.5.1](https://github.com/anomalyco/opencode/tree/v2.5.1). On macOS, the 2.5.1
+TUI and desktop dock showed the same 55% warning for a simulated review. The
+desktop pill appeared above the dock. Rejecting the request on desktop cleared
+the TUI warning.
 
 [migrate]: https://opencode.ai/v2/docs/build/plugins/migrate-v1
 [plugins]: https://opencode.ai/v2/docs/build/plugins

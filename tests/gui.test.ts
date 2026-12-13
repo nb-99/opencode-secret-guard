@@ -1,0 +1,481 @@
+import { describe, expect, mock, test } from "bun:test";
+import guiDefault, {
+  composerPillView,
+  pendingPermissions,
+  setupGui,
+  type ComposerPillView,
+  type GuiContext,
+  type GuiHostModules,
+  type GuiSession,
+  type SolidModule,
+} from "../src/gui.ts";
+import { promptMessage, type PendingPermission } from "../src/review-prompt.ts";
+import type { ReviewStatus } from "../src/review-status.ts";
+import { createReviewSummaryStore } from "../src/review-summary.ts";
+
+const SCORES_HIGH_RISK = {
+  explicitly_authorized: 0.24,
+  within_scope: 0.91,
+  confirmation_required: 0.05,
+  sensitive_effect: 0.98,
+  remote_effect: 0.04,
+  named_by_user: 0.2,
+  read_only: 0,
+  local_reversible: 0,
+};
+
+const SCORES_CONFIRM = {
+  explicitly_authorized: 0.72,
+  within_scope: 0.92,
+  confirmation_required: 0.05,
+  sensitive_effect: 0.02,
+  remote_effect: 0.02,
+  named_by_user: 0.2,
+  read_only: 0,
+  local_reversible: 0,
+};
+
+const SCORES_PASS = {
+  explicitly_authorized: 0.95,
+  within_scope: 0.95,
+  confirmation_required: 0.02,
+  sensitive_effect: 0.02,
+  remote_effect: 0.02,
+  named_by_user: 0.95,
+  read_only: 0,
+  local_reversible: 0,
+};
+
+function status(overrides: Partial<ReviewStatus> = {}): ReviewStatus {
+  return {
+    reviewID: "rev-000000000001",
+    sessionID: "session-1",
+    workspaceID: null,
+    messageID: "msg-1",
+    callID: "call-1",
+    action: "bash",
+    mode: "auto",
+    phase: "completed",
+    modelCalled: true,
+    startedAt: 1_000,
+    elapsedMs: 120,
+    threshold: 0.9,
+    explains: true,
+    proposed: "ask",
+    applied: "ask",
+    reason: "model-sensitive-effect",
+    scores: SCORES_HIGH_RISK,
+    judge: "claude-haiku-5.5#low",
+    ...overrides,
+  };
+}
+
+function reviewedPermission(reviewStatus: ReviewStatus, overrides: Partial<PendingPermission> = {}): PendingPermission {
+  const note =
+    reviewStatus.mode === "observe" && reviewStatus.proposed === "allow"
+      ? `secret-guard review: would allow (${reviewStatus.reason ?? "model-approved"})`
+      : `secret-guard review: manual approval (${reviewStatus.reason ?? "model-sensitive-effect"})`;
+  return {
+    id: `perm-${reviewStatus.reviewID}`,
+    sessionID: reviewStatus.sessionID,
+    action: reviewStatus.action,
+    source: { type: "tool", messageID: reviewStatus.messageID ?? "msg-1", id: reviewStatus.callID ?? "call-1" },
+    message: `${promptMessage(reviewStatus)}\n${note}`,
+    ...overrides,
+  };
+}
+
+function makeSession(options: {
+  id?: string;
+  directory?: string;
+  workspaceID?: string;
+  family?: string[];
+  permissions?: Record<string, PendingPermission[]>;
+  snapshot?: (input: { sessionID: string }, opts?: { location?: { directory: string; workspaceID?: string }; signal?: AbortSignal }) => Promise<unknown>;
+} = {}): GuiSession {
+  const id = options.id ?? "session-1";
+  const directory = options.directory ?? "/synthetic/project";
+  return {
+    id,
+    location: { directory, ...(options.workspaceID ? { workspaceID: options.workspaceID } : {}) },
+    server: {
+      connected: true,
+      client: { rpc: () => ({ snapshot: options.snapshot ?? (async () => ({ reviews: [] })) }) },
+      data: {
+        session: {
+          family: () => options.family ?? [id],
+          permission: {
+            list: (sessionID: string) => options.permissions?.[sessionID],
+          },
+        },
+      },
+    },
+  };
+}
+
+type FakeNode = {
+  component: string;
+  props: Record<string, unknown>;
+  children: unknown;
+};
+
+function createFakeSolid(): { solid: SolidModule; solidWeb: { Dynamic(props: Record<string, unknown>): FakeNode }; cleanup: () => void } {
+  const cleanups: (() => void)[] = [];
+  let activeEffect: (() => void) | undefined;
+  const solid: SolidModule = {
+    createComponent(component, props) {
+      return component(props);
+    },
+    createEffect(fn) {
+      const run = () => {
+        const previous = activeEffect;
+        activeEffect = run;
+        try {
+          fn();
+        } finally {
+          activeEffect = previous;
+        }
+      };
+      run();
+    },
+    createSignal<T>(initial: T) {
+      let value = initial;
+      const subscribers = new Set<() => void>();
+      const get = () => {
+        if (activeEffect) subscribers.add(activeEffect);
+        return value;
+      };
+      const set = (next: T | ((prev: T) => T)) => {
+        value = typeof next === "function" ? (next as (prev: T) => T)(value) : next;
+        for (const fn of [...subscribers]) fn();
+        return value;
+      };
+      return [get, set];
+    },
+    onCleanup(fn) {
+      cleanups.push(fn);
+    },
+  };
+  const solidWeb = {
+    Dynamic(props: Record<string, unknown>): FakeNode {
+      return {
+        component: String(props.component),
+        props,
+        get children() {
+          return props.children;
+        },
+      };
+    },
+  };
+  return {
+    solid,
+    solidWeb,
+    cleanup: () => {
+      for (const fn of cleanups.splice(0)) fn();
+    },
+  };
+}
+
+function collectText(node: unknown): string[] {
+  if (node === null || node === undefined || typeof node === "boolean") return [];
+  if (typeof node === "string" || typeof node === "number") return [String(node)];
+  if (Array.isArray(node)) return node.flatMap(collectText);
+  if (typeof node === "object" && "children" in node) return collectText((node as FakeNode).children);
+  return [];
+}
+
+function findNode(node: unknown, predicate: (n: FakeNode) => boolean): FakeNode | undefined {
+  if (!node || typeof node !== "object") return undefined;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const match = findNode(item, predicate);
+      if (match) return match;
+    }
+    return undefined;
+  }
+  const candidate = node as FakeNode;
+  if (typeof candidate.component === "string" && predicate(candidate)) return candidate;
+  return findNode(candidate.children, predicate);
+}
+
+describe("GUI plugin entry", () => {
+  test("default export provides setup without top-level host requires", () => {
+    expect(typeof guiDefault.setup).toBe("function");
+    expect(guiDefault.setup).toBe(setupGui);
+  });
+});
+
+describe("ComposerPill pending reviews", () => {
+  test("shows colored pill and expandable rows for a single high-risk request", () => {
+    const highRisk = status();
+    const request = reviewedPermission(highRisk);
+    const session = makeSession({ permissions: { "session-1": [request] } });
+    const opened: GuiSession[] = [];
+
+    const view = composerPillView(session, (s) => opened.push(s));
+    expect(view).toBeDefined();
+    expect(view!.label).toBe("High risk · bash");
+    expect(view!.tone).toBe("danger");
+    expect(view!.icon).toBe("warning");
+    expect(view!.title).toBe("High risk · bash (claude-haiku-5.5#low)");
+    expect(view!.rows?.map((r) => r.label)).toEqual([
+      "Sensitive effect 98% (max 10%)",
+      "Authorization 24% (need 80%)",
+      "Judge",
+      "Open review history",
+    ]);
+    expect(view!.rows?.find((r) => r.id === "judge")?.detail).toBe("claude-haiku-5.5#low");
+    view!.rows?.find((r) => r.id === "open-history")?.run?.();
+    expect(opened).toEqual([session]);
+  });
+
+  test("maps warning, info, and success review tones accurately", () => {
+    const cases: [ReviewStatus, string, ComposerPillView["tone"], string][] = [
+      [
+        status({ reviewID: "rev-warn", reason: "model-not-authorized", scores: SCORES_CONFIRM, judge: "gpt-6-luna#low" }),
+        "Confirmation needed · bash",
+        "warning",
+        "warning",
+      ],
+      [
+        status({ reviewID: "rev-info", modelCalled: false, reason: "deadline", scores: undefined, judge: undefined }),
+        "Review unavailable · bash",
+        undefined,
+        "info",
+      ],
+      [
+        status({
+          reviewID: "rev-pass",
+          mode: "observe",
+          proposed: "allow",
+          applied: "ask",
+          reason: "model-approved",
+          scores: SCORES_PASS,
+          judge: "gpt-6-luna#low",
+        }),
+        "Would approve · bash",
+        "success",
+        "circle-check",
+      ],
+    ];
+
+    for (const [reviewStatus, expectedLabel, expectedTone, expectedIcon] of cases) {
+      const session = makeSession({ permissions: { "session-1": [reviewedPermission(reviewStatus)] } });
+      const view = composerPillView(session);
+      expect(view?.label).toBe(expectedLabel);
+      expect(view?.tone).toBe(expectedTone);
+      expect(view?.icon).toBe(expectedIcon);
+    }
+  });
+
+  test("returns undefined when pending permissions carry no valid guard review", () => {
+    const session = makeSession({
+      permissions: {
+        "session-1": [
+          { id: "p-1", sessionID: "session-1", action: "bash", message: "Ordinary plugin message" },
+          { id: "p-2", sessionID: "session-1", action: "bash", message: "High risk · fabricated\nsecret-guard review: manual approval (model-sensitive-effect)" },
+        ],
+      },
+    });
+    expect(composerPillView(session)).toBeUndefined();
+  });
+
+  test("includes subagent and grandchild pending permissions from the session tree", () => {
+    const subStatus = status({ sessionID: "sub-2", rootSessionID: "session-1", reviewID: "rev-sub-2" });
+    const session = makeSession({
+      id: "session-1",
+      family: ["session-1", "sub-1", "sub-2"],
+      permissions: {
+        "sub-2": [reviewedPermission(subStatus)],
+        "other-session": [reviewedPermission(status({ sessionID: "other-session", reviewID: "rev-other" }))],
+      },
+    });
+
+    expect(pendingPermissions(session).map((p) => p.id)).toEqual(["perm-rev-sub-2"]);
+    const view = composerPillView(session);
+    expect(view?.label).toBe("High risk · bash");
+    expect(view?.rows?.find((r) => r.id === "source")).toEqual({ id: "source", label: "Source", detail: "subagent" });
+  });
+
+  test("withholds per-request scores when multiple permissions are pending", () => {
+    const confirm = status({ reviewID: "rev-1", reason: "model-not-authorized", scores: SCORES_CONFIRM, judge: "gpt-6-luna#low" });
+    const subRisk = status({
+      reviewID: "rev-2",
+      sessionID: "sub-1",
+      rootSessionID: "session-1",
+      action: "git",
+      reason: "model-sensitive-effect",
+      scores: SCORES_HIGH_RISK,
+    });
+    const session = makeSession({
+      id: "session-1",
+      family: ["session-1", "sub-1"],
+      permissions: {
+        "session-1": [reviewedPermission(confirm)],
+        "sub-1": [reviewedPermission(subRisk)],
+      },
+    });
+
+    const view = composerPillView(session);
+    expect(view).toBeDefined();
+    expect(view!.label).toBe("2 pending reviews");
+    expect(view!.tone).toBe("danger");
+    expect(view!.icon).toBe("warning");
+    expect(view!.rows).toEqual([
+      { id: "request-perm-rev-1", label: "bash · Confirmation needed", icon: "warning", tone: "warning", detail: "gpt-6-luna#low" },
+      { id: "request-perm-rev-2", label: "git · High risk", icon: "warning", tone: "danger", detail: "subagent" },
+    ]);
+    for (const row of view!.rows ?? []) {
+      expect(row.label).not.toContain("%");
+    }
+  });
+
+  test("treats one reviewed and one unreviewed pending request as ambiguous", () => {
+    const reviewed = reviewedPermission(status({ reviewID: "rev-1", scores: SCORES_HIGH_RISK }));
+    const unreviewed: PendingPermission = { id: "perm-plain", sessionID: "session-1", action: "edit", message: "Allow edit?" };
+    const session = makeSession({ permissions: { "session-1": [unreviewed, reviewed] } });
+
+    const view = composerPillView(session);
+    expect(view?.label).toBe("1 of 2 pending reviewed");
+    expect(view?.tone).toBe("danger");
+    expect(view?.rows?.every((row) => !row.label.includes("%"))).toBe(true);
+  });
+});
+
+describe("setupGui fake host integration", () => {
+  test("registers ComposerPill, Style, side Panel, MenuItem, and Command, renders history, and cleans up", async () => {
+    const tokens = {
+      ComposerPill: Symbol("ComposerPill"),
+      Panel: Symbol("Panel"),
+      MenuItem: Symbol("MenuItem"),
+      Command: Symbol("Command"),
+      Style: Symbol("Style"),
+    };
+    const summaries = createReviewSummaryStore();
+    const done = status({ reviewID: "rev-done", explanation: { summary: "Updates a remote ref.", rationale: "The change may discard commits." } });
+    const summary = summaries.add(done)!;
+    const active = status({
+      reviewID: "rev-live",
+      phase: "evaluating",
+      proposed: undefined,
+      applied: undefined,
+      reason: undefined,
+      scores: undefined,
+    });
+
+    let snapshotCalls = 0;
+    const snapshot = mock(async (_input: { sessionID: string }) => {
+      snapshotCalls++;
+      return { reviews: [active, done], summary };
+    });
+    const session = makeSession({
+      permissions: { "session-1": [reviewedPermission(done)] },
+      snapshot,
+    });
+
+    const added = new Map<unknown, unknown[]>();
+    const disposed: unknown[] = [];
+    const layoutOpened: unknown[] = [];
+    const ctx: GuiContext = {
+      id: "opencode-secret-guard",
+      sessions: { current: () => session },
+      layout: {
+        open: (key, s, opts) => { layoutOpened.push([key, s.id, opts]); },
+        state: () => "closed",
+      },
+      add(registry, item) {
+        const list = added.get(registry) ?? [];
+        list.push(item);
+        added.set(registry, list);
+        return () => { disposed.push(registry); };
+      },
+    };
+
+    const fakeSolid = createFakeSolid();
+    const modules: GuiHostModules = {
+      gui: tokens,
+      solid: fakeSolid.solid,
+      solidWeb: fakeSolid.solidWeb,
+    };
+
+    const cleanup = setupGui(ctx, modules);
+    expect(added.get(tokens.ComposerPill)).toHaveLength(1);
+    expect(added.get(tokens.Style)).toHaveLength(1);
+    expect(added.get(tokens.Panel)).toHaveLength(1);
+    expect(added.get(tokens.MenuItem)).toHaveLength(1);
+    expect(added.get(tokens.Command)).toHaveLength(1);
+
+    // Pill opens the side panel via layout.open.
+    const pill = added.get(tokens.ComposerPill)![0] as { show(input: { session: GuiSession }): ComposerPillView | undefined };
+    const pillView = pill.show({ session });
+    expect(pillView?.tone).toBe("danger");
+    expect(JSON.stringify(pillView)).not.toContain("Updates a remote ref.");
+    pillView?.rows?.find((row) => row.id === "open-history")?.run?.();
+    expect(layoutOpened).toEqual([["opencode-secret-guard:review-history", "session-1", { tab: "select" }]]);
+
+    // Panel list returns a stable cached tab only when open.
+    const panel = added.get(tokens.Panel)![0] as {
+      id: string;
+      region: string;
+      list(input: { open: string[] }): { id: string; title: string }[];
+      render(props: { session: GuiSession }): FakeNode;
+    };
+    expect(panel.region).toBe("side");
+    expect(panel.list({ open: [] })).toEqual([]);
+    const tabA = panel.list({ open: ["review-history"] })[0];
+    const tabB = panel.list({ open: ["review-history"] })[0];
+    expect(tabA).toBe(tabB);
+
+    // Panel render loads JevRpc snapshot and displays summary + completed reviewPrompt output.
+    const rendered = panel.render({ session });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(snapshotCalls).toBe(1);
+    const text = collectText(rendered).join("\n");
+    expect(text).toContain("Session summary");
+    expect(text).toContain("High risk");
+    expect(text).toContain("Judge: claude-haiku-5.5#low");
+    expect(text).toContain("Sensitive effect 98% (max 10%)");
+    expect(text).toContain("Judge's explanation: Updates a remote ref. The change may discard commits.");
+    expect(text).toContain("In progress (evaluating)");
+
+    // Clicking Refresh re-fetches the snapshot.
+    const refreshButton = findNode(rendered, (node) => node.component === "button" && node.props["data-slot"] === "refresh");
+    expect(refreshButton).toBeDefined();
+    (refreshButton!.props.onClick as () => void)();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(snapshotCalls).toBe(2);
+
+    // MenuItem and Command work.
+    const menuItem = (added.get(tokens.MenuItem)![0] as () => { run(): void; opened: boolean })();
+    expect(menuItem.opened).toBe(false);
+    menuItem.run();
+    const command = (added.get(tokens.Command)![0] as () => { run(): void; enabled: boolean })();
+    expect(command.enabled).toBe(true);
+    command.run();
+    expect(layoutOpened).toHaveLength(3);
+
+    cleanup();
+    fakeSolid.cleanup();
+    expect(disposed).toHaveLength(5);
+  });
+
+  test("partial host without Solid registers only ComposerPill without throwing", () => {
+    const ComposerPill = Symbol("ComposerPill");
+    const added: unknown[] = [];
+    const ctx: GuiContext = {
+      id: "opencode-secret-guard",
+      add(_registry, item) {
+        added.push(item);
+        return () => {};
+      },
+    };
+    const cleanup = setupGui(ctx, { gui: { ComposerPill } });
+    expect(added).toHaveLength(1);
+    const pill = added[0] as { show(input: { session: GuiSession }): ComposerPillView | undefined };
+    const session = makeSession({ permissions: { "session-1": [reviewedPermission(status())] } });
+    const view = pill.show({ session });
+    expect(view?.rows?.some((row) => row.id === "open-history")).toBe(false);
+    cleanup();
+  });
+
+});
