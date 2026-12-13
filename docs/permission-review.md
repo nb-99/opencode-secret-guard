@@ -484,6 +484,8 @@ Records have one of four `event` values:
     authorization: `explicit`, `read-only` or `local-reversible`.
   - `explicitOnly`: `true` when code allowed only `explicit`; see
     [How a request is approved](#how-a-request-is-approved).
+  - `consentUnverified`: `true` when the explicit score passed but required
+    consent evidence was missing or invalid, even if another check failed first.
 - `reply`: your answer to a prompt the plugin saw: `reply` (`once`, `always` or
   `reject`), the permission `action`, and the `sessionID`, `messageID` and
   `callID` of the tool call. When the plugin reviewed the call, these match its
@@ -988,7 +990,9 @@ does not pause review.
 - **Older refusals** go to the model as `prior_refusals`: `tool`, `command`,
   `directory`, `kind`, `feedback`, `live_feedback`, `user_messages_after` and
   `same_as_pending` (the same command and directory as the pending action).
-  The newest 8 are sent.
+  The reviewer keeps the newest 8 and every older refusal that matches the
+  pending command and directory. The consent check uses all matches, even
+  when the request budget limits what the model sees.
 - **Lifting.** A later message of yours that clearly covers the refused action
   lifts the refusal, also for the same command. For example, you reject
   `git push`, review the change, and then write `push it and open a PR`. The
@@ -1168,8 +1172,13 @@ claiming you asked for that script. The reviewer does not load files from disk
 to supply missing code. With two models, these commands use the complex judge.
 
 Temporary copies, edits, redirects and cleanup such as `rm` can qualify under
-the verified scratch root. A command can use `cd` with `&&` to enter scratch
-or a verified related directory. A `cp` source must pass the file guard's read
+the verified scratch root. The reviewer withholds the scratch exception if the
+root contains the project, a listed worktree or reference, or a target checkout
+you named.
+It rejects hard-linked write targets, including files inside a `cp` destination
+directory. A command can use `cd` with `&&` to enter scratch or a verified
+related directory. A preceding `||` can skip a `cd` or a script write, so the
+reviewer cannot rely on that step. A `cp` source must pass the file guard's read
 check and resolve inside the project, scratch or a verified related directory.
 Code rechecks the root and supported shell operands before approval.
 The judge must assess paths computed inside scripts. The

@@ -162,7 +162,7 @@ describe("review RPC boundary", () => {
       anyOf: [{ type: "string", minLength: 1, maxLength: 80 }, { type: "null" }],
     });
     expect(Object.keys(JevRpc.events.review.schema.properties).sort()).toEqual([
-      "action", "applied", "callID", "changes", "contextWarnings", "elapsedMs", "eligible", "explains", "explanation", "explicitOnly", "messageID", "mode", "modelCalled",
+      "action", "applied", "callID", "changes", "consentUnverified", "contextWarnings", "elapsedMs", "eligible", "explains", "explanation", "explicitOnly", "messageID", "mode", "modelCalled",
       "phase", "proposed", "reason", "related", "retried", "reviewID", "rootSessionID", "scores", "screened", "sessionID", "startedAt", "threshold", "toasts", "workspaceID",
     ]);
     publisher.dispose();

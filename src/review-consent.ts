@@ -711,15 +711,17 @@ export function inspectableVerification(action: ActionEvidence, scratch: Scratch
   let changedDirectory = false;
   for (const step of steps) {
     const start = rest.indexOf(step.command);
-    const operator = rest.slice(0, start);
+    const operator = rest.slice(0, start).trim();
     rest = rest.slice(start + step.command.length);
     // A failed cd can leave the next statement in the original directory.
     // Only an immediate script invocation can cross that statement boundary.
-    const uncertain = changedDirectory && operator.trim() !== "&&" && !step.receivesPipe;
+    const uncertain = changedDirectory && operator !== "&&" && !step.receivesPipe;
+    // In `a || b && c`, c can run even when the shell skipped b.
+    const guarded = !operator.includes("||") && /^\s*&&/.test(rest);
     if (uncertain && !generated) return false;
     if (step.command.startsWith("cd ")) {
       const dir = shellWords(step.command);
-      if (changedDirectory || step.receivesPipe || !/^\s*&&/.test(rest) || dir?.length !== 2 || !path.isAbsolute(dir[1]!) ||
+      if (changedDirectory || step.receivesPipe || !guarded || dir?.length !== 2 || !path.isAbsolute(dir[1]!) ||
           (!inScratch(scratch, dir[1]!) && !related.some((target) => target.directory === dir[1]))) return false;
       cwd = dir[1]!;
       changedDirectory = true;
@@ -749,7 +751,7 @@ export function inspectableVerification(action: ActionEvidence, scratch: Scratch
       if (output[2] !== "/dev/null" && !disposable(output[2]!)) return false;
       line = line.slice(0, output.index);
       if (heredoc && line === "cat" && output[1] === ">" && !step.receivesPipe) {
-        generated = { file: path.resolve(cwd, output[2]!), guarded: /^\s*&&/.test(rest) };
+        generated = { file: path.resolve(cwd, output[2]!), guarded };
       }
     }
     if (segmentAllows(line, 0)) continue;

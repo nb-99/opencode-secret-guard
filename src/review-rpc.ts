@@ -82,6 +82,7 @@ const status = {
     eligible: { type: "boolean" },
     screened: { type: "boolean" },
     explicitOnly: { type: "boolean" },
+    consentUnverified: { type: "boolean" },
     changes: { type: "array", items: { enum: [...REVIEW_CHANGES] }, maxItems: REVIEW_CHANGES.length },
     retried: { type: "boolean" },
     related: { type: "boolean" },

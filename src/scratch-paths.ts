@@ -21,7 +21,7 @@ export function sameScratchRoot(a: ScratchRoot, b: ScratchRoot): boolean {
 }
 
 /** Walk from a verified root. Only ENOENT permits a not-yet-created suffix. */
-export function scratchDescendant(root: string, relative: string): string {
+export function scratchDescendant(root: string, relative: string, disposable = false): string {
   const parts = relative.split(path.sep);
   if (path.isAbsolute(relative) || /[\0\r\n\\]/.test(relative) || parts.some((part) => !part || part === "." || part === "..")) {
     throw new Error(`expected a relative descendant path, got ${JSON.stringify(relative)}`);
@@ -38,13 +38,15 @@ export function scratchDescendant(root: string, relative: string): string {
     }
     if (stat.isSymbolicLink()) throw new Error(`symlink operand or ancestor: ${relative}`);
     if (index < parts.length - 1 && !stat.isDirectory()) throw new Error(`not a directory: ${relative}`);
+    // A write through a second name can change a file outside scratch.
+    if (disposable && !stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1)) throw new Error(`not disposable: ${relative}`);
     if (fs.realpathSync(current) !== current) throw new Error(`target changed during validation: ${relative}`);
   }
   return current;
 }
 
 /** A host path may spell the root's parent through an alias, such as /tmp on macOS. */
-export function inScratch(root: ScratchRoot | undefined, target: string, descendantOnly = false): boolean {
+export function inScratch(root: ScratchRoot | undefined, target: string, disposable = false): boolean {
   if (!root || !path.isAbsolute(target) || target.split(path.sep).includes("..") || /[\0\r\n\\*?\[\]{}()]/.test(target)) return false;
   const absolute = path.resolve(target);
   try {
@@ -62,8 +64,8 @@ export function inScratch(root: ScratchRoot | undefined, target: string, descend
       }
       if (!isInside(absolute, spelling)) return false;
     }
-    if (absolute === spelling) return !descendantOnly;
-    scratchDescendant(root.root, path.relative(spelling, absolute));
+    if (absolute === spelling) return !disposable;
+    scratchDescendant(root.root, path.relative(spelling, absolute), disposable);
     return true;
   } catch {
     return false;
