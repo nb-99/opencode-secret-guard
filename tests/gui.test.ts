@@ -448,9 +448,11 @@ describe("setupGui fake host integration", () => {
     expect(text).toContain("Judge claude-haiku-5.5#low");
     expect(text).toContain("This session\n2\nreviews\n1 approved\n1 manual");
     expect(text).toContain("Checks · pass rate over 2 scored\nConsent\n1/2");
-    expect(text).toContain("Recent\nReviewing\nbash\nApproved\nbash");
+    // The review awaiting you stays in Recent, with the details the card above leaves out.
+    expect(text).toContain("Recent\nReviewing\nbash\nHigh risk\nbash\nAwaiting you");
+    expect(text).toContain("Judge's explanation · claude-haiku-5.5#low\nUpdates a remote ref.");
+    expect(text).toContain("Approved\nbash");
     expect(text).toContain("Judge's explanation · claude-haiku-5.5#low\nReads a file. The user asked for it.");
-    expect(text).not.toContain("Updates a remote ref.");
 
     // Clicking Refresh re-fetches the snapshot; without the host's UI kit it is a plain button.
     const refreshButton = findNode(rendered, (node) => node.component === "button");
@@ -535,16 +537,66 @@ describe("setupGui fake host integration", () => {
   });
 
   test("the attention style outlines the dock and the pill this plugin titled", () => {
-    expect(attentionCss(undefined)).toBeUndefined();
-    expect(attentionCss("pass")).toBeUndefined();
-    const css = attentionCss("warning")!;
+    expect(attentionCss(undefined, undefined)).toBeUndefined();
+    expect(attentionCss("pass", "pass")).toBeUndefined();
+    // Several pending requests color the pill only: the dock shows one request, which may be another one.
+    expect(attentionCss("high", undefined)).not.toContain("dock-prompt");
+    expect(attentionCss("high", undefined)).toContain("color: var(--sg-high)");
+    expect(attentionCss("high", "confirm")).toContain("0 0 0 1.5px var(--sg-confirm)");
+    const css = attentionCss("warning", "warning")!;
     expect(css).toContain('[data-component="dock-prompt"][data-kind="permission"]');
     expect(css).toContain("0 0 0 1.5px var(--sg-warning)");
     const selector = /\[data-slot="session-plugin-pill"\]\[aria-label\^="([^"]+)"\]/.exec(css)?.[1];
     const pill = composerPillView(makeSession({ permissions: { "session-1": [reviewedPermission(status())] } }), { icon: (key) => key });
     expect(selector).toBe("Guard · ");
     expect(pill?.title).toStartWith(selector!);
-    for (const severity of ["high", "confirm", "unavailable"] as const) expect(attentionCss(severity)).toContain(`var(--sg-${severity})`);
+    for (const severity of ["high", "confirm", "unavailable"] as const) expect(attentionCss(severity, severity)).toContain(`var(--sg-${severity})`);
+  });
+
+  test("the pill loads a review already running when it attaches, and again after a reconnect", async () => {
+    const ComposerPill = Symbol("ComposerPill");
+    const added: unknown[] = [];
+    let emit!: (type: string) => void;
+    let snapshots = 0;
+    const evaluating = status({ phase: "evaluating", proposed: undefined, applied: undefined, reason: undefined, scores: undefined });
+    const base = makeSession({ snapshot: async () => { snapshots++; return { reviews: [evaluating] }; } });
+    const session: GuiSession = {
+      ...base,
+      server: { ...base.server, data: { ...base.server.data, listen(handler) {
+        emit = (type) => handler({ details: { type } });
+        return () => {};
+      } } },
+    };
+    const cleanup = setupGui({ id: "opencode-secret-guard", add(_registry, item) { added.push(item); return () => {}; } }, { gui: { ComposerPill } });
+    const pill = added[0] as { show(input: { session: GuiSession }): ComposerPillView | undefined };
+    expect(pill.show({ session })).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(pill.show({ session })?.label).toBe("Reviewing bash…");
+    expect(snapshots).toBe(1);
+    emit("server.connected");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(snapshots).toBe(2);
+    expect(pill.show({ session })?.label).toBe("Reviewing bash…");
+    cleanup();
+  });
+
+  test("the dock takes a color only while one request is pending", () => {
+    const Style = Symbol("Style");
+    const styles: unknown[] = [];
+    let current = makeSession({ permissions: { "session-1": [reviewedPermission(status())] } });
+    const cleanup = setupGui({
+      id: "opencode-secret-guard", sessions: { current: () => current },
+      add(_registry, item) { styles.push(item); return () => {}; },
+    }, { gui: { Style } });
+    const attention = styles[1] as () => string | undefined;
+    expect(attention()).toContain('[data-component="dock-prompt"]');
+    const confirm = status({ reviewID: "confirm", callID: "call-2", reason: "model-not-authorized", scores: SCORES_CONFIRM });
+    current = makeSession({ family: ["session-1", "child"], permissions: {
+      "session-1": [reviewedPermission(status())], child: [reviewedPermission({ ...confirm, sessionID: "child" })],
+    } });
+    expect(attention()).not.toContain("dock-prompt");
+    expect(attention()).toContain("color: var(--sg-high)");
+    cleanup();
   });
 
 });

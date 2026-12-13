@@ -569,7 +569,7 @@ describe("review display boundary", () => {
       ...completed({ reason: "auth-rejected" }), response: "synthetic-private-auth-response",
     });
     expect(ui.toasts[0]!.message).toBe([
-      "OpenCode Zen rejected the saved key", "Next: Replace the key in OpenCode.", "Details in the Guard sidebar.",
+      "The reviewer API rejected the saved key", "Next: Replace the OpenCode Zen key in OpenCode, or the endpoint key in apiKeyFile.", "Details in the Guard sidebar.",
     ].join("\n"));
     expect(ui.display.snapshot("session-1")).toEqual([completed({ reason: "auth-rejected" })]);
     expect(JSON.stringify(ui.toasts)).not.toContain("synthetic-private-auth-response");
@@ -1010,6 +1010,13 @@ describe("reviewToast", () => {
     expect(view(reviewToast({ ...denied, pushWarning: "force" }))).toEqual({
       title: "Denied · bash", message: "Force push may discard remote commits.\nDenied; the review did not override it.", variant: "error",
     });
+  });
+
+  test("missing consent evidence is not reported as a request you did not make", () => {
+    const unverified = completed({ reason: "consent-unverified", consentUnverified: true, scores: { ...passing, explicitly_authorized: 0.98 } });
+    expect(reviewToast(unverified).message).toStartWith("Your consent could not be verified.\n");
+    expect(reviewToast(completed({ reason: "model-not-authorized", scores: { ...passing, explicitly_authorized: 0.4 } })).message)
+      .toStartWith("You did not clearly ask for this (40%).\n");
   });
 
   test("a settled request has no next step, a pending one has the fixed step", () => {

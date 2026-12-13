@@ -15,7 +15,7 @@ import {
 } from "./review-status.ts";
 import { checkRates, outcomeShares, reviewContext, reviewIndicator, reviewNextStep, type ReviewSummary } from "./review-summary.ts";
 import {
-  CHECKS, INDICATORS, MARKS, nextText, PILL_TONES, REVIEWING_PHASES, strongest,
+  CHECKS, failureSentence, INDICATORS, MARKS, nextText, PILL_TONES, REVIEWING_PHASES, strongest,
   type FailedCheck, type Indicator, type Severity, type Tone,
 } from "./review-vocabulary.ts";
 
@@ -294,24 +294,29 @@ const PANEL_CSS = `
 [data-secret-guard-panel] [data-sg="empty"] b { color: var(--v2-text-text-base); }
 `.trim();
 
+const attention = (severity: Severity | undefined) => (severity && severity !== "pass" ? `var(--sg-${severity})` : undefined);
+
 /**
- * Draws the native permission dock and the plugin's pill in the request's severity color while a request
- * that needs the user is pending, so the eye finds it even in an immersive layout.
+ * Draws the native permission dock and the plugin's pill in a severity color while a request that needs the user
+ * is pending, so the eye finds it even in an immersive layout. The pill sums up every pending request; the dock
+ * shows one, so it takes a color only when that request is known.
  */
-export function attentionCss(severity: Severity | undefined): string | undefined {
-  if (!severity || severity === "pass") return undefined;
-  const color = `var(--sg-${severity})`;
-  return `
-[data-component="dock-prompt"][data-kind="permission"] {
-  box-shadow: 0 0 0 1.5px ${color}, 0 0 0 5px color-mix(in oklch, ${color} 18%, transparent),
-    0 10px 40px color-mix(in oklch, ${color} 22%, transparent) !important;
-}
-[data-slot="session-plugin-pill"][aria-label^="${PILL_TITLE}"] {
-  background: color-mix(in oklch, ${color} 14%, var(--v2-background-bg-layer-01)) !important;
-  box-shadow: 0 0 0 1px color-mix(in oklch, ${color} 55%, transparent), 0 0 18px color-mix(in oklch, ${color} 25%, transparent) !important;
-  color: ${color};
+export function attentionCss(pill: Severity | undefined, dock: Severity | undefined): string | undefined {
+  const pillColor = attention(pill);
+  const dockColor = attention(dock);
+  const rules = [
+    ...(dockColor ? [`[data-component="dock-prompt"][data-kind="permission"] {
+  box-shadow: 0 0 0 1.5px ${dockColor}, 0 0 0 5px color-mix(in oklch, ${dockColor} 18%, transparent),
+    0 10px 40px color-mix(in oklch, ${dockColor} 22%, transparent) !important;
+}`] : []),
+    ...(pillColor ? [`[data-slot="session-plugin-pill"][aria-label^="${PILL_TITLE}"] {
+  background: color-mix(in oklch, ${pillColor} 14%, var(--v2-background-bg-layer-01)) !important;
+  box-shadow: 0 0 0 1px color-mix(in oklch, ${pillColor} 55%, transparent), 0 0 18px color-mix(in oklch, ${pillColor} 25%, transparent) !important;
+  color: ${pillColor};
   font-weight: 600;
-}`.trim();
+}`] : []),
+  ];
+  return rules.length ? rules.join("\n") : undefined;
 }
 
 // ---- Composer pill ----------------------------------------------------------------------------------------------
@@ -372,7 +377,7 @@ export function composerPillView(session: GuiSession | undefined, options: PillO
       ...(review.effect ? [{ id: "effect", label: review.effect, icon: icon(`severity-${review.severity}`), tone }] : []),
       ...review.notes.map((note, index) => ({ id: `note-${index}`, label: note, icon: icon(`severity-${review.severity}`), tone })),
       ...review.checks.map((check) => ({
-        id: `check-${check.key}`, label: CHECKS[check.key].sentence, icon: icon(`fail-${review.severity}`), tone, detail: checkDetail(check),
+        id: `check-${check.key}`, label: failureSentence(check), icon: icon(`fail-${review.severity}`), tone, detail: checkDetail(check),
       })),
       ...(next ? [{ id: "next", label: nextText(next), icon: icon("next") }] : []),
       ...(review.judge ? [{ id: "judge", label: "Judge", detail: review.judge }] : []),
@@ -445,9 +450,12 @@ function createLiveReviews(solid: SolidModule | undefined) {
             let count = 0;
             signal = solid?.createSignal(0) ?? [() => count, (next: number) => (count = next)];
             versions.set(sessionID, signal);
+            // The first reader loads the session, so the pill shows a review that started before it attached.
+            void display.refresh(sessionID);
           }
           return signal;
         };
+        display.onReconnect(() => { for (const id of versions.keys()) void display.refresh(id); });
         display.subscribe((sessionID) => {
           for (const [id, [get, set]] of versions) {
             if (sessionID === undefined || id === sessionID) set(get() + 1);
@@ -513,7 +521,7 @@ function createHistoryPanelView(
       "data-sg": "check",
       children: [
         glyph(`fail-${severity}`, "small"),
-        el("span", { children: CHECKS[check.key].sentence }),
+        el("span", { children: failureSentence(check) }),
         el("span", { "data-sg": "score", children: check.score ?? "" }),
         el("div", {
           "data-sg": "limit",
@@ -752,13 +760,13 @@ function createHistoryPanelView(
         }
         const now = awaiting(session, pending);
         const isAwaiting = (status: ReviewStatus) => status.applied === "ask" && pending.some((request) => matchesReview(request, status));
-        const recent = reviews.filter((status) => !(now.length && isAwaiting(status)));
+        // A review awaiting you stays in Recent: only there does it show the explanation and the score table.
         return [
           head,
           ...notice,
           ...now,
           ...(summary ? totals(summary) : []),
-          ...(recent.length ? [text("section", "Recent"), ...recent.map((status) => item(status, isAwaiting(status)))] : []),
+          ...(reviews.length ? [text("section", "Recent"), ...reviews.map((status) => item(status, isAwaiting(status)))] : []),
         ];
       },
     });
@@ -812,7 +820,8 @@ export function setupGui(ctx: GuiContext, hostModules?: GuiHostModules): () => v
     add(gui.Style, TOKENS_CSS);
     add(gui.Style, () => {
       const pending = pendingPermissions(ctx.sessions?.current());
-      return attentionCss(strongest(pending.flatMap((request) => permissionReview(request)?.severity ?? [])));
+      const severities = pending.flatMap((request) => permissionReview(request)?.severity ?? []);
+      return attentionCss(strongest(severities), pending.length === 1 ? severities[0] : undefined);
     });
   }
 

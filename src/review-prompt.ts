@@ -44,7 +44,7 @@ const UNAVAILABLE: Readonly<Record<string, string>> = {
   "auth-unresolved": "The OpenCode Zen connection has no credential",
   "auth-not-key": "The OpenCode Zen connection is not an API key",
   "auth-empty-key": "The saved OpenCode Zen key is empty",
-  "auth-rejected": "OpenCode Zen rejected the saved key",
+  "auth-rejected": "The reviewer API rejected the saved key",
   "auth-error": "OpenCode could not look up the OpenCode Zen connection",
   "key-unreadable": "The reviewer key file cannot be read",
   "key-empty": "The reviewer key file is empty",
@@ -136,7 +136,7 @@ export function reviewPrompt(status: ReviewStatus): PromptReview {
   if (warning && warning !== "different-upstream") severity = "high";
   else if (warning && severity !== "high") severity = "warning";
   return {
-    severity, label: severityLabel(severity, status.mode), checks, notes,
+    severity, label: severityLabel(severity, status.mode === "auto" && status.applied === "allow"), checks, notes,
     ...(warning ? { effect: effects[warning] } : {}), ...(status.judge ? { judge: status.judge } : {}),
   };
 }

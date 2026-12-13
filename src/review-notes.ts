@@ -23,7 +23,11 @@ const REASON_GUIDANCE: Readonly<Record<string, { cause: string; step?: string }>
     cause: "OpenCode failed while looking up the OpenCode Zen connection",
     step: "Check the OpenCode Zen connection in OpenCode, then retry.",
   },
-  "auth-rejected": { cause: "OpenCode Zen rejected the saved API key (HTTP 401)", step: "Replace the key in OpenCode." },
+  // OpenCode Zen and an endpoint with apiKeyFile both answer 401 for a bad key.
+  "auth-rejected": {
+    cause: "the reviewer API rejected the saved API key (HTTP 401)",
+    step: "Replace the OpenCode Zen key in OpenCode, or the endpoint key in apiKeyFile.",
+  },
   "events-unavailable": { cause: "the OpenCode event stream is not running", step: "Restart OpenCode to resume review." },
   deadline: { cause: "the review timed out" },
 };

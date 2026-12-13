@@ -144,7 +144,7 @@ function harness(options: {
     display,
   );
 
-  const mountSlot = (name: "session.composer.top" | "sidebar.content", initialSessionID = "parent") => {
+  const mountSlot = (name: "session.composer.top" | "sidebar.content" | "prompt.footer.status", initialSessionID = "parent") => {
     const render = slots.get(name);
     if (!render) throw new Error(`slot ${name} not registered`);
     const [sessionID, setSessionID] = solidClient.createSignal(initialSessionID);
@@ -438,6 +438,33 @@ describe("review panel (Solid reactivity)", () => {
     expect(sidebar.lines().join("\n")).toContain("2 reviews");
 
     sidebar.dispose();
+    h.cleanup();
+  });
+
+  test("the footer loads the session without the sidebar, and shares one request with it", async () => {
+    let calls = 0;
+    const h = harness({
+      snapshot: async () => {
+        calls++;
+        return { reviews: [statusFor("parent", `${calls}`, { startedAt: calls * 10 })] };
+      },
+    });
+    const footer = h.mountSlot("prompt.footer.status");
+    await h.settle();
+    expect(calls).toBe(1);
+    expect(footer.lines().join("\n")).toContain("High risk · shell");
+
+    h.reconnect();
+    await h.settle();
+    expect(calls).toBe(2);
+    expect(footer.lines().join("\n")).toContain("High risk · shell");
+
+    const sidebar = h.mountSlot("sidebar.content");
+    h.reconnect();
+    await h.settle();
+    expect(calls).toBe(4);
+    sidebar.dispose();
+    footer.dispose();
     h.cleanup();
   });
 });

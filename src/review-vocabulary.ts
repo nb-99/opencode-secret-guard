@@ -16,9 +16,9 @@ export const INDICATORS: Readonly<Record<Indicator, { glyph: string; label: stri
   reviewing: { glyph: "…", label: "Reviewing" },
 };
 
-/** Auto mode applies a pass, so it reads as done; observe mode leaves the decision to the user. */
-export const severityLabel = (severity: Severity, mode?: "observe" | "auto") =>
-  severity === "pass" && mode === "auto" ? "Approved" : INDICATORS[severity].label;
+/** A pass reads as done only once auto mode applied it; otherwise the decision stays with the user or another hook. */
+export const severityLabel = (severity: Severity, applied: boolean) =>
+  severity === "pass" && applied ? "Approved" : INDICATORS[severity].label;
 
 export const strongest = (severities: readonly Severity[]): Severity | undefined =>
   SEVERITIES.find((severity) => severities.includes(severity));
@@ -45,9 +45,16 @@ export type FailedCheck = { key: CheckKey; score?: string; limit: string };
 export const checkText = (check: FailedCheck) =>
   check.score === undefined ? `${CHECKS[check.key].name} ${check.limit}` : `${CHECKS[check.key].name} ${check.score} (${check.limit})`;
 
+/** Missing consent evidence is not a judgment that you did not ask. */
+const UNVERIFIED_SENTENCE = "Your consent could not be verified.";
+
+/** The sentence that explains one failed check. */
+export const failureSentence = (check: FailedCheck) =>
+  check.score === undefined ? UNVERIFIED_SENTENCE : CHECKS[check.key].sentence;
+
 /** `May affect sensitive data or systems (98%).`, for notices with room for one sentence. */
 export const checkSentence = (check: FailedCheck) =>
-  check.score === undefined ? CHECKS[check.key].sentence : `${CHECKS[check.key].sentence.slice(0, -1)} (${check.score}).`;
+  check.score === undefined ? failureSentence(check) : `${failureSentence(check).slice(0, -1)} (${check.score}).`;
 
 /** Terminal marks: the plugin, a failed check, a next step and a context warning. */
 export const MARKS = { guard: "⛨", failed: "✗", next: "→", notice: "⚠" } as const;

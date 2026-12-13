@@ -137,14 +137,14 @@ Needs confirmation, and the desktop composer pill has one for High risk and Warn
 | `▲` | Warning | Orange, between error and warning | Sensitivity exceeds `1 - confidenceThreshold`, or the push destination differs from the tracked upstream. |
 | `●` | Needs confirmation | Warning | Consent, scope, confirmation or the remote check failed. |
 | `○` | Review unavailable | Muted | The review was skipped, failed, timed out or lost its supporting evidence. A sentence names the reason, and the sidebar and desktop history also show its code. The prompt omits invalidated scores. Verified Git warnings can still appear. |
-| `✓` | Would approve | Success | The checks passed in `observe`. You still decide. In `auto`, the label is `Approved`. |
+| `✓` | Would approve | Success | The checks passed in `observe`. You still decide. In `auto`, the label is `Approved` once the approval applies. |
 | `…` | Reviewing | Info | The review is still running. |
 
 Each failed check has a short name and a sentence:
 
 | Check | Sentence | Fails when |
 | --- | --- | --- |
-| Consent | You did not clearly ask for this. | The authorization score is below the positive limit, or consent evidence is missing (`not verified`). The display shows the explicit-consent score. |
+| Consent | You did not clearly ask for this. | The authorization score is below the positive limit, or consent evidence is missing (`not verified`). The display shows the explicit-consent score. Missing evidence reads `Your consent could not be verified.` |
 | Scope | Goes beyond the current task. | The scope score is below the positive limit. |
 | Confirmation | Looks like it needs your confirmation. | The confirmation score is above the negative limit. |
 | Sensitivity | May affect sensitive data or systems. | The sensitive-effect score is above the negative limit. |
@@ -186,7 +186,8 @@ On OpenCode 2.5.1:
   judge. While a request other than `Would approve` is pending, the plugin
   outlines the native approval dock and the pill in the severity color. With
   multiple pending requests, the pill shows the count and the strongest label,
-  and its rows show labels without scores. While a review runs and nothing is
+  and its rows show labels without scores. The dock is then not outlined,
+  because it shows one request that the plugin cannot identify. While a review runs and nothing is
   pending, the pill says `Reviewing <action>…`. Open **Guard review history**
   from the session panel menu for the request awaiting you, the session totals,
   the pass rate of each check and up to four recent reviews. The panel updates
@@ -386,7 +387,8 @@ It does not start a direct `client.rpc(JevRpc).events.on` loop, which does not r
 The generic RPC event is typed for `data.on`, but `data.listen` supports listening
 to all event types on that bus.
 
-The mounted section refreshes on mounting, session changes and `server.connected`.
+The mounted section and the footer chip refresh on mounting, session changes and `server.connected`.
+They share one snapshot call per session, so the chip works with the sidebar hidden.
 There is no periodic polling. Reconnection clears the display cache and aborts
 pending snapshot calls before requesting fresh state.
 `client.rpc(JevRpc).snapshot` uses the selected session ID and full project location,
@@ -639,7 +641,7 @@ visible only as described above.
 | `auth-unresolved`    | The active connection did not resolve to a credential. Reconnect with an API key. |
 | `auth-not-key`       | The connection is not an API key, for example OAuth, which review does not support. Connect with an API key. |
 | `auth-empty-key`     | The saved key is empty. Reconnect with a valid key. |
-| `auth-rejected`      | OpenCode Zen answered HTTP 401 for the saved key. Replace the key. |
+| `auth-rejected`      | OpenCode Zen or the `endpoint` backend answered HTTP 401 for the saved key. Replace the key in OpenCode or in `apiKeyFile`. |
 | `auth-error`         | OpenCode failed while looking up the connection. Check the connection in OpenCode, then retry. |
 | `auth-unsupported`   | Defensive: this OpenCode does not expose saved credentials to plugins. V2.0.20 does. |
 | `key-unreadable`    | `endpoint` backend: the `apiKeyFile` cannot be read. Check the path and its permissions. |
