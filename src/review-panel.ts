@@ -7,7 +7,7 @@ import { panelSection, reviewIndicator, type PanelLine, type PanelSection, type 
 import type { ReviewDisplay, ReviewDisplayContext } from "./review-display.ts";
 import { matchesReview, permissionReview, pinnedRequest, type PendingPermission, type PromptReview } from "./review-prompt.ts";
 import { requestNextStep } from "./review-notes.ts";
-import { CHECKS, INDICATORS, MARKS, nextText, strongest, type Severity, type Tone } from "./review-vocabulary.ts";
+import { CHECKS, failureSentence, INDICATORS, MARKS, nextText, strongest, type Severity, type Tone } from "./review-vocabulary.ts";
 
 /** Colors are opaque to the plugin and passed straight to OpenTUI, except where it mixes them. */
 type Color = ColorInput & ThemeColor;
@@ -206,7 +206,7 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
           ...review.notes.map((note) => at([{ text: note, tone: "base" }])),
           ...shown.map((check) => at([
             { text: `${MARKS.failed} `, tone },
-            { text: CHECKS[check.key].sentence.padEnd(SENTENCE_WIDTH), tone: "base" },
+            { text: failureSentence(check).padEnd(SENTENCE_WIDTH), tone: "base" },
             ...(check.score === undefined ? [{ text: check.limit, tone: "muted" as const }] : [
               { text: check.score.padStart(5), tone, style: "bold" as const },
               { text: `  ${check.limit}`, tone: "muted" as const },
@@ -288,7 +288,10 @@ export function registerReviewPanel(ctx: ReviewPanelContext, display: ReviewDisp
       const stop = display.subscribe((changed) => {
         if (changed === undefined || changed === sessionID) setLatest(display.snapshot(sessionID)[0]);
       });
-      onCleanup(stop);
+      // The sidebar may be hidden, so the footer loads the session itself; the display shares the request.
+      void display.refresh(sessionID);
+      const stopReconnect = display.onReconnect(() => { void display.refresh(sessionID); });
+      onCleanup(() => { stop(); stopReconnect(); });
     });
     const surface = composerSurface;
     return Show({

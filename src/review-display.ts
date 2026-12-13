@@ -109,6 +109,8 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
     } catch { /* Display only. */ }
   };
   const requests = new Set<{ controller: AbortController; sessionID: string; live: ReturnType<typeof createReviewStatusStore> }>();
+  // Components that mount together share one snapshot request per session.
+  const inflight = new Map<string, Promise<RefreshResult>>();
   let disposed = false;
   const location = () => ctx.location ?? ctx.data.location?.default();
   const changed = (sessionID?: string) => {
@@ -122,6 +124,7 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
     if (event.type === "server.connected") {
       clearNotices();
       for (const request of requests) request.controller.abort();
+      inflight.clear();
       store.clear();
       summaries.clear();
       changed();
@@ -156,6 +159,23 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
     const timer = setTimeout(() => { deferred.delete(timer); notify(status); }, 150);
     deferred.add(timer);
   });
+  async function load(sessionID: string): Promise<RefreshResult> {
+    const current = location();
+    if (disposed) return failed("disposed");
+    if (!current) return failed("no-location");
+    const controller = new AbortController();
+    const request = { controller, sessionID, live: createReviewStatusStore() };
+    requests.add(request);
+    const result = await readReviewSnapshot(ctx.client, sessionID, current, controller, refreshTimeoutMs);
+    requests.delete(request);
+    if (!result.ok) return result;
+    if (disposed) return failed("disposed");
+    if (controller.signal.aborted) return failed("cancelled");
+    if (result.summary) keepSummary(result.summary);
+    store.reconcile(sessionID, [...result.reviews, ...request.live.snapshot(sessionID)]);
+    changed(sessionID);
+    return { ok: true };
+  }
   return {
     showing(request: PendingPermission) {
       visible.add(request);
@@ -166,22 +186,14 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
       const summary = summaries.get(sessionID);
       return summary && structuredClone(summary);
     },
-    async refresh(sessionID: string): Promise<RefreshResult> {
-      const current = location();
-      if (disposed) return failed("disposed");
-      if (!current) return failed("no-location");
-      const controller = new AbortController();
-      const request = { controller, sessionID, live: createReviewStatusStore() };
-      requests.add(request);
-      const result = await readReviewSnapshot(ctx.client, sessionID, current, controller, refreshTimeoutMs);
-      requests.delete(request);
-      if (!result.ok) return result;
-      if (disposed) return failed("disposed");
-      if (controller.signal.aborted) return failed("cancelled");
-      if (result.summary) keepSummary(result.summary);
-      store.reconcile(sessionID, [...result.reviews, ...request.live.snapshot(sessionID)]);
-      changed(sessionID);
-      return { ok: true };
+    refresh(sessionID: string): Promise<RefreshResult> {
+      const shared = inflight.get(sessionID);
+      if (shared) return shared;
+      const request = load(sessionID).finally(() => {
+        if (inflight.get(sessionID) === request) inflight.delete(sessionID);
+      });
+      inflight.set(sessionID, request);
+      return request;
     },
     subscribe(listener: (sessionID?: string) => void): () => void {
       listeners.add(listener);
@@ -196,6 +208,7 @@ export function createReviewDisplay(ctx: ReviewDisplayContext, refreshTimeoutMs 
       clearNotices();
       for (const request of requests) request.controller.abort();
       requests.clear();
+      inflight.clear();
       stop();
       listeners.clear();
       reconnectListeners.clear();

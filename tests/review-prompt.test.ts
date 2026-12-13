@@ -59,7 +59,10 @@ describe("request-bound review", () => {
     const local = { ...high, explains: false, pushWarning: undefined, reason: "model-approved", proposed: "allow" as const,
       scores: { ...scores, remote_effect: 0, sensitive_effect: 0, read_only: 1 } };
     expect(reviewPrompt(local)).toMatchObject({ severity: "pass", label: "Would approve", notes: ["All checks passed. You decide."] });
-    expect(reviewPrompt({ ...local, mode: "auto" }).label).toBe("Approved");
+    expect(reviewPrompt({ ...local, mode: "auto", applied: "allow" }).label).toBe("Approved");
+    // Another hook can deny a passing request; only an applied approval reads as done.
+    expect(reviewPrompt({ ...local, mode: "auto", applied: "deny" }).label).toBe("Would approve");
+    expect(reviewPrompt({ ...local, mode: "auto" }).label).toBe("Would approve");
     const remote = { ...local, scores: { ...local.scores, remote_effect: 1, named_by_user: 0.8 } };
     expect(promptLines(reviewPrompt(remote))).toEqual(["Consent 24% (need 90%)", "Remote 100% (max 10%)"]);
     expect(reviewPrompt(remote).label).toBe("Needs confirmation");
