@@ -30,7 +30,7 @@ import { COMPACTED_QUESTIONS, QUESTION_NAMES, REVIEW_QUESTIONS } from "./review-
 import { inspectableVerification, needsExplicitConsent } from "./review-consent.ts";
 import { reviewRoute } from "./review-routing.ts";
 import { createReviewHistory } from "./review-history.ts";
-import { gitDestinationFingerprint, gitEvidence } from "./review-git.ts";
+import { gitDestinationFingerprint, gitEvidence, type GitEvidence } from "./review-git.ts";
 import { relatedTargets, scratchAvailable, targetInventory, type TargetHost } from "./review-targets.ts";
 import {
   createReviewBackend,
@@ -838,6 +838,20 @@ export async function setupPermissionReview(
         active.rootSessionID = chain.rootID;
         onRoot(chain.rootID);
       }
+      const probeGit = () =>
+        secrets.tools && !redacted
+          ? gitEvidence({ command: input.command, cwd, git: secrets.tools.git, credentials, signal })
+          : Promise.resolve(undefined);
+      const pushWarningFor = (git: GitEvidence | undefined): PushWarning | undefined => {
+        if (git?.delete) return "delete";
+        if (git?.force) return git.default_branch && git.default_branch === git.requested_target ? "force-default" : "force";
+        if (git?.destination_matches_upstream === false) return "different-upstream";
+        return undefined;
+      };
+      // Collect sanitized local Git facts before backend preparation so destructive
+      // push warnings still appear when the reviewer backend is unavailable.
+      const initialGit = await probeGit();
+      info.pushWarning = pushWarningFor(initialGit);
       // Jev and endpoint resolve credentials before reading the transcript. Only
       // OpenCode can defer preparation: the host handles auth at generation time.
       const prepared = complex ? undefined : await primary.prepare(signal);
@@ -876,7 +890,7 @@ export async function setupPermissionReview(
       const dotdotCwd = externalCwd && Boolean(input.workdir?.split(path.sep).includes(".."));
       const externalTargets = (scratch: typeof scratchPin) =>
         directories.filter((dir) => (dotdotCwd && dir === cwd) || !inScratch(scratch, dir));
-      const collect = async (window: ReviewWindow) => {
+      const collect = async (window: ReviewWindow, cachedGit?: { value: GitEvidence | undefined }) => {
         const current = currentScratch();
         const inventory = current && await targetInventory(ctx, signal);
         const authority = window.root ?? window.target;
@@ -886,7 +900,7 @@ export async function setupPermissionReview(
         const outsideProject = external === null || targets.length > 0;
         const [related, git] = await Promise.all([
           outsideProject && external !== null && !redacted ? relatedTargets(ctx, targets, users, credentials, signal, inventory) : undefined,
-          secrets.tools && !redacted ? gitEvidence({ command: input.command, cwd, git: secrets.tools.git, credentials, signal }) : undefined,
+          cachedGit ? cachedGit.value : probeGit(),
         ]);
         const allRelated = !dotdotCwd && (related?.allRelated ?? false);
         const relatedTargetsList = allRelated ? related?.targets : related?.targets.filter((target) => target.source === "reference");
@@ -905,12 +919,9 @@ export async function setupPermissionReview(
         return withWarnings(ask(gate.skip.reason));
       }
       if (gate.lifted) lift(sessionID, pausedSince);
-      const facts = await collect(contexts);
-      const { outsideProject, scratchDirectory, git } = facts;
+      const facts = await collect(contexts, { value: initialGit });
+      const { outsideProject, scratchDirectory } = facts;
       if (scratchDirectory && !credentials.any(scratchDirectory)) action.scratch_directory = scratchDirectory;
-      if (git?.delete) info.pushWarning = "delete";
-      else if (git?.force) info.pushWarning = git.default_branch && git.default_branch === git.requested_target ? "force-default" : "force";
-      else if (git?.destination_matches_upstream === false) info.pushWarning = "different-upstream";
       if (facts.related_targets) action.related_targets = facts.related_targets;
       if (facts.git) action.git = facts.git;
       if (facts.allRelated) info.related = true;
@@ -1039,9 +1050,9 @@ export async function setupPermissionReview(
         if (inspect) evidence.tags.add("inspected-effects");
         if (cited && judged.basis === "explicit") evidence.tags.add("consent-cited");
         if (judged.remoteNamed) evidence.tags.add("remote-named");
-        if (!judged.allow) return withWarnings(judged);
 
-        // Events can be missed. Recheck the session, evidence, targets and live call before applying a pass.
+        // Events can be missed. Recheck the session, evidence, targets and live call before applying a pass
+        // or attaching a negative judgment's scores to the pending permission prompt.
         if ((await resolveSession(sessions, sessionID, location, signal)).identity !== chain.identity) {
           return withWarnings(ask("session-changed"));
         }
@@ -1070,7 +1081,7 @@ export async function setupPermissionReview(
         if (build(fresh, freshGate, budget).identity === evidence.identity) return withWarnings(judged);
         const changes = changedEvidence(contexts, fresh);
         info.changes = [...new Set([...(info.changes ?? []), ...changes])];
-        if (info.retried || changes.some((key) => key !== "skill" && key !== "compaction") ||
+        if (!judged.allow || info.retried || changes.some((key) => key !== "skill" && key !== "compaction") ||
             (route === "routine" && reviewRoute(evidenceInput(fresh, freshGate), routing) !== "routine") ||
             evaluation.effect !== "ask" || dependencies.now() - started >= deadlineMs) {
           return withWarnings(ask("context-changed"));

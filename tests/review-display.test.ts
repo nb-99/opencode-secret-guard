@@ -16,7 +16,7 @@ function status(overrides: Partial<ReviewStatus> = {}): ReviewStatus {
 function completed(overrides: Partial<ReviewStatus> = {}): ReviewStatus {
   return status({
     phase: "completed", modelCalled: true, elapsedMs: 250,
-    proposed: "ask", applied: "ask", reason: "confirmation-required",
+    proposed: "ask", applied: "ask", reason: "model-confirmation-required",
     ...overrides,
   });
 }
@@ -539,7 +539,7 @@ describe("review display boundary", () => {
     const passingScores = { ...reviewedScores, confirmation_required: 0.02 };
     ui.emit(completed({ proposed: "allow", applied: "allow", reason: "model-approved", scores: passingScores }));
     ui.emit(completed({
-      reviewID: "denied-review", proposed: "allow", applied: "deny", reason: "permission-denied", scores: passingScores,
+      reviewID: "denied-review", proposed: "allow", applied: "deny", reason: "model-approved", scores: passingScores,
     }));
     expect(ui.toasts.map((toast) => ({ message: toast.message, variant: toast.variant }))).toEqual([
       {
@@ -553,7 +553,7 @@ describe("review display boundary", () => {
       {
         message: [
           "Permission denied; review did not override it", "Auto mode · bash", "Proposed: allow · Applied: deny",
-          "Reason: permission-denied", "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)", "Within scope: 95% (≥90%; pass)",
+          "Reason: model-approved", "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)", "Within scope: 95% (≥90%; pass)",
           "Confirmation required: 2% (≤10%; pass)", "Sensitive effect: 5% (≤10%; pass)", "Remote effect: 4%, named 20% (≤10% or named ≥90%; pass)",
         ].join("\n"),
         variant: "warning",
@@ -644,7 +644,7 @@ describe("review display boundary", () => {
       "The reviewer is evaluating\nAuto mode · bash\nScores: pending",
       [
         "Manual approval required", "Auto mode · bash", "Proposed: ask · Applied: ask",
-        "Reason: confirmation-required", ...reviewedScoreLines,
+        "Reason: model-confirmation-required", ...reviewedScoreLines,
       ].join("\n"),
     ]);
     ui.display.dispose();

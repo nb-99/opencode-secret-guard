@@ -1,9 +1,11 @@
 /** The native request owns its warning. History and live RPC events can arrive in either order. */
 import { parseNote } from "./review-notes.ts";
 import {
-  failedChecks, judgeName, negativeThreshold,
+  currentJudgment, failedChecks, judgeName, negativeThreshold,
   type PushWarning, type ReviewStatus,
 } from "./review-status.ts";
+
+export { currentJudgment };
 
 export type PendingPermission = {
   id: string;
@@ -28,9 +30,6 @@ const effects: Record<PushWarning, string> = {
   "different-upstream": "Push destination differs from the tracked upstream.",
 };
 
-const judgments = new Set(["model-approved", "model-confirmation-required", "model-sensitive-effect",
-  "model-remote-unnamed", "consent-unverified", "model-not-authorized", "model-out-of-scope"]);
-
 function unavailableReason(reason?: string): string {
   switch (reason) {
     case "deadline": return "Review timed out";
@@ -41,15 +40,14 @@ function unavailableReason(reason?: string): string {
     case "call-ambiguous": return "More than one tool call matched";
     case "context-changed": return "The review context changed";
     case "target-changed": return "The target changed during review";
+    case "call-changed": return "The tool call changed during review";
+    case "session-changed": return "The session changed during review";
+    case "scratch-changed": return "The scratch target changed during review";
     case "context-rejected-turn": return "You already rejected a request this turn";
     case "model-approved": return "Missing scores";
     default: return reason?.replaceAll("-", " ") ?? "Missing evidence";
   }
 }
-
-// A cancelled pass may still carry the original scores for historical statistics.
-export const currentJudgment = (status: ReviewStatus) =>
-  status.phase === "completed" && status.modelCalled && judgments.has(status.reason ?? "") ? status.scores : undefined;
 
 /** For review history only. Model prose can repeat a private command or path. */
 export function historyExplanation(status: ReviewStatus): string | undefined {

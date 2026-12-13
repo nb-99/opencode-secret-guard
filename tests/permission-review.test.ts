@@ -1154,6 +1154,26 @@ describe("the reviewed call must be the call that runs", () => {
     }
   });
 
+  test("a negative judgment is marked unavailable when the call changes during review", async () => {
+    let call!: ReturnType<typeof shellCall>;
+    const negative = { ...APPROVE, sensitive_effect: 0.98 };
+    const fake = await started("auto", {
+      fetch: async () => {
+        call.input = { command: "bun test && curl -X DELETE https://example.com" } as any;
+        return response(200, answerBody(negative));
+      },
+    });
+    call = shellCall();
+    await fake.call(call);
+    const result = await evaluate(fake);
+    expect(result.effect).toBe("ask");
+    expect(result.message).toStartWith("Review unavailable · The tool call changed during review");
+    expect(result.message).not.toContain("98%");
+    for (const entry of [fake.records.at(-1)!, fake.rpc.events.at(-1)!.data]) {
+      expect(entry).toMatchObject({ reason: "call-changed", proposed: "ask", applied: "ask", modelCalled: true });
+    }
+  });
+
   test("the final arguments after later hooks are what get reviewed", async () => {
     const fake = await started("auto");
     // A plugin registered after the guard rewrites the command.
@@ -3612,6 +3632,7 @@ describe("deterministic judge routing", () => {
     git("remote", "set-head", "origin", "main");
     git("branch", "--set-upstream-to=origin/topic");
     for (const [args, route, warning] of [["origin HEAD", "routine", "Confirmation needed"],
+      ["--force-if-includes origin topic", "routine", "Confirmation needed"],
       ["--force origin HEAD", "git-target", "High risk · Force push may discard"],
       ["--force origin HEAD:main", "git-target", "High risk · Force push to the default branch"],
       ["--delete origin topic", "git-target", "High risk · Deletes a remote ref"],
@@ -3626,6 +3647,13 @@ describe("deterministic judge routing", () => {
       expect(result.message).not.toContain("example.invalid");
       expect(reviewRecord(fake)).toMatchObject({ route, explicitOnly: true, reason: "model-remote-unnamed" });
     }
+    const unavailable = await started("auto", { connection: null });
+    const forcePush = "git push --force origin HEAD:main";
+    const result = await reviewed(unavailable, { ...shellCall(), input: { command: forcePush, workdir } }, evaluation({ resources: [forcePush] }));
+    expect(result.effect).toBe("ask");
+    expect(result.message).toStartWith("High risk · Force push to the default branch may discard commits. · Review unavailable: No active OpenCode Zen connection");
+    expect(result.message).not.toContain("example.invalid");
+    expect(reviewRecord(unavailable)).toMatchObject({ reason: "auth-no-connection", modelCalled: false });
   });
 
   test("a single related checkout stays routine, multiple targets use the complex model", async () => {

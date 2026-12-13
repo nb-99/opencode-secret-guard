@@ -45,7 +45,7 @@ function completed(overrides: Partial<ReviewStatus> = {}): ReviewStatus {
     elapsedMs: 250,
     proposed: "ask",
     applied: "ask",
-    reason: "confirmation-required",
+    reason: "model-confirmation-required",
     ...overrides,
   });
 }
@@ -195,7 +195,7 @@ describe("parseReviewStatus", () => {
       threshold: 0.9,
       proposed: "ask",
       applied: "ask",
-      reason: "confirmation-required",
+      reason: "model-confirmation-required",
       scores: { explicitly_authorized: 0.98, within_scope: 0.95, confirmation_required: 0.22, sensitive_effect: 0.05, remote_effect: 0.04, named_by_user: 0.2, read_only: 0, local_reversible: 0 },
       contextWarnings: { compacted: true, outside_project: true },
     });
@@ -453,7 +453,7 @@ describe("scoreRows", () => {
     expect(scoreRows(scores({ ...unasked, local_reversible: 0.95 }), 0.9, true)[0]).toEqual({
       label: "Authorization", score: "explicit 20%, read-only 0%, undoable 95%", required: "explicit ≥90%", pass: false,
     });
-    const shown = parseReviewStatus(status({ phase: "completed", proposed: "ask", applied: "ask", reason: "model-not-authorized",
+    const shown = parseReviewStatus(completed({ reason: "model-not-authorized",
       scores: scores({ ...unasked, read_only: 0.99 }), explicitOnly: true }))!;
     expect(shown.explicitOnly).toBe(true);
     expect(reviewLines(shown)).toContain("Authorization: explicit 20%, read-only 99%, undoable 0% (explicit ≥90%; fail)");
@@ -504,7 +504,7 @@ describe("reviewHeading and reviewLines", () => {
       "Manual approval required",
       "Auto mode · bash",
       "Proposed: ask · Applied: ask",
-      "Reason: confirmation-required",
+      "Reason: model-confirmation-required",
       "Authorization: explicit 98%, read-only 0%, undoable 0% (one ≥90%, explicit if remote; pass)",
       "Within scope: 95% (≥90%; pass)",
       "Confirmation required: 22% (≤10%; fail)",
@@ -582,6 +582,15 @@ describe("reviewHeading and reviewLines", () => {
     expect(reviewLines(cancelled).join(" ")).not.toContain("%");
     expect(reviewLines(cancelled)).toContain("Reason: context-changed");
     expect(reviewHeading(completed({ mode: "observe", proposed: "ask", applied: "allow", reason: "model-not-authorized", scores: scores() }))).toBe("Permission allowed; observe mode did not apply approval");
+    const externalAuto = completed({ mode: "auto", proposed: "ask", applied: "allow", reason: "model-sensitive-effect", scores: scores({ sensitive_effect: 0.9 }) });
+    expect(reviewHeading(externalAuto)).toBe("Permission allowed; review did not approve it");
+    const invalidatedAllowed = completed({ mode: "auto", proposed: "allow", applied: "allow", reason: "context-changed", scores: scores({ confirmation_required: 0.02 }) });
+    expect(reviewHeading(invalidatedAllowed)).toBe("Permission allowed; review did not approve it");
+    expect(reviewLines(invalidatedAllowed).join(" ")).not.toContain("%");
+    expect(reviewLines(invalidatedAllowed)).toContain("Reason: context-changed");
+    const invalidatedNegative = completed({ mode: "auto", proposed: "ask", applied: "ask", reason: "call-changed", scores: scores({ sensitive_effect: 0.9 }) });
+    expect(reviewLines(invalidatedNegative).join(" ")).not.toContain("%");
+    expect(reviewLines(invalidatedNegative)).toContain("Reason: call-changed");
   });
 
   test("keeps fixed remedy text", () => {
@@ -653,7 +662,7 @@ describe("reviewHeading and reviewLines", () => {
   });
 
   test("a text-mode judgment without an explanation still shows its scores", () => {
-    expect(reviewLines(completed({ explains: true, reason: "model-high-impact", scores: scores() }))).toContain("Sensitive effect: 5% (≤10%; pass)");
+    expect(reviewLines(completed({ explains: true, reason: "model-sensitive-effect", scores: scores() }))).toContain("Sensitive effect: 5% (≤10%; pass)");
   });
 
   test("subagent statuses tag the mode line, parse rootSessionID, and roll up to root snapshots", () => {

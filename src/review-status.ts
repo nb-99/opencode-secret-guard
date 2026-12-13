@@ -382,12 +382,28 @@ export function reviewHeading(status: ReviewStatus): string {
   if (status.phase === "checking") return "Review triggered: checking eligibility";
   if (status.phase === "evaluating") return "The reviewer is evaluating";
   if (status.applied === "deny") return "Permission denied; review did not override it";
-  if (status.applied === "allow") return status.mode === "auto" ?
-    "Reviewer approved" : "Permission allowed; observe mode did not apply approval";
+  if (status.applied === "allow") {
+    if (status.mode === "auto" && status.proposed === "allow" && status.reason === "model-approved") {
+      return "Reviewer approved";
+    }
+    return status.mode === "observe" ?
+      "Permission allowed; observe mode did not apply approval" :
+      "Permission allowed; review did not approve it";
+  }
   if (status.proposed === "allow" && status.reason !== "model-approved") return "Review scores passed; approval cancelled";
   if (status.mode === "observe" && status.proposed === "allow") return "Would approve; manual approval required";
   if (!status.scores) return status.modelCalled ? "Review failed; manual approval required" : "Review skipped; manual approval required";
   return "Manual approval required";
+}
+
+const JUDGMENT_REASONS = new Set([
+  "model-approved", "model-confirmation-required", "model-sensitive-effect",
+  "model-remote-unnamed", "consent-unverified", "model-not-authorized", "model-out-of-scope",
+]);
+
+// A cancelled or invalidated judgment may still carry the original scores for historical statistics.
+export function currentJudgment(status: ReviewStatus): ReviewScores | undefined {
+  return status.phase === "completed" && status.modelCalled && JUDGMENT_REASONS.has(status.reason ?? "") ? status.scores : undefined;
 }
 
 export function reviewLines(status: ReviewStatus): string[] {
@@ -405,11 +421,13 @@ export function reviewLines(status: ReviewStatus): string[] {
     ...(status.contextWarnings?.outside_project ? ["Outside-project access"] : []),
   ];
   // Model prose can repeat a command or a private path. Notifications use fixed descriptions only.
-  const invalidated = status.proposed === "allow" && status.applied === "ask" && status.reason !== "model-approved";
+  const currentScores = currentJudgment(status);
+  const invalidated = (status.proposed === "allow" && status.reason !== "model-approved") ||
+    (Boolean(status.scores) && !currentScores);
   if (status.explanation || invalidated) {
     return [
       ...head,
-      ...(!invalidated ? failedChecks(status).map((check) => `Failed: ${check}`) : []),
+      ...(currentScores ? failedChecks(status).map((check) => `Failed: ${check}`) : []),
       ...(status.reason && !status.reason.startsWith("model-") ? [`Reason: ${status.reason}`] : []),
       ...tail,
     ];
@@ -418,7 +436,7 @@ export function reviewLines(status: ReviewStatus): string[] {
     ...head,
     ...(status.phase === "completed" ? [`Proposed: ${status.proposed} · Applied: ${status.applied}`] : []),
     ...(status.reason ? [`Reason: ${status.reason}`] : []),
-    ...(status.scores ? scoreRows(status.scores, status.threshold, status.explicitOnly, status.explains, status.consentUnverified).map((row) =>
+    ...(currentScores ? scoreRows(currentScores, status.threshold, status.explicitOnly, status.explains, status.consentUnverified).map((row) =>
       `${row.label}: ${row.score} (${row.required}; ${row.pass ? "pass" : "fail"})`) :
       // The heading already says a review is pending, skipped or failed.
       status.explains ? [] :

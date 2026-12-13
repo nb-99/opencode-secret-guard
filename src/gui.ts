@@ -479,7 +479,7 @@ export function setupGui(ctx: GuiContext, hostModules?: GuiHostModules): () => v
   const canRenderPanel = Boolean(gui?.Panel && modules.solid && modules.solidWeb);
   const openHistory =
     canRenderPanel && ctx.layout?.open
-      ? (session: GuiSession) => ctx.layout!.open(panelKey, session, { tab: "select" })
+      ? (session: GuiSession) => ctx.layout!.open(panelKey, session, { tab: "open" })
       : undefined;
 
   if (gui?.ComposerPill) {
@@ -508,7 +508,7 @@ export function setupGui(ctx: GuiContext, hostModules?: GuiHostModules): () => v
       render: (props: { readonly session: GuiSession }) => modules.solid!.createComponent(HistoryView, props),
     });
 
-    if (gui?.MenuItem && ctx.layout?.open) {
+    if (gui?.MenuItem && openHistory) {
       add(gui.MenuItem, () => {
         const session = ctx.sessions?.current();
         return {
@@ -519,7 +519,7 @@ export function setupGui(ctx: GuiContext, hostModules?: GuiHostModules): () => v
           opened: Boolean(session && ctx.layout?.state && ctx.layout.state(panelKey, session) !== "closed"),
           run: () => {
             const active = ctx.sessions?.current();
-            if (active) ctx.layout?.open(panelKey, active, { tab: "select" });
+            if (active) openHistory(active);
           },
         };
       });
