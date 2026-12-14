@@ -1,0 +1,125 @@
+tests/group.test.ts
+  s_09fa9afea3b254::t_48464f47467c5e 33-44
+nix/hm-module.nix
+  s_09fa9afea3b254::t_569d1324b5af0c 497-502
+  s_09fa9afea3b254::t_b06926423827c2 120
+  s_09fa9afea3b254::t_fffa742f6fcb06 188-197
+src/access-plan.ts
+  s_09fa9afea3b254::t_fffa742f6fcb06 248,252-253
+  s_09fa9afea3b254::t_91e2d96ad0cc9b 10,180-182,229-230,232-236,289
+  s_09fa9afea3b254::t_b06926423827c2 231,284-288
+  s_09fa9afea3b254::t_fc338ee3807592 237-238
+  s_09fa9afea3b254::t_1ddf50e4a0a9f7 290-291
+docs/design.md
+  s_09fa9afea3b254::t_17eecd38c900c8 216,220-221,227
+  s_09fa9afea3b254::t_471937dfe67f88 291-292
+  s_09fa9afea3b254::t_b1340bcff12940 282-288
+README.md
+  s_09fa9afea3b254::t_74cd8db506c4f0 166
+  s_09fa9afea3b254::t_d78c9cacb3ae86 183
+  s_09fa9afea3b254::t_b06926423827c2 126,136-137
+  s_09fa9afea3b254::t_8bddf7bb66524e 167-168
+  s_09fa9afea3b254::t_c31cde4206f101 170-182
+  s_09fa9afea3b254::t_b1340bcff12940 130,148-165,169
+src/sandbox-exec.ts
+  s_09fa9afea3b254::t_471937dfe67f88 11,104-106,110,122,125
+src/command-policy.ts
+  s_09fa9afea3b254::t_fffa742f6fcb06 830-832,835-837
+src/repository-policy.ts
+  s_09fa9afea3b254::t_569d1324b5af0c 13-14,78,82,84-89
+  s_09fa9afea3b254::t_7722b090fda3ce 18-23,33-34
+  s_09fa9afea3b254::t_f2c4d604e1164a 1-5,7-12,15-16,25,27-32,35-66,76-77,80-81,83,90-104,108-111,113,128-129
+  s_09fa9afea3b254::t_74cd8db506c4f0 17,24,26
+  s_09fa9afea3b254::t_d9ad1855c64ec8 106-107,112,114-127
+  s_09fa9afea3b254::t_471937dfe67f88 6,67-75,79,105
+src/shell.ts
+  s_09fa9afea3b254::t_29d83edcd438ac 337-338
+  s_09fa9afea3b254::t_59032e6bcb4102 7,103-104
+src/policy-cli.ts
+  s_09fa9afea3b254::t_569d1324b5af0c 1-42
+nix/checks.nix
+  s_09fa9afea3b254::t_569d1324b5af0c 231,253
+  s_09fa9afea3b254::t_974e251c398bc6 365
+  s_09fa9afea3b254::t_7e3cd44ca77890 417-418,421
+  s_09fa9afea3b254::t_d1e4df38168c25 273,322-323,414-416,419-420,422
+  s_09fa9afea3b254::t_48464f47467c5e 159-163,218
+nix/merge-policy.nix
+  s_09fa9afea3b254::t_fffa742f6fcb06 42-43
+tests/bubblewrap.test.ts
+  s_09fa9afea3b254::t_48464f47467c5e 229,276-294
+  s_09fa9afea3b254::t_31e9666786e704 244-247
+  s_09fa9afea3b254::t_d78c9cacb3ae86 265-275
+  s_09fa9afea3b254::t_cb711921cf7a4e 239-243,248-264
+  s_09fa9afea3b254::t_2337962728b391 295
+tests/shell-plan.test.ts
+  s_09fa9afea3b254::t_29d83edcd438ac 272
+tests/sandbox.test.sh
+  s_09fa9afea3b254::t_eb51e7879a89cc 120-123,201,220-222,436-438,440-442,447
+  s_09fa9afea3b254::t_8c8482f785f531 434-435
+  s_09fa9afea3b254::t_315b42e4d7554f 443,445
+  s_09fa9afea3b254::t_b06926423827c2 448-450
+  s_09fa9afea3b254::t_d78c9cacb3ae86 195
+  s_09fa9afea3b254::t_29d83edcd438ac 427,439
+  s_09fa9afea3b254::t_2ff92e1b74c72f 428-433,444,446
+nix/package.nix
+  s_09fa9afea3b254::t_7e3cd44ca77890 78-82,84-85
+tests/predicate.test.ts
+  s_09fa9afea3b254::t_d78c9cacb3ae86 165-188
+  s_09fa9afea3b254::t_5dfb7b8021892a 141-164
+  s_09fa9afea3b254::t_48464f47467c5e 204,225-229,291
+tests/repository-policy.test.ts
+  s_09fa9afea3b254::t_7722b090fda3ce 92-104
+  s_09fa9afea3b254::t_8c8482f785f531 141
+  s_09fa9afea3b254::t_74cd8db506c4f0 110
+  s_09fa9afea3b254::t_315b42e4d7554f 2-6,8-10,12-21,32-53,55-81,105-109,111-124,132-140,142-144,175-205
+  s_09fa9afea3b254::t_658f7058967db7 11,145-174
+  s_09fa9afea3b254::t_eb4c689bec1b7d 1,7,22-31,54,125-131
+  s_09fa9afea3b254::t_36fa986cd5251f 82-91
+src/guard.ts
+  s_09fa9afea3b254::t_74cd8db506c4f0 184-186,189-191
+  s_09fa9afea3b254::t_59032e6bcb4102 10,182,187-188,195
+src/tamper.ts
+  s_09fa9afea3b254::t_471937dfe67f88 39-58
+  s_09fa9afea3b254::t_f2c4d604e1164a 7,186
+src/policy.ts
+  s_09fa9afea3b254::t_f2c4d604e1164a 69,224-227,695-697,699-700,702
+  s_09fa9afea3b254::t_fffa742f6fcb06 12,15,29-32,351-370,373-374,382-390
+  s_09fa9afea3b254::t_91e2d96ad0cc9b 70,391,694,698,701,703-706,714
+src/predicate.ts
+  s_09fa9afea3b254::t_d9ad1855c64ec8 137,140
+  s_09fa9afea3b254::t_29d83edcd438ac 4-7
+  s_09fa9afea3b254::t_59032e6bcb4102 52-53,56-72,81,102,106-109,112,133-136,141-142,178,200-202
+  s_09fa9afea3b254::t_48464f47467c5e 103
+  s_09fa9afea3b254::t_74cd8db506c4f0 14,55,110-111,138-139
+  s_09fa9afea3b254::t_d78c9cacb3ae86 43-44
+  s_09fa9afea3b254::t_91e2d96ad0cc9b 104-105,113,161-162
+  s_09fa9afea3b254::t_5d2bb0986a7888 54
+src/bubblewrap.ts
+  s_09fa9afea3b254::t_29d83edcd438ac 270-271,273-274
+  s_09fa9afea3b254::t_48464f47467c5e 520-521,578-579,731-732,765-767
+  s_09fa9afea3b254::t_91e2d96ad0cc9b 1389
+  s_09fa9afea3b254::t_471937dfe67f88 27,757
+tests/gen-profile.ts
+  s_09fa9afea3b254::t_2ff92e1b74c72f 14,27
+  s_09fa9afea3b254::t_eb51e7879a89cc 30-35
+policy/default.json
+  s_09fa9afea3b254::t_fffa742f6fcb06 2
+src/gitignore.ts
+  s_09fa9afea3b254::t_91e2d96ad0cc9b 39-73,143,146,185,252
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3f400a069afccab3feea4b7eca9c429f4cc144bd",
+  "prompts": {},
+  "sessions": {
+    "s_09fa9afea3b254": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8c4b8f16ffeysc4HwQ9gsMXKt",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
