@@ -1,0 +1,62 @@
+tests/bubblewrap.test.ts
+  s_09fa9afea3b254::t_772657b93e1c6e 270-271
+  s_09fa9afea3b254::t_ce5fe923c24b65 462-463,466-468
+  s_09fa9afea3b254::t_2ee63498e6cfa0 272-273,278-285,306-316,464-465
+  s_cf0cc216585bca::t_978f0bbdf7b66c 317
+README.md
+  s_09fa9afea3b254::t_a605b773ccc3d9 166-167
+  s_09fa9afea3b254::t_47d88bfecafe07 168,184
+tests/access-plan.test.ts
+  s_09fa9afea3b254::t_2ee63498e6cfa0 78-95
+tests/sandbox-exec.test.ts
+  s_09fa9afea3b254::t_d46028a8fe476a 12,93-100,104-106,108-111
+  s_09fa9afea3b254::t_3902f466f45f09 101-103,107
+  s_09fa9afea3b254::t_c7e76dacb1b8a8 112-113
+src/repository-policy.ts
+  s_09fa9afea3b254::t_772657b93e1c6e 21,23
+  s_09fa9afea3b254::t_4fb1266f1c3414 22,24-25
+src/bubblewrap.ts
+  s_09fa9afea3b254::t_47d88bfecafe07 271-272,535,552-553,555,559-561
+  s_09fa9afea3b254::t_596de92c8044f3 554,556,584
+  s_09fa9afea3b254::t_c26585856f71a8 27,772-774
+src/access-plan.ts
+  s_09fa9afea3b254::t_c26585856f71a8 15,247,285-287
+src/sandbox-exec.ts
+  s_09fa9afea3b254::t_c26585856f71a8 15,22,107-108,112
+docs/design.md
+  s_09fa9afea3b254::t_47d88bfecafe07 227,397-401
+  s_09fa9afea3b254::t_a605b773ccc3d9 286
+src/tamper.ts
+  s_09fa9afea3b254::t_a605b773ccc3d9 152
+  s_09fa9afea3b254::t_c26585856f71a8 145-151,153-155,162-175
+  s_09fa9afea3b254::t_8db0bf3db6e717 156-161
+tests/repository-policy.test.ts
+  s_09fa9afea3b254::t_2ee63498e6cfa0 7,104-138
+src/predicate.ts
+  s_09fa9afea3b254::t_596de92c8044f3 61-62,64-65,67-68,70,76,80,86-88,93,148-150,175,191,215
+  s_09fa9afea3b254::t_a605b773ccc3d9 63,66,69,71,117-122
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d495ff77e1b25eaba280451194e9121e74a066a2",
+  "prompts": {},
+  "sessions": {
+    "s_09fa9afea3b254": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8c4b8f16ffeysc4HwQ9gsMXKt",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    },
+    "s_cf0cc216585bca": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8af99151ffeyB9Z6zW1ivBFZf",
+        "model": "claude-opus-5.5"
+      },
+      "human_author": "nb99 <niklas@beilmann.dev>"
+    }
+  }
+}
