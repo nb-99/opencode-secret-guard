@@ -18,7 +18,11 @@ export function repositoryPolicyPath(git: string, root: string): string | null {
   if (admin === common && entry !== common) {
     // An absorbed submodule has a .git file. The common directory records
     // its main checkout in core.worktree, relative to that directory.
-    const back = runGit(git, ["-C", root, "config", "--local", "--get", "core.worktree"]);
+    // Git refuses --worktree in multi-worktree clones without this extension.
+    const backlink = (scope: string) => runGit(git, ["-C", root, "config", scope, "--get", "core.worktree"]);
+    const enabled = runGit(git, ["-C", root, "config", "--local", "--bool", "--get", "extensions.worktreeConfig"]);
+    let back = enabled.stdout.trim() === "true" ? backlink("--worktree") : null;
+    if (!back || back.status === 1) back = backlink("--local");
     if (back.status !== 0 || path.resolve(common, back.stdout.replace(/\n$/, "")) !== root) return null;
   } else if (admin !== common) {
     if (path.dirname(admin) !== path.join(common, "worktrees")) return null;

@@ -9,7 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { loadConfig } from "../src/policy.ts";
 import type { GuardConfig } from "../src/policy.ts";
-import { buildProfile, SANDBOX_EXEC, sandboxExec } from "../src/sandbox-exec.ts";
+import { buildProfile, profilePath, SANDBOX_EXEC, sandboxExec } from "../src/sandbox-exec.ts";
 
 const policyPath = process.env.OPENCODE_SECRET_GUARD_CONFIG;
 if (!policyPath) throw new Error("OPENCODE_SECRET_GUARD_CONFIG must be set");
@@ -88,6 +88,27 @@ describe("buildProfile", () => {
 
   test("omits the relaxation block under the strict profile", () => {
     expect(profile(null)).not.toContain("relaxation");
+  });
+
+  test("a changed login link refreshes the cached read-only profile", () => {
+    const link = path.join(fixture, "current");
+    const monitor = { binaries: [], allowPaths: ["current"], readOnly: true, allowEnvironment: [], allowSockets: [] };
+    const generate = () => profilePath({
+      config: { ...config, cacheTtlMs: 60_000, relaxationGroups: { monitor } },
+      home: fixture, cwd: repo, group: "monitor", directory: path.join(fixture, "cache"),
+      tamper: { literals: [], subpaths: [] },
+    });
+    const first = path.join(fixture, "first");
+    fs.writeFileSync(first, "fixture");
+    fs.symlinkSync(first, link);
+    const before = generate();
+    fs.unlinkSync(link);
+    const next = path.join(fixture, "second");
+    fs.writeFileSync(next, "fixture");
+    fs.symlinkSync(next, link);
+    const after = generate();
+    expect(after).not.toBe(before);
+    expect(fs.readFileSync(after, "utf8")).toContain(`(deny ${fullWrites} (literal "${link}") (subpath "${next}"))`);
   });
 
   test("re-allows sub-directories of ignored trees so readdir keeps working", () => {

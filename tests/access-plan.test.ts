@@ -75,6 +75,24 @@ describe("access plan", () => {
     expect(access(`${home}/.aws/credentials`)).toEqual({ read: false, write: false });
   });
 
+  test("empty login lists emit no unfiltered profile rules", () => {
+    const empty = { binaries: [], readOnly: true, allowPaths: [], allowSockets: [], allowEnvironment: [] };
+    const policy = { ...config, relaxationGroups: { empty } };
+    const plan = (group: string | null) => buildAccessPlan({ config: policy, home, group, gitignore, tamper });
+    expect(plan("empty")).toEqual(plan(null));
+  });
+
+  test("read-only logins protect ancestor nodes even in an exempt directory, but not siblings", () => {
+    const login = "repo/vault/cli/login";
+    const monitor = { binaries: [], readOnly: true, allowPaths: [login], allowSockets: [], allowEnvironment: [] };
+    const policy = { ...config, relaxationGroups: { monitor } };
+    const check = accessEvaluator(buildAccessPlan({ config: policy, home, group: "monitor", gitignore, tamper }));
+    expect(check(`${home}/${login}`)).toEqual({ read: true, write: false });
+    expect(check(`${repo}/vault/cli`).write).toBe(false);
+    expect(check(`${repo}/vault`).write).toBe(false);
+    expect(check(`${repo}/vault/cli/cache`).write).toBe(true);
+  });
+
   test("guards fgj, macOS glab-cli, talos configs, and scopes ansible to ssh only", () => {
     const forGroup = (group: string | null) => accessEvaluator(buildAccessPlan({ config, home, group, gitignore, tamper }));
     const strict = forGroup(null);

@@ -163,7 +163,9 @@ Merge the entries you need into the existing lists. For example:
 
 These are the only two keys. Use literal paths, without globs, `..` or a leading slash. Remove an entry to revoke it. Invalid policy files block affected calls until corrected.
 
-The guard protects `$XDG_CONFIG_HOME/opencode/secret-guard.d/` (normally `~/.config/opencode/secret-guard.d/`) against agent writes in every project. Linked worktrees share a file. A separate clone or submodule gets its own. Moving the common Git directory changes the policy path. Checkouts with a separate Git directory need a matching `core.worktree` or a registered worktree backlink. Otherwise only global rules apply.
+The guard protects `$XDG_CONFIG_HOME/opencode/secret-guard.d/` (normally `~/.config/opencode/secret-guard.d/`) against agent writes in every project. Linked worktrees share a file. A separate clone or submodule gets its own. Moving the common Git directory changes the policy path.
+
+Automatic sharing trusts Git's checkout registration. If `core.worktree` or the linked worktree's backlink fails validation, only global rules apply. These checks catch stale or copied pointers, but Git metadata is writable. They do not independently authorize each worktree. Grant only paths appropriate for every checkout registered to the clone.
 
 File tools use the target's repository. They still refuse exceptions if the filesystem cannot establish a match across possible case aliases. Start shell commands in the intended worktree. The next tool call sees your changes without a rebuild or restart. Running commands retain their original sandbox.
 
@@ -179,7 +181,7 @@ extraRelaxationGroups.monitor = {
 };
 ```
 
-Invoke the canonical Nix store path directly, with plain arguments such as `snapshot https://github.com/owner/repo/pull/42`. Profile links, wrappers, shell expansions, redirections and pipelines do not select this group. Use an immutable launcher with pinned dependencies and a narrow command interface. `readOnly` protects the local login files; the tool and the host account determine which remote operations are possible.
+Invoke the canonical Nix store path directly, with plain arguments such as `snapshot https://github.com/owner/repo/pull/42`. Profile links, wrappers, shell expansions, redirections and pipelines do not select this group. Use an immutable launcher with pinned dependencies and a narrow command interface. `readOnly` protects the login files and holds their links and parent directories in place. The tool and the host account determine which remote operations are possible.
 
 ### Guarded temporary cleanup (`cleanup_temp`)
 

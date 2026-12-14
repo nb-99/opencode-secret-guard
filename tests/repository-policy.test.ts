@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { checkToolCall } from "../src/guard.ts";
+import * as gitignore from "../src/gitignore.ts";
 import * as lookup from "../src/lookup.ts";
 import { loadConfig, repositoryPolicyDirectory } from "../src/policy.ts";
 import { classifyPath, classifyPaths } from "../src/predicate.ts";
@@ -100,6 +101,41 @@ test("an absorbed submodule shares its own policy with linked worktrees, not its
   expect(repositoryPolicyPath(config.tools.git, linked)).toBe(subPolicy);
   const targets = [repo, sub, linked].map((root) => path.join(root, source));
   expect([...classifyPaths(targets, config).values()]).toEqual(["deny", "allow", "allow"]);
+  const back = git(sub, "config", "--local", "--get", "core.worktree").toString().trim();
+  git(sub, "config", "extensions.worktreeConfig", "true");
+  git(sub, "config", "--worktree", "core.worktree", back);
+  git(sub, "config", "--local", "--unset", "core.worktree");
+  expect(repositoryPolicyPath(config.tools.git, sub)).toBe(subPolicy);
+});
+
+test("a search batches tracked sources per checkout and refreshes on the next call", () => {
+  const second = "pkg/secrets/model.go";
+  fs.writeFileSync(path.join(repo, second), "package secrets\n");
+  git(repo, "add", second);
+  save({ trackedSourceFiles: [source, second] });
+  const files = [source, second].map((name) => path.join(repo, name));
+  const checks = spyOn(gitignore, "trackedSources");
+  try {
+    expect([...classifyPaths(files, config).values()]).toEqual(["allow", "allow"]);
+    expect(checks).toHaveBeenCalledTimes(1);
+    git(repo, "rm", "--cached", second);
+    expect([...classifyPaths(files, config).values()]).toEqual(["allow", "deny"]);
+  } finally {
+    checks.mockRestore();
+  }
+});
+
+test("a root file denial does not suggest a recursive basename grant", () => {
+  fs.appendFileSync(path.join(repo, ".gitignore"), "local.conf\n");
+  fs.writeFileSync(path.join(repo, "local.conf"), "fixture");
+  expect(() => checkToolCall("read", { path: "local.conf" }, config, repo)).toThrow(/blocked.*ignored path\.$/);
+});
+
+test("a granted subtree includes new files below a missing directory", () => {
+  save(rules);
+  const target = path.join(repo, "module/results/sub/new.json");
+  expect(classifyPath(target, config, "write")).toBe("allow");
+  expect(classifyPaths([target], config).get(target)).toBe("allow");
 });
 
 test("the next file call sees edits and revocations, with copyable help only for eligible paths", () => {

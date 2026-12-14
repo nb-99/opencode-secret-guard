@@ -267,10 +267,20 @@ describe("layout", () => {
     const audit = path.join(parent, ".audit");
     write(path.join(audit, "report.json"));
     write(path.join(audit, ".env"));
-    const found = layout({ config: { ...config, artifactAllowlist: ["private-notes/.audit"] } });
-    expect(found.hidden.find((entry) => entry.path === parent)?.restore).toEqual([audit]);
+    write(path.join(audit, "nested-output/report"));
+    const found = layout({ config: { ...config, artifactAllowlist: ["private-notes/.audit", "nested-output"] } });
+    const mounts = layoutMounts(found, () => "/marker");
+    expect(mounts.hidden.find((entry) => entry.path === parent)?.restore).toEqual([audit]);
     expect(found.masks).toContain(path.join(audit, ".env"));
     expect(found.masks).not.toContain(path.join(audit, "report.json"));
+  });
+
+  test("an explicit missing artifact keeps its parent writable and ignored siblings covered", () => {
+    const parent = path.join(repo, "private-notes");
+    const found = layout({ config: { ...config, artifactAllowlist: ["private-notes/new/output"] } });
+    expect(hiddenPaths(found)).not.toContain(parent);
+    expect(found.masks).toContain(path.join(parent, "a.md"));
+    expect(hiddenPaths(found)).toContain(path.join(parent, "node_modules"));
   });
 
   test("restores only configured tracked sources under a hidden directory, read-only", () => {
@@ -291,6 +301,18 @@ describe("layout", () => {
     expect(found.masks).not.toContain(login);
     expect(found.pins).toContainEqual({ kind: "r", path: login });
     expect(hiddenPaths(found)).toContain(path.join(home, ".ssh"));
+  });
+
+  test("read-only login mounts hold the links and the final file in place", () => {
+    const file = path.join(home, "cli/login");
+    const link = path.join(home, "cli/current");
+    const directory = path.join(home, "login-dir");
+    write(file);
+    fs.symlinkSync("login", link);
+    fs.symlinkSync("cli", directory);
+    const monitor = { binaries: [], allowPaths: ["login-dir/current"], readOnly: true, allowEnvironment: [], allowSockets: [] };
+    const found = layout({ group: "monitor", config: { ...config, relaxationGroups: { monitor } } });
+    for (const target of [file, link, directory]) expect(found.pins).toContainEqual({ kind: "r", path: target });
   });
 
   test("masks secret files, including a tracked one, and keeps exceptions readable", () => {
@@ -437,6 +459,13 @@ describe("layout", () => {
       const found = layout();
       expect(found.hidden).toContainEqual({ path: many, reason: "ignored", restore: [path.join(many, "coverage.out")] });
       expect(found.masks.filter((entry) => entry.startsWith(`${many}/`))).toEqual([]);
+      const policy = { ...config, artifactAllowlist: ["private-notes/many/new", "coverage.out"] };
+      const creating = layout({ config: policy });
+      expect(hiddenPaths(creating)).not.toContain(many);
+      expect(creating.masks).toContain(path.join(many, "f4096"));
+      for (let index = 4097; index <= 8192; index++) fs.writeFileSync(path.join(many, `f${index}`), "");
+      const capped = layout({ config: policy });
+      expect(capped.hidden).toContainEqual({ path: many, reason: "ignored", restore: [path.join(many, "coverage.out")] });
     } finally {
       fs.rmSync(many, { recursive: true });
     }

@@ -224,7 +224,7 @@ rule:
 7. `allow` for the exception patterns (`.env.example`, …)
 8. `deny` for `denyRoots` — never relaxed, never excepted
 9. `allow` for `exemptRoots` — carved back out of step 8
-10. `deny file-write*` for read-only group paths and the generated-profile cache
+10. `deny file-write*` for read-only group paths, their links and the generated-profile cache, with narrower denials for ancestor nodes
 11. `deny file-write*` for everything OpenCode loads at its next start and narrower denials for its ancestors
 
 Three non-obvious constraints, all verified empirically:
@@ -283,6 +283,7 @@ In `shell+files` mode the resolver and file hooks look up clone rules in the
 write-protected `secret-guard.d/` tree on each call. The filename combines the
 clone name with a digest of the canonical common Git directory, inode and birth
 time. Linked worktrees must match the Git administration directory's backlink.
+Automatic sharing trusts this registration, which is writable Git metadata.
 Repository rules add artifacts and exact tracked sources only. A search uses
 the policy for each result's own checkout, not the session's starting directory.
 
@@ -393,9 +394,11 @@ covers nothing, such as `reports/` holding only `junit.xml`, stays removable,
 because its rename exposes nothing. Renaming an unignored parent can still
 take a directory out of an anchored pattern such as `/pkg/build/`, as editing
 `.gitignore` can (see [Profile structure](#profile-structure)). The
-directories read this way share one budget of 4,096 listed entries per
-command. An ignored directory beyond the budget is hidden whole, and its
-allowed file is bound back, so a rename cannot replace that file.
+directories read this way share a budget of 4,096 listed entries per command.
+Missing worktree-relative outputs need their real parent for creation, so
+their paths can use another 4,096 entries. Beyond these limits the sandbox
+hides the directory whole and binds back only existing allowed entries.
+Create missing outputs in a plain terminal in that case.
 
 A mount point cannot be renamed or removed, so a pinned entry fails with
 `EBUSY` where macOS reports `EPERM`. No mount can cover a symlink, so a

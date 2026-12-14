@@ -24,7 +24,7 @@ import { isInside, realpath } from "./paths.ts";
 import type { GuardConfig } from "./policy.ts";
 import { cacheDirectory, expandHome } from "./policy.ts";
 import type { Availability, DeletionConfinement, SandboxBackend, ShellConfinement, ShellLaunch } from "./sandbox.ts";
-import { checkProtectedAncestors, protectedNodes, zshStartupFiles } from "./tamper.ts";
+import { checkProtectedAncestors, protectedNodes, readOnlyTargets, zshStartupFiles } from "./tamper.ts";
 
 export const LAUNCHER = fileURLToPath(new URL("../bin/secret-guard-launch", import.meta.url));
 
@@ -268,7 +268,8 @@ export type HiddenReason = "ignored" | "secret" | "denied" | "unscanned" | "look
 const MARKER_TEXT: Record<HiddenReason, string> = {
   ignored: "Git ignores this directory. The secret-guard sandbox shows it empty and read-only, so a guarded " +
     "command can neither read nor write its files. For non-secret generated output, show the user the " +
-    "worktree-relative artifactAllowlist entry to merge with `secret-guard policy-edit` in their terminal.",
+    "worktree-relative artifactAllowlist entry to merge with `secret-guard policy-edit` in their terminal. " +
+    "If a listed output is missing under a large ignored directory, create the output in a plain terminal first.",
   secret: "This directory matches a secret pattern of the secret-guard policy. The sandbox shows it empty and " +
     "read-only. For verified non-secret source under secrets/, show the user the exact trackedSourceFiles " +
     "entry to merge with `secret-guard policy-edit`. Only tracked, non-ignored regular files qualify for reads.",
@@ -531,7 +532,7 @@ export function fileLayout(input: LayoutInput): FileLayout {
   };
 
   const allowed = new Set(config.artifactAllowlist);
-  const budget = { directories: IGNORED_DIRECTORY_LIMIT, covered: PARTIAL_COVER_LIMIT };
+  const budget = { directories: IGNORED_DIRECTORY_LIMIT, covered: PARTIAL_COVER_LIMIT, creation: PARTIAL_COVER_LIMIT };
   /**
    * Hides an ignored directory with `restore` brought back inside it. A
    * restored file must stay replaceable by a rename, which needs its real
@@ -548,11 +549,16 @@ export function fileLayout(input: LayoutInput): FileLayout {
     } catch {
       names = null;
     }
-    if (!names || names.length > budget.covered) {
-      hidden.push({ path: directory, reason: "ignored", restore });
+    // Reserve one extra bounded allowance for missing explicit outputs. They
+    // need their real parent because there is nothing to bind back yet.
+    const needsParent = restore.some((entry) => !lstat(entry));
+    if (!names || names.length > budget.covered + (needsParent ? budget.creation : 0)) {
+      hidden.push({ path: directory, reason: "ignored", restore: restore.filter((entry) => lstat(entry)) });
       return true;
     }
-    budget.covered -= names.length;
+    const reserved = needsParent ? Math.min(budget.creation, names.length) : 0;
+    budget.creation -= reserved;
+    budget.covered -= names.length - reserved;
     const restored = new Set(restore);
     let covering = false;
     for (const name of names) {
@@ -575,7 +581,7 @@ export function fileLayout(input: LayoutInput): FileLayout {
   const hideIgnored = (directory: string) => {
     if (beneath(directory).read) return;
     const restore = allowlistedDescendants(directory, allowed, budget).filter((entry) => decide(entry).read);
-    const nested = relativeArtifacts.filter((file) => isInside(file, directory) && lstat(file) && decide(file).read);
+    const nested = relativeArtifacts.filter((file) => isInside(file, directory) && decide(file).read);
     coverIgnored(directory, [...new Set([...restore, ...nested, ...restoredInside(directory)])]);
   };
   for (const directory of gitignore.subpaths) {
@@ -763,7 +769,9 @@ export function fileLayout(input: LayoutInput): FileLayout {
   };
   for (const target of tamper.literals) protect(target, false);
   if (relaxation?.readOnly) {
-    for (const entry of relaxation.allowPaths) protect(realpath(path.join(home, entry)), true);
+    const targets = readOnlyTargets(home, relaxation.allowPaths);
+    for (const target of targets.literals) protect(target, false);
+    for (const target of targets.subpaths) protect(target, true);
   }
   for (const target of tamper.subpaths) protect(target, true);
   const denyRoots = config.denyRoots.map(realpath);
