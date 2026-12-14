@@ -142,6 +142,37 @@ function protectedLiterals(direct: Set<string>, trees: Set<string>, home?: strin
   return { literals: all, ancestorOnly: all.filter((p) => !direct.has(p) && !trees.has(p)) };
 }
 
+/** Protect the names used to reach a read-only file as well as its contents.
+ * Intermediate links may themselves point through other links. */
+export function readOnlyTargets(home: string, paths: string[]): TamperTargets {
+  const links = new Set<string>();
+  const trees = new Set<string>();
+  for (const entry of paths) {
+    const pending = path.join(home, entry).split(path.sep).reverse();
+    let current: string = path.sep;
+    let followed = 0;
+    while (pending.length) {
+      const next = path.join(current, pending.pop()!);
+      const stats = fs.lstatSync(next, { throwIfNoEntry: false });
+      if (!stats?.isSymbolicLink()) {
+        if (!stats?.isDirectory()) {
+          current = path.join(next, ...pending.reverse());
+          break;
+        }
+        current = next;
+        continue;
+      }
+      if (++followed > 40) throw new Error(`secret-guard: too many links in read-only path ${entry}`);
+      links.add(next);
+      const destination = fs.readlinkSync(next);
+      if (path.isAbsolute(destination)) current = path.sep;
+      pending.push(...destination.split(path.sep).reverse());
+    }
+    trees.add(current);
+  }
+  return { ...protectedLiterals(links, trees), subpaths: [...trees] };
+}
+
 /**
  * Files zsh reads before running a command, which the wrapper hands every
  * command to. `zsh -c` sources `/etc/zshenv` and then `$ZDOTDIR/.zshenv` (or

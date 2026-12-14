@@ -58,29 +58,39 @@ function startCall(config: GuardConfig) {
   // A previous call may have observed a different checkout or ignore rules.
   repoRootCache.clear();
   ignoreCache.clear();
-  return repositoryPolicies(config);
+  const policy = repositoryPolicies(config);
+  const eligible = new Map<string, Set<string>>();
+  function configuredSources(root: string, names: string[]) {
+    let sources = eligible.get(root);
+    if (!sources) {
+      sources = new Set(trackedSources(config.tools.git, root, names));
+      eligible.set(root, sources);
+    }
+    return sources;
+  }
+  return { policy, configuredSources };
 }
 
 /** One snapshot per repository, even for patches that name several paths. */
 export function fileChecks(base: GuardConfig) {
-  const policy = startCall(base);
+  const call = startCall(base);
   const exemptions = validExemptRoots(base);
   return (target: string, operation: FileOperation, suggest?: Suggest) => {
     const inspected = inspectPath(path.resolve(target));
-    const config = policy(inspected.canonical);
-    return classifyEvidence(inspected, config, operation, exemptions, undefined, config.mode === "shell+files" ? suggest : undefined);
+    return classifyEvidence(inspected, call, operation, exemptions, undefined, base.mode === "shell+files" ? suggest : undefined);
   };
 }
 
 function classifyEvidence(
   inspected: PathEvidence,
-  config: GuardConfig,
-  operation: FileOperation = "read",
-  exemptRoots = validExemptRoots(config),
+  call: ReturnType<typeof startCall>,
+  operation: FileOperation,
+  exemptRoots: readonly string[],
   aliasIgnore?: Map<string, boolean>,
   suggest?: Suggest,
 ): "allow" | "deny" {
   const canonical = inspected.canonical;
+  const config = call.policy(canonical);
   const aliasLookup = hasAliasLookup(inspected);
   const possible = (patterns: string[]) => patterns.some((pattern) => matchPathPattern(pattern, inspected).mayMatch);
   const certain = (patterns: string[]) => patterns.some((pattern) => matchPathPattern(pattern, inspected).mustMatch);
@@ -104,11 +114,12 @@ function classifyEvidence(
       !possible(config.secretPatterns.filter((pattern) => pattern !== SECRET_DIRECTORY_PATTERN))) {
     const root = findRepoRoot(canonical);
     const relative = root && path.relative(root, canonical);
-    if (root && relative && (suggest || config.trackedSourceFiles?.includes(relative)) &&
-        trackedSources(config.tools.git, root, [relative]).includes(canonical)) {
-      if (config.trackedSourceFiles?.includes(relative)) return "allow";
-      const file = suggest && validEntry(relative, "trackedSourceFiles") && repositoryPolicyPath(config.tools.git, root);
-      if (file) suggest?.("trackedSourceFiles", relative, file);
+    if (root && relative && config.trackedSourceFiles?.includes(relative)) {
+      if (call.configuredSources(root, config.trackedSourceFiles).has(canonical)) return "allow";
+    } else if (root && relative && suggest && validEntry(relative, "trackedSourceFiles") &&
+               trackedSources(config.tools.git, root, [relative]).includes(canonical)) {
+      const file = repositoryPolicyPath(config.tools.git, root);
+      if (file) suggest("trackedSourceFiles", relative, file);
     }
   }
   if (config.secretPatterns.includes(HELM_SECRET_FILENAME_PATTERN) &&
@@ -134,7 +145,9 @@ function classifyEvidence(
     const root = suggest && findRepoRoot(canonical);
     if (root) {
       const relative = path.relative(root, canonical);
-      if (validEntry(relative, "artifactAllowlist") && (!aliasLookup || certainArtifactAllowance(inspected, [relative]))) {
+      // A bare name grants every occurrence, not just this root-level file.
+      if (relative.includes("/") && validEntry(relative, "artifactAllowlist") &&
+          (!aliasLookup || certainArtifactAllowance(inspected, [relative]))) {
         const file = repositoryPolicyPath(config.tools.git, root);
         if (file) suggest?.("artifactAllowlist", relative, file);
       }
@@ -159,7 +172,7 @@ function certainArtifactAllowance(inspected: PathEvidence, names: string[]): boo
   return names.some((name) => {
     const literal = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const prefix = name.includes("/") ? "^/" : "/";
-    return matchPathPattern(`${prefix}${literal}/|${prefix}${literal}$`, target).mustMatch;
+    return matchPathPattern(`${prefix}${literal}/`, target).mustMatch || matchPathPattern(`${prefix}${literal}$`, target).mustMatch;
   });
 }
 
@@ -175,7 +188,7 @@ export function classifyPaths(
   config: GuardConfig,
 ): Map<string, "allow" | "deny"> {
   const evidence = inspectPaths(targets.map((target) => path.resolve(target)));
-  const policy = startCall(config);
+  const call = startCall(config);
 
   const valid = evidence.filter((target): target is PathEvidence => target !== null);
   let aliasIgnore: Map<string, boolean> | undefined;
@@ -199,7 +212,7 @@ export function classifyPaths(
     try {
       const inspected = evidence[index];
       if (!inspected) throw new Error("Path normalization failed");
-      verdicts.set(target, classifyEvidence(inspected, policy(inspected.canonical), "read", exemptions, aliasIgnore));
+      verdicts.set(target, classifyEvidence(inspected, call, "read", exemptions, aliasIgnore));
     } catch {
       verdicts.set(target, "deny");
     }

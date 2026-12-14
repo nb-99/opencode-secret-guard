@@ -12,7 +12,7 @@ import { isInside, realpath } from "./paths.ts";
 import type { GuardConfig } from "./policy.ts";
 import { cacheDirectory } from "./policy.ts";
 import type { TamperTargets } from "./tamper.ts";
-import { protectedNodes } from "./tamper.ts";
+import { protectedNodes, readOnlyTargets } from "./tamper.ts";
 
 /** Reading a file's contents or listing a directory, and any change to a path. */
 export type Operation = "read" | "write";
@@ -244,7 +244,7 @@ export function buildAccessPlan(options: {
   protectNodes("5. protected directory nodes and their ancestors cannot be renamed", nodes, nodes.regexes.map(secretPattern));
 
   const relaxation = group ? config.relaxationGroups[group] : undefined;
-  if (relaxation) {
+  if (relaxation?.allowPaths.length) {
     const targets = relaxation.allowPaths.map((p): Target => ({ kind: "subpath", path: realpath(path.join(home, p)) }));
     plan.push({
       comment: `6. relaxation for the "${group}" group`,
@@ -282,11 +282,9 @@ export function buildAccessPlan(options: {
   }
 
   if (relaxation?.readOnly) {
-    plan.push({
-      comment: "Read-only group paths remain protected even inside exceptions",
-      effect: "deny", operations: ["write"],
-      targets: relaxation.allowPaths.map((p) => ({ kind: "subpath", path: realpath(path.join(home, p)) })),
-    });
+    const targets = readOnlyTargets(home, relaxation.allowPaths);
+    protectNodes("Read-only group paths remain protected even inside exceptions", targets,
+      targets.subpaths.map((p) => ({ kind: "subpath", path: p })));
   }
 
   plan.push({

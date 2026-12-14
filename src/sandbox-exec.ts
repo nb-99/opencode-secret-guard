@@ -12,14 +12,14 @@ import { findRepoRoot, gitignoreRules, trackedSources } from "./gitignore.ts";
 import type { GuardConfig } from "./policy.ts";
 import { cacheDirectory } from "./policy.ts";
 import type { DeletionConfinement, SandboxBackend, ShellConfinement } from "./sandbox.ts";
-import type { TamperTargets } from "./tamper.ts";
+import { readOnlyTargets, type TamperTargets } from "./tamper.ts";
 
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 /** macOS's own shell, which every guarded command runs under. */
 const SHELL = "/bin/zsh";
 const MAX_DELETION_PROFILE_BYTES = 128 * 1024;
 
-export const PROFILE_VERSION = 11;
+export const PROFILE_VERSION = 12;
 
 /** Quotes a literal path for SBPL. Backslashes are escaped. */
 export function sbplString(value: string): string {
@@ -104,10 +104,12 @@ export function profilePath(options: ShellConfinement & {
   // Branch switches and index edits can revoke individual grants before TTL expiry.
   const sources = repoRoot && config.trackedSourceFiles?.length
     ? trackedSources(config.tools.git, repoRoot, config.trackedSourceFiles) : [];
+  const relaxation = group && config.relaxationGroups[group];
+  const readOnly = relaxation && relaxation.readOnly ? readOnlyTargets(home, relaxation.allowPaths) : undefined;
   // PATH differs between invocations (direnv, per-project shells), and the
   // writable entries become deny rules, so they are part of the identity.
   const key = createHash("sha256")
-    .update(JSON.stringify({ version: PROFILE_VERSION, repoRoot, group, home, config, tamper, sources }))
+    .update(JSON.stringify({ version: PROFILE_VERSION, repoRoot, group, home, config, tamper, sources, readOnly }))
     .digest("hex")
     .slice(0, 32);
   const target = path.join(directory, `${key}.sb`);
