@@ -13,7 +13,7 @@ function main(args: string[]) {
   const config = loadConfig();
   if (config.mode !== "shell+files") throw new Error("repository policies require shell+files mode");
   const root = findRepoRoot(process.cwd());
-  const file = root && repositoryPolicyPath(config.tools.git, root);
+  const file = root && repositoryPolicyPath(config.tools.git, root, { requireIdentity: true });
   if (!file) throw new Error("run this in a Git checkout or a registered linked worktree");
   console.log(file);
   if (command === "policy-path") return;

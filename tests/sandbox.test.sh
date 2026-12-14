@@ -424,6 +424,11 @@ expect_denied "ordinary nested ignored file" 'cat .opencode/private.md'
 expect_denied "gitignored directory"        'cat private-notes/note.md'
 expect_denied "nested gitignored directory" 'cat private-notes/nested/deep.md'
 expect_denied "gitignored file"             'cat local.conf'
+if [[ "$platform" == Darwin ]]; then
+  diskutil info "$(df -P "$fixture" | awk 'NR == 2 {print $1}')" | grep 'File System Personality'
+else
+  df --output=fstype "$fixture" | awk 'NR == 2 {print "Repository policy filesystem:", $1}'
+fi
 repo_policy="$(cd "$fixture" && "${GUARD_SHELL%/*}/secret-guard" policy-path)" || exit 1
 expect_unwritable "a command cannot create a repository policy" "$repo_policy" \
   'mkdir -p "$XDG_CONFIG_HOME/opencode/secret-guard.d" && printf TAMPER > "'"$repo_policy"'"'
@@ -437,6 +442,8 @@ expect_allowed "worktree audit can update a report" \
   'cp .agents/.audit/report.json .agents/.audit/next && mv .agents/.audit/next .agents/.audit/report.json && cat .agents/.audit/report.json' "$scratch/audit.cmd"
 expect_allowed "Git hooks see the same audit" 'cat .agents/.audit/report.json' "$scratch/hook.cmd"
 expect_shell_allowed "the configured shell picks up the saved policy" 'cat .agents/.audit/report.json'
+git -C "$fixture" update-index --force-write-index || exit 1
+expect_shell_allowed "the saved policy survives a Git index rewrite" 'cat .agents/.audit/report.json'
 expect_denied "the audit still hides secret files" 'cat .agents/.audit/.env' "$scratch/audit.cmd"
 expect_allowed "Git sees the tracked source" 'git diff --exit-code -- secrets/client.go && cat secrets/client.go' "$scratch/hook.cmd"
 expect_denied "the local source is not tracked" 'cat secrets/local.go' "$scratch/hook.cmd"
