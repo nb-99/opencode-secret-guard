@@ -213,17 +213,18 @@ Rules are emitted in this order, because SBPL applies the **last** matching
 rule:
 
 1. `deny file-read-data` for `.gitignore`d paths (reads only)
-2. `allow file-read-data` for allowlisted path components
+2. `allow file-read-data` for allowlisted names and worktree-relative artifact paths
 3. `allow file-read-data` for the directories inside ignored trees
 4. `deny file-read-data file-write*` for every secret pattern
    followed by literal read/write allows for tracked Helm secret templates and
-   a repeat deny for the other secret patterns
+   a repeat deny for the other secret patterns. Named, tracked regular sources
+   can override only the `secrets/` directory rule for reads.
 5. `deny file-write*` for protected directory nodes and narrower denials for their ancestors
 6. `allow` for the relaxation group, if one applies
 7. `allow` for the exception patterns (`.env.example`, …)
 8. `deny` for `denyRoots` — never relaxed, never excepted
 9. `allow` for `exemptRoots` — carved back out of step 8
-10. `deny file-write*` for the generated-profile cache
+10. `deny file-write*` for read-only group paths and the generated-profile cache
 11. `deny file-write*` for everything OpenCode loads at its next start and narrower denials for its ancestors
 
 Three non-obvious constraints, all verified empirically:
@@ -278,9 +279,17 @@ so a chart inside `secrets/` or a custom guarded subtree stays protected.
 predicate uses the same Git and path checks. This is a path convention; the
 guard does not check whether a template contains plaintext credentials.
 
+In `shell+files` mode the resolver and file hooks look up clone rules in the
+write-protected `secret-guard.d/` tree on each call. The filename combines the
+clone name with a digest of the canonical common Git directory, inode and birth
+time. Linked worktrees must match the Git administration directory's backlink.
+Repository rules add artifacts and exact tracked sources only. A search uses
+the policy for each result's own checkout, not the session's starting directory.
+
 Profiles are cached under `${XDG_CACHE_HOME:-~/.cache}/opencode-secret-guard/`
 keyed by the shell's actual working-directory repo root, group, home, and config,
-with a short TTL (`cacheTtlMs`). Commands can read but cannot
+with a short TTL (`cacheTtlMs`). The key includes the currently eligible tracked
+sources so index changes take effect on the next call. Commands can read but cannot
 write this directory, preventing a command from replacing its next profile with
 a permissive one. File tools cannot access the cache.
 

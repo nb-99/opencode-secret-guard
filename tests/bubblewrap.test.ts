@@ -226,7 +226,7 @@ describe("layout", () => {
     const group = options.group ?? null;
     const targets = options.tamper ?? tamper;
     const policy = options.config ?? config;
-    const gitignore = gitignoreRules(policy.tools.git, repo, policy.artifactAllowlist, 0);
+    const gitignore = gitignoreRules(policy.tools.git, repo, policy.artifactAllowlist, 0, policy.trackedSourceFiles);
     const plan = buildAccessPlan({ config: policy, home, group, gitignore, tamper: targets });
     return fileLayout({
       config: policy, home, cwd: options.cwd ?? repo, group, gitignore, tamper: targets, plan,
@@ -235,6 +235,63 @@ describe("layout", () => {
     });
   }
   const hiddenPaths = (found: FileLayout) => found.hidden.map((entry) => entry.path);
+
+  test("the audit writer and plain Git hooks share a worktree's ignored state", () => {
+    const checkout = path.join(home, "linked");
+    git("worktree", "add", "--detach", checkout, "HEAD");
+    const audit = path.join(checkout, ".agents/.audit");
+    const unrelated = path.join(checkout, "other/.agents/.audit");
+    // As in a real checkout, both audit trees have tracked rules beside them.
+    write(path.join(checkout, ".agents/rules.md"));
+    write(path.join(checkout, "other/.agents/rules.md"));
+    git("-C", checkout, "add", ".agents/rules.md", "other/.agents/rules.md");
+    write(path.join(checkout, ".gitignore"), ".agents/.audit/\nother/.agents/.audit/\n");
+    write(path.join(audit, "report.json"));
+    write(path.join(audit, ".env"));
+    write(path.join(unrelated, "report.json"));
+    const policy = { ...config, artifactAllowlist: [...config.artifactAllowlist, ".agents/.audit"] };
+    for (const group of [null, "ssh"]) {
+      const gitignore = gitignoreRules(policy.tools.git, checkout, policy.artifactAllowlist, 0);
+      const plan = buildAccessPlan({ config: policy, home, group, gitignore, tamper });
+      const found = fileLayout({ config: policy, home, cwd: checkout, group, gitignore, tamper, plan,
+        temporary: [], drives: [], mountinfo: "", scanner: referenceScan });
+      expect(hiddenPaths(found)).not.toContain(audit);
+      expect(hiddenPaths(found)).toContain(unrelated);
+      expect(found.masks).toContain(path.join(audit, ".env"));
+      expect(found.masks).not.toContain(path.join(audit, "report.json"));
+    }
+  });
+
+  test("a collapsed ignored parent restores the named audit subtree but masks its secrets", () => {
+    const parent = path.join(repo, "private-notes");
+    const audit = path.join(parent, ".audit");
+    write(path.join(audit, "report.json"));
+    write(path.join(audit, ".env"));
+    const found = layout({ config: { ...config, artifactAllowlist: ["private-notes/.audit"] } });
+    expect(found.hidden.find((entry) => entry.path === parent)?.restore).toEqual([audit]);
+    expect(found.masks).toContain(path.join(audit, ".env"));
+    expect(found.masks).not.toContain(path.join(audit, "report.json"));
+  });
+
+  test("restores only configured tracked sources under a hidden directory, read-only", () => {
+    const source = path.join(repo, "lib/secrets/client.go");
+    write(source);
+    write(path.join(repo, "lib/secrets/local.go"));
+    git("add", "lib/secrets/client.go");
+    const found = layout({ config: { ...config, trackedSourceFiles: ["lib/secrets/client.go", "lib/secrets/local.go"] } });
+    expect(found.hidden.find((entry) => entry.path === path.dirname(source))?.restore).toEqual([source]);
+    expect(found.pins).toContainEqual({ kind: "r", path: source });
+  });
+
+  test("a read-only CLI login stays pinned and the signing group stays closed", () => {
+    const login = path.join(home, ".config/gh/hosts.yml");
+    write(login);
+    const monitor = { binaries: [], allowPaths: [".config/gh/hosts.yml"], readOnly: true, allowEnvironment: [], allowSockets: [] };
+    const found = layout({ group: "monitor", config: { ...config, relaxationGroups: { ...config.relaxationGroups, monitor } } });
+    expect(found.masks).not.toContain(login);
+    expect(found.pins).toContainEqual({ kind: "r", path: login });
+    expect(hiddenPaths(found)).toContain(path.join(home, ".ssh"));
+  });
 
   test("masks secret files, including a tracked one, and keeps exceptions readable", () => {
     const found = layout();

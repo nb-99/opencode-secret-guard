@@ -24,7 +24,7 @@ import { isInside, realpath } from "./paths.ts";
 import type { GuardConfig } from "./policy.ts";
 import { cacheDirectory, expandHome } from "./policy.ts";
 import type { Availability, DeletionConfinement, SandboxBackend, ShellConfinement, ShellLaunch } from "./sandbox.ts";
-import { protectedNodes, zshStartupFiles } from "./tamper.ts";
+import { checkProtectedAncestors, protectedNodes, zshStartupFiles } from "./tamper.ts";
 
 export const LAUNCHER = fileURLToPath(new URL("../bin/secret-guard-launch", import.meta.url));
 
@@ -267,10 +267,11 @@ export type HiddenReason = "ignored" | "secret" | "denied" | "unscanned" | "look
 
 const MARKER_TEXT: Record<HiddenReason, string> = {
   ignored: "Git ignores this directory. The secret-guard sandbox shows it empty and read-only, so a guarded " +
-    "command can neither read nor write its files. If it holds build output, add its name to " +
-    "\"artifactAllowlist\" in the secret-guard policy.",
+    "command can neither read nor write its files. For non-secret generated output, show the user the " +
+    "worktree-relative artifactAllowlist entry to merge with `secret-guard policy-edit` in their terminal.",
   secret: "This directory matches a secret pattern of the secret-guard policy. The sandbox shows it empty and " +
-    "read-only. A relaxation group's own commands may still see it.",
+    "read-only. For verified non-secret source under secrets/, show the user the exact trackedSourceFiles " +
+    "entry to merge with `secret-guard policy-edit`. Only tracked, non-ignored regular files qualify for reads.",
   denied: "This directory is a \"denyRoots\" entry of the secret-guard policy. The sandbox shows it empty and read-only.",
   unscanned: "secret-guard could not list this directory, so it cannot tell which of its files are secret. " +
     "The sandbox shows it empty and read-only.",
@@ -361,29 +362,6 @@ function isPlaceholder(target: string, stats: fs.Stats): boolean {
   } catch {
     return false;
   }
-}
-
-/**
- * The directory that hides `target` from this user, when the user owns it:
- * a command running as the user could give it back its search permission
- * and change what lies beneath, so that what the resolver cannot see would
- * stay unprotected. Null when nothing hides the target or another user owns
- * the directory, which no command can change either.
- */
-export function ownedBlocker(target: string): string | null {
-  let current = "/";
-  for (const name of target.split("/").filter(Boolean)) {
-    const next = path.join(current, name);
-    try {
-      const stats = fs.lstatSync(next);
-      if (!stats.isDirectory()) return null;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EACCES") return null;
-      return fs.statSync(current).uid === process.getuid?.() ? current : null;
-    }
-    current = next;
-  }
-  return null;
 }
 
 /**
@@ -539,6 +517,8 @@ export function fileLayout(input: LayoutInput): FileLayout {
     ...(relaxation?.allowPaths ?? []).map((entry) => realpath(path.join(home, entry))),
     ...config.exemptRoots.map(realpath),
   ];
+  const relativeArtifacts = repoRoot ? config.artifactAllowlist.filter((part) => part.includes("/"))
+    .map((part) => path.join(repoRoot, part)).filter((entry) => realpath(entry) === entry) : [];
   const restoredInside = (directory: string): string[] =>
     openRoots.filter((root) => root !== directory && isInside(root, directory) && lstat(root) && decide(root).read);
 
@@ -595,7 +575,8 @@ export function fileLayout(input: LayoutInput): FileLayout {
   const hideIgnored = (directory: string) => {
     if (beneath(directory).read) return;
     const restore = allowlistedDescendants(directory, allowed, budget).filter((entry) => decide(entry).read);
-    coverIgnored(directory, [...restore, ...restoredInside(directory)]);
+    const nested = relativeArtifacts.filter((file) => isInside(file, directory) && lstat(file) && decide(file).read);
+    coverIgnored(directory, [...new Set([...restore, ...nested, ...restoredInside(directory)])]);
   };
   for (const directory of gitignore.subpaths) {
     if (lstat(directory)?.isDirectory()) hideIgnored(directory);
@@ -747,7 +728,8 @@ export function fileLayout(input: LayoutInput): FileLayout {
     }
   };
   for (const directory of secretDirectories) {
-    const restore = [...restoredInside(directory), ...exceptions.filter((file) => isInside(file, directory))];
+    const sources = (gitignore.trackedSources ?? []).filter((file) => isInside(file, directory) && decide(file).read);
+    const restore = [...new Set([...restoredInside(directory), ...sources, ...exceptions.filter((file) => isInside(file, directory))])];
     hidden.push({ path: directory, reason: "secret", restore });
     holdAncestors(directory);
   }
@@ -772,14 +754,7 @@ export function fileLayout(input: LayoutInput): FileLayout {
     if (decide(target).write) return;
     const stats = lstat(target);
     if (!stats || isPlaceholder(target, stats)) {
-      const blocker = stats ? null : ownedBlocker(target);
-      if (blocker) {
-        throw new Error(
-          `secret-guard: cannot check ${target}, which no command may change, because ${blocker} is not ` +
-            "searchable. A command may have changed its permissions. Restore them from your own terminal, for " +
-            `example with: chmod u+rx ${blocker}`,
-        );
-      }
+      if (!stats) checkProtectedAncestors(target);
       const missing = stats ? target : firstMissing(target);
       if (missing) placeholders.add(missing);
       return;
@@ -787,6 +762,9 @@ export function fileLayout(input: LayoutInput): FileLayout {
     pin(target, tree || !stats.isDirectory() ? "r" : "n");
   };
   for (const target of tamper.literals) protect(target, false);
+  if (relaxation?.readOnly) {
+    for (const entry of relaxation.allowPaths) protect(realpath(path.join(home, entry)), true);
+  }
   for (const target of tamper.subpaths) protect(target, true);
   const denyRoots = config.denyRoots.map(realpath);
   const isDenyRootNode = (target: string) =>
@@ -1408,7 +1386,7 @@ export function shellSpecification(confinement: ShellConfinement, environment: N
   const { config, home, cwd, group, tamper } = confinement;
   const repoRoot = findRepoRoot(cwd);
   // Directories inside ignored trees are listed only for the macOS profile.
-  const gitignore = repoRoot ? gitignoreRules(config.tools.git, repoRoot, config.artifactAllowlist, 0) : emptyRules();
+  const gitignore = repoRoot ? gitignoreRules(config.tools.git, repoRoot, config.artifactAllowlist, 0, config.trackedSourceFiles) : emptyRules();
   // The layout protects the cache directory, so it must exist first.
   const directory = cacheDirectory();
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });

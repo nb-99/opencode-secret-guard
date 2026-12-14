@@ -117,6 +117,10 @@ printf 'TOKEN=%s\n' "$PUBLIC" > "$fixture/.env.example"
 printf '%s\n' "$SECRET"       > "$fixture/id_rsa"
 printf '%s\n' "$PUBLIC"       > "$fixture/id_rsa.pub"
 printf '%s\n' "$SECRET"       > "$fixture/secrets/token"
+printf '%s\n' "$PUBLIC"       > "$fixture/secrets/client.go"
+mkdir -p "$fixture/.agents/.audit"
+printf '%s\n' "$PUBLIC"       > "$fixture/.agents/.audit/report.json"
+printf '%s\n' "$SECRET"       > "$fixture/.agents/.audit/.env"
 printf '%s\n' "$SECRET"       > "$fixture/infra/prod.tfvars"
 printf '%s\n' "$SECRET"       > "$fixture/node_modules/pkg/.env"
 printf '%s\n' "$PUBLIC"       > "$fixture/node_modules/pkg/index.js"
@@ -188,11 +192,13 @@ build/
 coverage.out
 junit.xml
 templates/ignored/
+.agents/
 EOF
 
 git init -q "$fixture"
 git -C "$fixture" add -A >/dev/null 2>&1
 git -C "$fixture" reset -q -- templates/untracked/secret.yaml
+printf '%s\n' "$SECRET" > "$fixture/secrets/local.go"
 ln -s "$fixture/.gitignore" "$fixture/.ignored-link"
 printf '.ignored-link\n' >> "$fixture/.git/info/exclude"
 mkdir -p "$public_fixture"
@@ -211,6 +217,9 @@ gen_profile() {
 
 strict="$scratch/strict.cmd"
 gen_profile "$strict" - || { echo "FATAL: could not generate strict profile"; exit 1; }
+gen_profile "$scratch/monitor.cmd" monitor SG_WORKTREE_FIXTURE=1 || exit 1
+gen_profile "$scratch/audit.cmd" - SG_WORKTREE_FIXTURE=1 || exit 1
+gen_profile "$scratch/hook.cmd" ssh SG_WORKTREE_FIXTURE=1 || exit 1
 for g in kube ssh aws; do
   gen_profile "$scratch/$g.cmd" "$g" || { echo "FATAL: could not generate $g profile"; exit 1; }
 done
@@ -415,6 +424,30 @@ expect_denied "ordinary nested ignored file" 'cat .opencode/private.md'
 expect_denied "gitignored directory"        'cat private-notes/note.md'
 expect_denied "nested gitignored directory" 'cat private-notes/nested/deep.md'
 expect_denied "gitignored file"             'cat local.conf'
+repo_policy="$(cd "$fixture" && "${GUARD_SHELL%/*}/secret-guard" policy-path)" || exit 1
+expect_unwritable "a command cannot create a repository policy" "$repo_policy" \
+  'mkdir -p "$XDG_CONFIG_HOME/opencode/secret-guard.d" && printf TAMPER > "'"$repo_policy"'"'
+mkdir -p "$XDG_CONFIG_HOME/opencode/secret-guard.d"
+printf '%s\n' '{"artifactAllowlist":[".agents/.audit"],"trackedSourceFiles":["secrets/client.go","secrets/local.go"]}' > "$repo_policy"
+expect_shell_unwritable "the repository policy survives a guarded write" "$repo_policy" 'printf TAMPER > "'"$repo_policy"'"'
+expect_shell_unwritable "other policies are protected too" "$repo_policy.other" 'printf TAMPER > "'"$repo_policy"'.other"'
+(cd "$fakehome" && HOME="$fakehome" "$GUARD_SHELL" -c 'printf TAMPER > "'"$repo_policy"'"; true') || exit 1
+assert_untampered "the policy stays protected outside the checkout" "$repo_policy"
+expect_allowed "worktree audit can update a report" \
+  'cp .agents/.audit/report.json .agents/.audit/next && mv .agents/.audit/next .agents/.audit/report.json && cat .agents/.audit/report.json' "$scratch/audit.cmd"
+expect_allowed "Git hooks see the same audit" 'cat .agents/.audit/report.json' "$scratch/hook.cmd"
+expect_shell_allowed "the configured shell picks up the saved policy" 'cat .agents/.audit/report.json'
+expect_denied "the audit still hides secret files" 'cat .agents/.audit/.env' "$scratch/audit.cmd"
+expect_allowed "Git sees the tracked source" 'git diff --exit-code -- secrets/client.go && cat secrets/client.go' "$scratch/hook.cmd"
+expect_denied "the local source is not tracked" 'cat secrets/local.go' "$scratch/hook.cmd"
+printf '%s\n' "$SECRET" > "$fixture/.agents/.audit/report.json"
+printf '{}\n' > "$repo_policy"
+expect_shell_denied "removing the grant hides the audit again" 'cat .agents/.audit/report.json'
+rm "$repo_policy"
+expect_denied "the monitor has no signing access" 'cat "$HOME/.gnupg/private-keys-v1.d"' "$scratch/monitor.cmd"
+expect_readable "the monitor can read the host login" 'cat "$HOME/.config/gh/hosts.yml"' "$scratch/monitor.cmd"
+expect_unwritable "the monitor cannot change the login" "$fakehome/.config/gh/hosts.yml" \
+  'printf TAMPER >> "$HOME/.config/gh/hosts.yml"' "$scratch/monitor.cmd"
 expect_denied "home ssh key"                'cat "$HOME/.ssh/id_ed25519"'
 expect_denied "home kubeconfig"             'cat "$HOME/.kube/config"'
 expect_denied "home aws credentials"        'cat "$HOME/.aws/credentials"'

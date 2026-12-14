@@ -156,6 +156,11 @@ in
           { binary = "sops"; }
         ];
         extraRelaxationGroups = {
+          monitor = {
+            trustedExecutables = [ "${package}/bin/opencode-secret-guard" ];
+            readOnly = true;
+            allowPaths = [ ".config/gh/hosts.yml" ];
+          };
           oci.binaries = [ "ko" ];
           vault = {
             binaries = [ "vault" ];
@@ -210,6 +215,7 @@ in
         assert(printing("gh").length === 1, "unrelated printing rules were dropped");
         assert(config.relaxationGroups.oci.binaries.includes("docker"), "default oci binaries lost");
         assert(config.relaxationGroups.oci.binaries.includes("ko"), "oci addition not merged");
+        assert(config.relaxationGroups.monitor.readOnly && config.relaxationGroups.monitor.trustedExecutables[0] === "${package}/bin/opencode-secret-guard", "monitor pin lost");
         assert(config.relaxationGroups.vault.binaries[0] === "vault", "new group not created");
         assert(config.relaxationGroups.vault.allowEnvironment.length === 0, "new group missing defaults");
         assert(config.denyRoots.length === 2 && config.denyRoots[1] === "/home/example/vault", "settings override not applied");
@@ -222,7 +228,7 @@ in
       touch $out
     '';
 
-  # Evaluates the Home Manager module itself, with stubs for the two Home
+  # Evaluates the Home Manager module itself, with stubs for the Home
   # Manager options it sets, and loads the policy it writes. The merge check
   # above cannot see option types or the module's assertions.
   module =
@@ -244,6 +250,7 @@ in
                 type = lib.types.attrsOf lib.types.anything;
                 default = { };
               };
+              options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; };
               config._module.args.pkgs = pkgs;
               # files-only, so the macOS assertion holds on every check platform.
               config.programs.opencode-secret-guard = {
@@ -263,6 +270,7 @@ in
         )).success;
       policyOf = config: config.programs.opencode-secret-guard.policyFile;
       plain = evaluate { };
+      guarded = evaluate { mode = "shell+files"; };
       opencodeV9 = evaluate {
         settings.configVersion = 9;
         permissionReview = {
@@ -311,6 +319,8 @@ in
       };
     in
     assert !failed plain;
+    assert plain.home.packages == [ ];
+    assert builtins.length guarded.home.packages == 1;
     assert !failed endpoint;
     assert !failed endpointDecisions;
     assert !failed endpointSystemOne;
@@ -352,6 +362,7 @@ in
       };
     };
     pkgs.runCommand "secret-guard-module" { nativeBuildInputs = [ pkgs.bun ]; } ''
+      test -x ${builtins.head guarded.home.packages}/bin/secret-guard
       cp -r ${../src} src
       bun -e '
         const { loadConfig } = await import("./src/policy.ts");
@@ -400,6 +411,15 @@ in
   # <package>/bin/opencode-secret-guard beside <package>/lib.
   layout = pkgs.runCommand "secret-guard-layout" { nativeBuildInputs = [ pkgs.bun ]; } ''
     test -x ${package}/bin/opencode-secret-guard
+    export XDG_CONFIG_HOME="$TMPDIR/config"
+    export OPENCODE_SECRET_GUARD_CONFIG=${testPolicy}
+    ${pkgs.git}/bin/git init -q checkout
+    echo 'preload = ["./not-a-guard-dependency.ts"]' > checkout/bunfig.toml
+    echo 'VISUAL=false' > checkout/.env
+    policy=$(cd checkout && ${package}/bin/secret-guard policy-path)
+    test ! -e "$policy"
+    (cd checkout && unset VISUAL && EDITOR=true ${package}/bin/secret-guard policy-edit)
+    test -f "$policy"
     test -x ${package}/bin/path-lookup
     test -x ${package}/bin/cleanup-worker
     ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "test -x ${package}/bin/secret-guard-launch"}
@@ -430,7 +450,6 @@ in
     test -f ${package}/lib/node_modules/zod/package.json
     # The wrapper's interpreter must be a store path, not resolved via PATH.
     head -1 ${package}/bin/.opencode-secret-guard-wrapped | grep -q '^#!/nix/store/'
-    export OPENCODE_SECRET_GUARD_CONFIG=${testPolicy}
     bun -e '
       // Both hosts read the default export: V2 needs an id and setup, V1 server.
       const { default: plugin } = await import("${package}/lib/index.ts");

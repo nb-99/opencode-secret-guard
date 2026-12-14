@@ -30,6 +30,18 @@ const config: GuardConfig = {
 
 const group = (command: string) => resolveGroup(command, config);
 
+test("a pinned monitor receives its group only for a standalone literal invocation", () => {
+  const tool = `/nix/store/${"a".repeat(32)}-monitor/bin/pr-mr-watch`;
+  const scoped = { ...config, relaxationGroups: { ...config.relaxationGroups,
+    monitor: { binaries: [], trustedExecutables: [tool], allowPaths: [".config/gh/hosts.yml"], readOnly: true, allowEnvironment: [] },
+  } };
+  expect(resolveGroup(`${tool} wait https://github.com/example/repo/pull/24 --until ready`, scoped)).toBe("monitor");
+  for (const cmd of ["pr-mr-watch", "/tmp/pr-mr-watch", `${tool}.old`, `python3 ${tool}`, `X=1 ${tool}`,
+    `${tool} snapshot 24 | cat`, `${tool} wait $PR`, `${tool} wait 24 > result`, `${tool} wait 24; echo done`]) {
+    expect(resolveGroup(cmd, scoped)).toBeNull();
+  }
+});
+
 describe("splitSegments", () => {
   test("splits on every control operator", () => {
     expect(splitSegments("a && b || c ; d | e")).toEqual(["a", "b", "c", "d", "e"]);

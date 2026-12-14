@@ -9,10 +9,10 @@ import { supportsAliasPattern } from "./path-pattern.ts";
  * reader refuses anything else, so a newer policy paired with an older plugin
  * fails by name instead of silently ignoring fields it does not know.
  */
-export const SUPPORTED_CONFIG_VERSION = 10;
+export const SUPPORTED_CONFIG_VERSION = 11;
 
 /** Older formats that still load, with defaults for the fields they predate. */
-export const ACCEPTED_CONFIG_VERSIONS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+export const ACCEPTED_CONFIG_VERSIONS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
 /** Overrides the policy location; otherwise the XDG default path is used. */
 export const CONFIG_ENVIRONMENT = "OPENCODE_SECRET_GUARD_CONFIG";
@@ -26,6 +26,10 @@ export const DEFAULT_GIT = "/usr/bin/git";
 
 export interface RelaxationGroup {
   binaries: string[];
+  /** Standalone commands invoked by their literal, immutable Nix store path. */
+  trustedExecutables?: string[];
+  /** Restore read access only to allowPaths. */
+  readOnly?: boolean;
   allowPaths: string[];
   /** Variable names (regexes) this group's binaries may keep despite the scrub. */
   allowEnvironment: string[];
@@ -62,6 +66,8 @@ export interface GuardConfig {
   secretPatterns: string[];
   secretExceptions: string[];
   artifactAllowlist: string[];
+  /** Resolved per clone, never accepted from the global policy. */
+  trackedSourceFiles?: string[];
   relaxationGroups: Record<string, RelaxationGroup>;
   secretPrintingCommands: SecretPrintingCommand[];
   denyRoots: string[];
@@ -215,6 +221,10 @@ export function opencodeConfigDirectory(): string {
   return path.join(base, "opencode");
 }
 
+export function repositoryPolicyDirectory(): string {
+  return path.join(opencodeConfigDirectory(), "secret-guard.d");
+}
+
 /** OpenCode's cache, where npm plugins are installed at startup. */
 export function opencodeCacheDirectory(): string {
   const base = process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache");
@@ -338,14 +348,46 @@ export function requireRelaxationGroups(
     if (allowSockets.length > 0 && configVersion < 9) {
       throw configError(source, `"${key}.allowSockets" requires configVersion 9 or later`);
     }
+    const trustedExecutables = record.trustedExecutables === undefined ? [] :
+      requireStringArray(record.trustedExecutables, `${key}.trustedExecutables`, source);
+    if (record.readOnly !== undefined && typeof record.readOnly !== "boolean") {
+      throw configError(source, `"${key}.readOnly" must be true or false`);
+    }
+    if ((trustedExecutables.length || record.readOnly) && configVersion < 11) {
+      throw configError(source, `"${key}" trustedExecutables and readOnly require configVersion 11 or later`);
+    }
+    for (const executable of trustedExecutables) {
+      // No profile links or mutable launchers. The path used for the decision
+      // must be the very same one the shell will execute.
+      if (!/^\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._-]+(?:\/[A-Za-z0-9+._-]+)+$/.test(executable) ||
+          path.resolve(executable) !== executable || !fs.existsSync(executable) || fs.realpathSync(executable) !== executable) {
+        throw configError(source, `"${key}.trustedExecutables" requires a canonical Nix store executable: ${executable}`);
+      }
+      const stat = fs.statSync(executable);
+      if (!stat.isFile() || (stat.mode & 0o222) !== 0 || (stat.mode & 0o111) === 0) {
+        throw configError(source, `"${key}.trustedExecutables" requires a non-writable executable file: ${executable}`);
+      }
+    }
     groups[name] = {
       binaries: requireStringArray(record.binaries, `${key}.binaries`, source),
+      trustedExecutables,
+      readOnly: record.readOnly === true,
       allowPaths,
       allowEnvironment: record.allowEnvironment === undefined
         ? []
         : requireRegexArray(record.allowEnvironment, `${key}.allowEnvironment`, source),
       allowSockets,
     };
+  }
+  const names = new Set(Object.values(groups).flatMap((group) => group.binaries));
+  const seen = new Set<string>();
+  for (const group of Object.values(groups)) {
+    for (const executable of group.trustedExecutables ?? []) {
+      if (names.has(path.basename(executable)) || seen.has(executable)) {
+        throw configError(source, `ambiguous trusted executable: ${executable}`);
+      }
+      seen.add(executable);
+    }
   }
   return groups;
 }
@@ -649,6 +691,19 @@ export function validateConfig(
   if (Array.isArray(record.scanExcludedRoots) && record.scanExcludedRoots.length > 0 && record.configVersion < 9) {
     throw configError(source, '"scanExcludedRoots" requires configVersion 9 or later');
   }
+  const artifactAllowlist = requireStringArray(record.artifactAllowlist, "artifactAllowlist", source);
+  if (record.trackedSourceFiles !== undefined) {
+    throw configError(source, '"trackedSourceFiles" belongs in a repository-relative policy. Use secret-guard policy-edit.');
+  }
+  const relativeArtifacts = artifactAllowlist.filter((name) => name.includes("/"));
+  if (relativeArtifacts.length && record.configVersion < 11) {
+    throw configError(source, "repository-relative artifacts require configVersion 11 or later");
+  }
+  for (const entry of relativeArtifacts) {
+    if (entry.split("/").some((part) => !part || part === "." || part === "..") || /[\0\r\n]/.test(entry)) {
+      throw configError(source, `expected a literal repository-relative path: ${entry}`);
+    }
+  }
   const config: GuardConfig = {
     configVersion: SUPPORTED_CONFIG_VERSION,
     mode: mode as GuardMode,
@@ -656,7 +711,7 @@ export function validateConfig(
     tools: requireTools(record.tools, source),
     secretPatterns: requireRegexArray(record.secretPatterns, "secretPatterns", source),
     secretExceptions: requireRegexArray(record.secretExceptions, "secretExceptions", source),
-    artifactAllowlist: requireStringArray(record.artifactAllowlist, "artifactAllowlist", source),
+    artifactAllowlist,
     relaxationGroups,
     secretPrintingCommands: requireSecretPrintingCommands(record.secretPrintingCommands, source),
     denyRoots,

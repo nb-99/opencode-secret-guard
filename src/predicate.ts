@@ -1,13 +1,17 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { findRepoRoot, HELM_SECRET_FILENAME_PATTERN, isGitIgnored, isPossiblyGitIgnored, possibleIgnoreVerdicts, primeIgnoreCache, trackedHelmSecretTemplate } from "./gitignore.ts";
+import {
+  findRepoRoot, HELM_SECRET_FILENAME_PATTERN, ignoreCache, isGitIgnored, isPossiblyGitIgnored,
+  possibleIgnoreVerdicts, primeIgnoreCache, repoRootCache, SECRET_DIRECTORY_PATTERN, trackedHelmSecretTemplate, trackedSources,
+} from "./gitignore.ts";
 import { hasAliasLookup, hasUnknownLookup, inspectPath, inspectPaths, isExistingDirectory, isInside, realpath, type PathEvidence } from "./paths.ts";
 import { matchPathPattern, mayBeInside } from "./path-pattern.ts";
 import type { GuardConfig } from "./policy.ts";
 import { cacheDirectory } from "./policy.ts";
 import { HOMEBREW_CA_DIRECTORY, mayBeTamperProtected, tamperTargets } from "./tamper.ts";
 import { validExemptRoots } from "./exemptions.ts";
+import { repositoryPolicies, repositoryPolicyPath, validEntry } from "./repository-policy.ts";
 
 export type FileOperation = "read" | "write";
 
@@ -36,8 +40,8 @@ export function resolveTarget(value: string, baseDirectory: string | undefined):
 
 /**
  * Mirrors the profile's rule ordering so the two layers agree:
- * guard-protected paths (writes) > exempt roots > deny roots > tracked Helm
- * templates (unless another secret pattern matches) > exceptions > secret
+ * guard-protected paths (writes) > exempt roots > deny roots > named tracked
+ * sources (read only) and Helm templates (unless another pattern matches) > exceptions > secret
  * patterns > artefact allowlist > gitignore.
  */
 export function classifyPath(
@@ -45,7 +49,27 @@ export function classifyPath(
   config: GuardConfig,
   operation: FileOperation = "read",
 ): "allow" | "deny" {
-  return classifyEvidence(inspectPath(path.resolve(target)), config, operation);
+  return fileChecks(config)(target, operation);
+}
+
+type Suggest = (key: "artifactAllowlist" | "trackedSourceFiles", relative: string, file: string) => void;
+
+function startCall(config: GuardConfig) {
+  // A previous call may have observed a different checkout or ignore rules.
+  repoRootCache.clear();
+  ignoreCache.clear();
+  return repositoryPolicies(config);
+}
+
+/** One snapshot per repository, even for patches that name several paths. */
+export function fileChecks(base: GuardConfig) {
+  const policy = startCall(base);
+  const exemptions = validExemptRoots(base);
+  return (target: string, operation: FileOperation, suggest?: Suggest) => {
+    const inspected = inspectPath(path.resolve(target));
+    const config = policy(inspected.canonical);
+    return classifyEvidence(inspected, config, operation, exemptions, undefined, config.mode === "shell+files" ? suggest : undefined);
+  };
 }
 
 function classifyEvidence(
@@ -54,6 +78,7 @@ function classifyEvidence(
   operation: FileOperation = "read",
   exemptRoots = validExemptRoots(config),
   aliasIgnore?: Map<string, boolean>,
+  suggest?: Suggest,
 ): "allow" | "deny" {
   const canonical = inspected.canonical;
   const aliasLookup = hasAliasLookup(inspected);
@@ -74,6 +99,18 @@ function classifyEvidence(
   // root cannot grant a capability whose lookup identity has not been established.
   if (exemptRoots.some((root) => isInside(canonical, root))) return "allow";
   if (config.denyRoots.some((root) => mayBeInside(inspected, realpath(root)))) return "deny";
+  if (operation === "read" && (config.trackedSourceFiles?.length || suggest) && config.secretPatterns.includes(SECRET_DIRECTORY_PATTERN) &&
+      certain([SECRET_DIRECTORY_PATTERN]) &&
+      !possible(config.secretPatterns.filter((pattern) => pattern !== SECRET_DIRECTORY_PATTERN))) {
+    const root = findRepoRoot(canonical);
+    const relative = root && path.relative(root, canonical);
+    if (root && relative && (suggest || config.trackedSourceFiles?.includes(relative)) &&
+        trackedSources(config.tools.git, root, [relative]).includes(canonical)) {
+      if (config.trackedSourceFiles?.includes(relative)) return "allow";
+      const file = suggest && validEntry(relative, "trackedSourceFiles") && repositoryPolicyPath(config.tools.git, root);
+      if (file) suggest?.("trackedSourceFiles", relative, file);
+    }
+  }
   if (config.secretPatterns.includes(HELM_SECRET_FILENAME_PATTERN) &&
     certain([HELM_SECRET_FILENAME_PATTERN]) &&
     !possible(config.secretPatterns.filter((pattern) => pattern !== HELM_SECRET_FILENAME_PATTERN)) &&
@@ -93,7 +130,16 @@ function classifyEvidence(
       (batchedIgnore ?? isPossiblyGitIgnored(config.tools.git, canonical))
     : isGitIgnored(config.tools.git, canonical, config.artifactAllowlist);
   if (ignored) {
-    return isExistingDirectory(canonical) ? "allow" : "deny";
+    if (isExistingDirectory(canonical)) return "allow";
+    const root = suggest && findRepoRoot(canonical);
+    if (root) {
+      const relative = path.relative(root, canonical);
+      if (validEntry(relative, "artifactAllowlist") && (!aliasLookup || certainArtifactAllowance(inspected, [relative]))) {
+        const file = repositoryPolicyPath(config.tools.git, root);
+        if (file) suggest?.("artifactAllowlist", relative, file);
+      }
+    }
+    return "deny";
   }
   return "allow";
 }
@@ -111,9 +157,9 @@ function certainArtifactAllowance(inspected: PathEvidence, names: string[]): boo
     knownPrefixLength: Math.max(0, inspected.knownPrefixLength - offset + 1),
   };
   return names.some((name) => {
-    if (name.includes("/")) return false;
     const literal = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return matchPathPattern(`/${literal}/|/${literal}$`, target).mustMatch;
+    const prefix = name.includes("/") ? "^/" : "/";
+    return matchPathPattern(`${prefix}${literal}/|${prefix}${literal}$`, target).mustMatch;
   });
 }
 
@@ -129,6 +175,7 @@ export function classifyPaths(
   config: GuardConfig,
 ): Map<string, "allow" | "deny"> {
   const evidence = inspectPaths(targets.map((target) => path.resolve(target)));
+  const policy = startCall(config);
 
   const valid = evidence.filter((target): target is PathEvidence => target !== null);
   let aliasIgnore: Map<string, boolean> | undefined;
@@ -150,8 +197,9 @@ export function classifyPaths(
   const verdicts = new Map<string, "allow" | "deny">();
   targets.forEach((target, index) => {
     try {
-      if (evidence[index] === null) throw new Error("Path normalization failed");
-      verdicts.set(target, classifyEvidence(evidence[index]!, config, "read", exemptions, aliasIgnore));
+      const inspected = evidence[index];
+      if (!inspected) throw new Error("Path normalization failed");
+      verdicts.set(target, classifyEvidence(inspected, policy(inspected.canonical), "read", exemptions, aliasIgnore));
     } catch {
       verdicts.set(target, "deny");
     }

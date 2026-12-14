@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import type { AccessPlan, Operation, Target } from "./access-plan.ts";
 import { buildAccessPlan, regexEscape } from "./access-plan.ts";
 import type { GitignoreRules } from "./gitignore.ts";
-import { findRepoRoot, gitignoreRules } from "./gitignore.ts";
+import { findRepoRoot, gitignoreRules, trackedSources } from "./gitignore.ts";
 import type { GuardConfig } from "./policy.ts";
 import { cacheDirectory } from "./policy.ts";
 import type { DeletionConfinement, SandboxBackend, ShellConfinement } from "./sandbox.ts";
@@ -101,10 +101,13 @@ export function profilePath(options: ShellConfinement & {
   const { config, home, cwd, group, tamper } = options;
   const directory = options.directory ?? cacheDirectory();
   const repoRoot = findRepoRoot(cwd);
+  // Branch switches and index edits can revoke individual grants before TTL expiry.
+  const sources = repoRoot && config.trackedSourceFiles?.length
+    ? trackedSources(config.tools.git, repoRoot, config.trackedSourceFiles) : [];
   // PATH differs between invocations (direnv, per-project shells), and the
   // writable entries become deny rules, so they are part of the identity.
   const key = createHash("sha256")
-    .update(JSON.stringify({ version: PROFILE_VERSION, repoRoot, group, home, config, tamper }))
+    .update(JSON.stringify({ version: PROFILE_VERSION, repoRoot, group, home, config, tamper, sources }))
     .digest("hex")
     .slice(0, 32);
   const target = path.join(directory, `${key}.sb`);
@@ -116,9 +119,10 @@ export function profilePath(options: ShellConfinement & {
     // Not cached yet.
   }
 
-  const gitignore = repoRoot
+  const gitignore: GitignoreRules = repoRoot
     ? gitignoreRules(config.tools.git, repoRoot, config.artifactAllowlist)
     : { repoRoot: null, subpaths: [], literals: [], directories: [], helmSecretTemplates: [] };
+  gitignore.trackedSources = sources;
   const profile = buildProfile({ config, home, group, gitignore, tamper });
 
   fs.mkdirSync(directory, { recursive: true });
