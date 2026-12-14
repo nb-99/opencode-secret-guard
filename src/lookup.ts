@@ -36,6 +36,20 @@ function validTarget(target: string): boolean {
     Buffer.from(target, "utf8").toString("utf8") === target;
 }
 
+/** Decimal strings preserve the full inode and nanosecond timestamp. */
+export function readDirectoryIdentity(target: string) {
+  if (!validTarget(target)) return null;
+  try {
+    const output = childProcess.execFileSync(helper, ["--identity", target], {
+      encoding: "utf8", timeout: 5_000, maxBuffer: 128, stdio: ["ignore", "pipe", "ignore"],
+    });
+    const match = /^(\d+) (\d+)\n$/.exec(output);
+    return match ? { ino: match[1]!, birthtimeNs: match[2]! } : null;
+  } catch {
+    return null;
+  }
+}
+
 function validatedModes(value: unknown, count: number): LookupMode[] {
   if (!Array.isArray(value) || value.length !== count ||
     value.some((mode) => mode !== "sensitive" && mode !== "insensitive" && mode !== "unknown")) {

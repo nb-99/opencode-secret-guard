@@ -165,6 +165,8 @@ These are the only two keys. Use literal paths, without globs, `..` or a leading
 
 The guard protects `$XDG_CONFIG_HOME/opencode/secret-guard.d/` (normally `~/.config/opencode/secret-guard.d/`) against agent writes in every project. Linked worktrees share a file. A separate clone or submodule gets its own. Moving the common Git directory changes the policy path.
 
+If the filesystem cannot confirm when the common Git directory was created, only global rules apply. `secret-guard policy-path` and `secret-guard policy-edit` report the affected directory.
+
 Automatic sharing trusts Git's checkout registration. If `core.worktree` or the linked worktree's backlink fails validation, only global rules apply. These checks catch stale or copied pointers, but Git metadata is writable. They do not independently authorize each worktree. Grant only paths appropriate for every checkout registered to the clone.
 
 File tools use the target's repository. They still refuse exceptions if the filesystem cannot establish a match across possible case aliases. Start shell commands in the intended worktree. The next tool call sees your changes without a rebuild or restart. Running commands retain their original sandbox.

@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { findRepoRoot, runGit } from "./gitignore.ts";
+import { readDirectoryIdentity } from "./lookup.ts";
 import { repositoryPolicyDirectory, type GuardConfig } from "./policy.ts";
 import { checkProtectedAncestors } from "./tamper.ts";
 
 /** A linked checkout must be registered in both directions. A .git file alone
  * is not evidence that this worktree belongs to the named common directory. */
-export function repositoryPolicyPath(git: string, root: string): string | null {
+export function repositoryPolicyPath(git: string, root: string, { requireIdentity = false } = {}): string | null {
   const result = runGit(git, ["-C", root, "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"]);
   if (result.status !== 0) return null;
   const [top, admin, common, ...rest] = result.stdout.split("\n");
@@ -32,7 +33,11 @@ export function repositoryPolicyPath(git: string, root: string): string | null {
     if (path.resolve(admin, target) !== entry) return null;
   }
   // A fresh clone at the old path must not inherit its predecessor's grants.
-  const stats = fs.statSync(common, { bigint: true });
+  const stats = readDirectoryIdentity(common);
+  if (!stats) {
+    if (requireIdentity) throw new Error(`cannot verify the creation time of ${common}. Only global rules apply.`);
+    return null;
+  }
   const key = createHash("sha256").update(`${common}\0${stats.ino}\0${stats.birthtimeNs}`).digest("hex").slice(0, 24);
   const clone = path.basename(common) === ".git" ? path.dirname(common) : common;
   const name = path.basename(clone).replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 64);

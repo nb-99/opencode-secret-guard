@@ -1,12 +1,14 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #else
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #endif
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #if defined(__linux__)
@@ -17,6 +19,37 @@
 #elif defined(__APPLE__)
 #include <sys/attr.h>
 #endif
+
+/* Read both fields together. A runtime's stat fallback can report change time
+ * as creation time, which would change the policy key on an index update. */
+static int write_identity(const char *path) {
+#if defined(__linux__)
+    struct statx info;
+    const unsigned int fields = STATX_TYPE | STATX_INO | STATX_BTIME;
+    if (statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, fields, &info) != 0 ||
+        (info.stx_mask & fields) != fields || !S_ISDIR(info.stx_mode)) return 1;
+    uint64_t inode = info.stx_ino;
+    struct statx_timestamp birth = info.stx_btime;
+#elif defined(__APPLE__)
+    const attrgroup_t fields = ATTR_CMN_CRTIME | ATTR_CMN_FILEID;
+    struct attrlist attrs = { .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_RETURNED_ATTRS | fields };
+    struct {
+        uint32_t length;
+        attribute_set_t returned;
+        struct timespec birth;
+        uint64_t inode;
+    } info = {0};
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 1;
+    int status = fgetattrlist(fd, &attrs, &info, sizeof(info), 0);
+    close(fd);
+    if (status != 0 || info.length < sizeof(info) || (info.returned.commonattr & fields) != fields) return 1;
+    uint64_t inode = info.inode;
+    struct timespec birth = info.birth;
+#endif
+    if (birth.tv_sec <= 0) return 1;
+    return printf("%llu %lld%09ld\n", (unsigned long long)inode, (long long)birth.tv_sec, (long)birth.tv_nsec) < 0;
+}
 
 /* Only positively identified kernel semantics are authoritative. In particular,
  * DrvFS exposes no usable system.wsl_case_sensitive attribute on the tested WSL
@@ -82,6 +115,7 @@ static void write_modes(char *target) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--identity") == 0 && argv[2][0] == '/') return write_identity(argv[2]);
     if (argc != 2) return 2;
     if (strcmp(argv[1], "--batch") == 0) {
         char input[MAX_BATCH_BYTES + 1];

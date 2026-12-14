@@ -20,13 +20,16 @@ const rules = { artifactAllowlist: ["module/results"], trackedSourceFiles: [sour
 const save = (value: unknown) => fs.writeFileSync(file, JSON.stringify(value));
 const git = (cwd: string, ...args: string[]) => execFileSync(config.tools.git, ["-C", cwd, ...args], { stdio: "pipe" });
 
-// Make the grant cases independent of the build volume's lookup mode.
+// The kernel suite exercises the real filesystem. Source-only Bun runs have no native helper.
 let mode: lookup.LookupMode = "sensitive";
+let verified = true;
 let restore: () => void;
 beforeAll(() => {
   const single = spyOn(lookup, "readDirectoryModes").mockImplementation((target) => Array(target.split("/").length).fill(mode));
   const batch = spyOn(lookup, "readDirectoryModesBatch").mockImplementation((targets) => targets.map(lookup.readDirectoryModes));
-  restore = () => { single.mockRestore(); batch.mockRestore(); };
+  const identity = spyOn(lookup, "readDirectoryIdentity").mockImplementation((target) =>
+    verified ? { ino: String(fs.statSync(target, { bigint: true }).ino), birthtimeNs: "1000000000" } : null);
+  restore = () => { single.mockRestore(); batch.mockRestore(); identity.mockRestore(); };
 });
 afterAll(() => restore());
 
@@ -53,9 +56,18 @@ beforeEach(() => {
 
 afterEach(() => {
   mode = "sensitive";
+  verified = true;
   if (xdg === undefined) delete process.env.XDG_CONFIG_HOME;
   else process.env.XDG_CONFIG_HOME = xdg;
   fs.rmSync(parent, { recursive: true, force: true });
+});
+
+test("unverified creation time leaves only global rules and explains why to the CLI", () => {
+  save(rules);
+  verified = false;
+  expect(repositoryPolicies(config)(repo)).toBe(config);
+  expect(() => checkToolCall("read", { path: source }, config, repo)).toThrow(/blocked.*ignored path\.$/);
+  expect(() => repositoryPolicyPath(config.tools.git, repo, { requireIdentity: true })).toThrow("cannot verify the creation time");
 });
 
 test("linked worktrees share a policy, independent clones and copied pointers do not", () => {
