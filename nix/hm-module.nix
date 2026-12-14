@@ -117,7 +117,7 @@ in
       type = types.listOf types.str;
       default = [ ];
       example = [ ".zig-cache" ];
-      description = "Path components appended to the default `artifactAllowlist`.";
+      description = "Names or slash-separated, worktree-relative paths appended to `artifactAllowlist`.";
     };
 
     extraSecretPrintingCommands = mkOption {
@@ -184,6 +184,16 @@ in
               type = types.listOf types.str;
               default = [ ];
               description = "Binaries added to the group.";
+            };
+            trustedExecutables = mkOption {
+              type = types.listOf types.str;
+              default = [ ];
+              description = "Canonical Nix store executable paths trusted only as standalone literal commands.";
+            };
+            readOnly = mkOption {
+              type = types.bool;
+              default = false;
+              description = "Mount the group's allowed credential paths read-only.";
             };
             allowPaths = mkOption {
               type = types.listOf types.str;
@@ -484,5 +494,11 @@ in
     # The plugin resolves this path at runtime, so no environment plumbing into
     # the OpenCode process is needed.
     xdg.configFile."opencode/secret-guard.json".source = cfg.policyFile;
+    home.packages = lib.optional (cfg.mode == "shell+files") (
+      pkgs.runCommand "secret-guard-cli" { } ''
+        mkdir -p "$out/bin"
+        ln -s ${cfg.package}/bin/secret-guard "$out/bin/secret-guard"
+      ''
+    );
   };
 }

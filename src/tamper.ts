@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { isInside, realpath } from "./paths.ts";
 import { mayBeInside, mayEqualPath, type PatternPath } from "./path-pattern.ts";
 import type { GuardConfig } from "./policy.ts";
-import { configPath, opencodeCacheDirectory, opencodeConfigDirectory, opencodeDataDirectory } from "./policy.ts";
+import { configPath, opencodeCacheDirectory, opencodeConfigDirectory, opencodeDataDirectory, repositoryPolicyDirectory } from "./policy.ts";
 
 /**
  * Paths that must survive any command unchanged, because changing them
@@ -34,6 +34,26 @@ export interface TamperTargets {
   /** Subset of literals protected only because a target lies below them. */
   ancestorOnly?: string[];
   subpaths: string[];
+}
+
+/** A protected path behind an unsearchable user-owned directory could become
+ * reachable again mid-command. Refuse the launch and identify the repair. */
+export function checkProtectedAncestors(target: string): void {
+  let current = "/";
+  for (const name of target.split("/").filter(Boolean)) {
+    const next = path.join(current, name);
+    try {
+      if (!fs.lstatSync(next).isDirectory()) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EACCES" || fs.statSync(current).uid !== process.getuid?.()) return;
+      throw new Error(
+        `secret-guard: cannot check ${target}, which no command may change, because ${current} is not ` +
+          "searchable. A command may have changed its permissions. Restore them from your own terminal, for " +
+          `example with: chmod u+rx ${current}`,
+      );
+    }
+    current = next;
+  }
 }
 
 /** This package's root: <package>/lib/tamper.ts → <package>. */
@@ -163,6 +183,7 @@ export function tamperTargets(options: {
     ...zshStartupFiles(options.home),
   ]);
   const subpaths = new Set<string>([
+    repositoryPolicyDirectory(),
     ...CODE_DIRECTORIES.map((name) => path.join(configDirectory, name)),
     opencodeCacheDirectory(),
     path.join(opencodeDataDirectory(), "bin"),

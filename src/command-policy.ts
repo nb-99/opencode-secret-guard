@@ -827,8 +827,14 @@ export interface CommandAnalysis {
  */
 export function analyzeCommand(command: string, config: GuardConfig): CommandAnalysis {
   const refusal = findSecretPrinting(command, config.secretPrintingCommands);
+  // A pinned command is a separate, deliberately small grammar. Never confer
+  // its group on wrappers, pipelines, shell expansions or other segments.
+  const literal = /^(\/nix\/store\/[a-zA-Z0-9+._/-]+)(?:[ \t]+[a-zA-Z0-9+._/:@=-]+)*$/.exec(command);
   const binaryToGroup = new Map<string, string>();
   for (const [name, group] of Object.entries(config.relaxationGroups)) {
+    if (literal && !refusal && group.trustedExecutables?.includes(literal[1]!)) {
+      return { group: name, reason: null, candidates: [name], refusal: null };
+    }
     for (const binary of group.binaries) binaryToGroup.set(binary, name);
   }
   const candidates = new Set<string>();

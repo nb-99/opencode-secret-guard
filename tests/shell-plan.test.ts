@@ -269,6 +269,7 @@ describe("failureHint", () => {
     }).text;
     expect(hidden("echo x > .cache/out.log")).toContain("`.cache/out.log` lies in /Users/test/repo/.cache, which Git ignores");
     expect(hidden("cat .cache")).toContain("artifactAllowlist");
+    expect(hidden("cat .cache")).toContain("secret-guard policy-edit");
     expect(hidden("echo x > out.log")).toBe("");
   });
 

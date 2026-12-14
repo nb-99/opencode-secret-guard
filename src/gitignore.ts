@@ -36,6 +36,41 @@ export interface GitignoreRules {
   literals: string[];
   directories: string[];
   helmSecretTemplates: string[];
+  trackedSources?: string[];
+}
+
+export const SECRET_DIRECTORY_PATTERN = "/secrets/";
+
+/** A path containing a slash is anchored at the worktree, not a basename. */
+function isArtifact(relative: string, allowed: Set<string>): boolean {
+  let prefix = "";
+  for (const part of relative.split("/")) {
+    prefix = prefix ? `${prefix}/${part}` : part;
+    if (allowed.has(part) || allowed.has(prefix)) return true;
+  }
+  return false;
+}
+
+/** Only an existing, tracked regular file can override the directory-name rule. */
+export function trackedSources(git: string, root: string, names: string[]): string[] {
+  const candidates = names.filter((name) => {
+    const file = path.join(root, name);
+    return name.split("/").slice(0, -1).includes("secrets") && realpath(file) === file &&
+      fs.lstatSync(file, { throwIfNoEntry: false })?.isFile();
+  });
+  if (!candidates.length) return [];
+  const index = runGit(git, ["-C", root, "--literal-pathspecs", "ls-files", "-s", "-z", "--", ...candidates]);
+  if (index.status !== 0) return [];
+  const tracked = new Set(index.stdout.split("\0").flatMap((entry) => {
+    const match = /^100(?:644|755) [0-9a-f]+ 0\t(.+)$/.exec(entry);
+    return match ? [match[1]!] : [];
+  }));
+  const ignored = runGit(git, ["-C", root, "check-ignore", "--no-index", "-z", "--stdin"], {
+    input: candidates.join("\0") + "\0",
+  });
+  if (ignored.status !== 0 && ignored.status !== 1) return [];
+  const excluded = new Set(ignored.stdout.split("\0"));
+  return candidates.filter((name) => tracked.has(name) && !excluded.has(name)).map((name) => path.join(root, name));
 }
 
 // The filename rule in policy/default.json that this chart-specific exception overrides.
@@ -105,8 +140,10 @@ export function gitignoreRules(
   repoRoot: string,
   artifactAllowlist: string[],
   directoryLimit: number = IGNORED_DIRECTORY_LIMIT,
+  sourceFiles: string[] = [],
 ): GitignoreRules {
   const rules: GitignoreRules = { repoRoot, subpaths: [], literals: [], directories: [], helmSecretTemplates: [] };
+  if (sourceFiles.length) rules.trackedSources = trackedSources(git, repoRoot, sourceFiles);
   const allowed = new Set(artifactAllowlist);
 
   const trackedResult = runGit(git, ["-C", repoRoot, "ls-files", "-s", "-z"]);
@@ -145,7 +182,7 @@ export function gitignoreRules(
     if (!relative) continue;
 
     // Build artefacts stay readable; secret patterns still apply inside them.
-    if (relative.split("/").some((part) => allowed.has(part))) continue;
+    if (isArtifact(relative, allowed)) continue;
 
     const absolute = realpath(path.join(repoRoot, relative));
     // An ignored symlink can resolve to a tracked file or directory. Denying
@@ -212,7 +249,7 @@ export function ignoreVerdictWithoutGit(
 
   const relative = path.relative(root, target);
   if (!relative || relative.startsWith("..")) return false;
-  if (relative.split("/").some((part) => artifactAllowlist.includes(part))) return false;
+  if (isArtifact(relative, new Set(artifactAllowlist))) return false;
 
   const cached = ignoreCache.get(target);
   if (cached !== undefined) return cached;

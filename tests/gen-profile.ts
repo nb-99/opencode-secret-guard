@@ -11,6 +11,7 @@ import { loadConfig } from "../src/policy.ts";
 import type { GuardConfig } from "../src/policy.ts";
 import { hostSandbox } from "../src/sandbox.ts";
 import { tamperTargets } from "../src/tamper.ts";
+import { repositoryPolicies } from "../src/repository-policy.ts";
 
 const [policyPath, repoRoot, home, groupArgument] = process.argv.slice(2);
 if (!policyPath || !repoRoot || !home || !groupArgument) {
@@ -23,9 +24,15 @@ if (!host.backend) throw new Error(`this host has no shell sandbox: ${host.reaso
 const split = (value: string | undefined) =>
   value ? value.split(":").filter((entry) => entry.length > 0) : undefined;
 
-const base = loadConfig(policyPath, home);
+const base = repositoryPolicies(loadConfig(policyPath, home))(repoRoot);
 const config: GuardConfig = {
   ...base,
+  ...(process.env.SG_WORKTREE_FIXTURE === "1" ? {
+    relaxationGroups: {
+      ...base.relaxationGroups,
+      monitor: { binaries: [], allowPaths: [".config/gh/hosts.yml"], readOnly: true, allowEnvironment: [], allowSockets: [] },
+    },
+  } : {}),
   exemptRoots: split(process.env.SG_EXEMPT_ROOTS) ?? base.exemptRoots,
   denyRoots: split(process.env.SG_DENY_ROOTS) ?? base.denyRoots,
 };

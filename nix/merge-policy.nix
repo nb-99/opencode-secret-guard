@@ -39,6 +39,8 @@ let
     group
     // {
       binaries = group.binaries ++ (extra.binaries or [ ]);
+      trustedExecutables = (group.trustedExecutables or [ ]) ++ (extra.trustedExecutables or [ ]);
+      readOnly = (group.readOnly or false) || (extra.readOnly or false);
       allowPaths = group.allowPaths ++ (extra.allowPaths or [ ]);
       allowEnvironment = group.allowEnvironment ++ (extra.allowEnvironment or [ ]);
       allowSockets = (group.allowSockets or [ ]) ++ (extra.allowSockets or [ ]);

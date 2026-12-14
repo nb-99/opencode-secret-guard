@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { findSecretPrinting } from "./command-policy.ts";
 import type { GuardConfig } from "./policy.ts";
-import { classifyPath, resolveTarget } from "./predicate.ts";
+import { fileChecks, resolveTarget } from "./predicate.ts";
 import type { FileOperation } from "./predicate.ts";
 import { refusalMessage } from "./shell.ts";
 
@@ -179,15 +179,20 @@ export function checkToolCall(
     throw new Error(`secret-guard: ${name} named no path the guard can read.`);
   }
 
+  const check = fileChecks(config);
   for (const value of named) {
-    const denied = candidateTargets(name, value, baseDirectory).some(
-      (candidate) => classifyPath(candidate, config, operation) === "deny",
-    );
-    if (denied) {
+    for (const candidate of candidateTargets(name, value, baseDirectory)) {
+      let hint = "";
+      const verdict = check(candidate, operation, (key, relative, file) => {
+        const kind = key === "artifactAllowlist" ? "generated non-secret output" : "non-secret source code";
+        hint = ` If this is ${kind}, show the user how to merge ${JSON.stringify({ [key]: [relative] })} ` +
+          `into ${file} with \`secret-guard policy-edit\` in this repository from their own terminal. Retry after they save.`;
+      });
+      if (verdict === "allow") continue;
       const why = operation === "write"
         ? "it matches a secret or ignored path, or is part of the guard OpenCode runs"
         : "it matches a secret or ignored path";
-      throw new Error(`secret-guard: ${operation} access to ${value} is blocked because ${why}.`);
+      throw new Error(`secret-guard: ${operation} access to ${value} is blocked because ${why}.${hint}`);
     }
   }
 }

@@ -7,7 +7,7 @@
  */
 import * as path from "node:path";
 import type { GitignoreRules } from "./gitignore.ts";
-import { HELM_SECRET_FILENAME_PATTERN } from "./gitignore.ts";
+import { HELM_SECRET_FILENAME_PATTERN, SECRET_DIRECTORY_PATTERN } from "./gitignore.ts";
 import { isInside, realpath } from "./paths.ts";
 import type { GuardConfig } from "./policy.ts";
 import { cacheDirectory } from "./policy.ts";
@@ -177,7 +177,9 @@ export function buildAccessPlan(options: {
       operations: ["read"],
       // The second form is the subtree, written so that a match on a directory
       // with a trailing slash shows it covers everything beneath it.
-      targets: config.artifactAllowlist.flatMap((part): Target[] => [
+      targets: config.artifactAllowlist.flatMap((part): Target[] => part.includes("/") ? [
+        { kind: "subpath", path: path.join(gitignore.repoRoot!, part) },
+      ] : [
         { kind: "pattern", regex: `^${root}/(.*/)?${regexEscape(part)}$` },
         { kind: "pattern", regex: `^${root}/(.*/)?${regexEscape(part)}/` },
       ]),
@@ -224,6 +226,16 @@ export function buildAccessPlan(options: {
     }
   }
 
+  if (gitignore.trackedSources?.length && config.secretPatterns.includes(SECRET_DIRECTORY_PATTERN)) {
+    const other = config.secretPatterns.filter((pattern) => pattern !== SECRET_DIRECTORY_PATTERN);
+    const targets = gitignore.trackedSources.filter((file) => !other.some((pattern) => regex(pattern).test(file)));
+    if (targets.length) plan.push({
+      comment: "Explicit tracked source files under secrets directories",
+      effect: "allow", operations: ["read"],
+      targets: targets.map((file) => ({ kind: "literal", path: file })),
+    });
+  }
+
   // A rename is checked against the source path, so a file under a protected
   // name cannot be moved out. The directory carrying that name can, unless its
   // node and the ancestors the name leads through are held in place. Emitted
@@ -233,11 +245,12 @@ export function buildAccessPlan(options: {
 
   const relaxation = group ? config.relaxationGroups[group] : undefined;
   if (relaxation) {
+    const targets = relaxation.allowPaths.map((p): Target => ({ kind: "subpath", path: realpath(path.join(home, p)) }));
     plan.push({
       comment: `6. relaxation for the "${group}" group`,
       effect: "allow",
-      operations: ["read", "write"],
-      targets: relaxation.allowPaths.map((p) => ({ kind: "subpath", path: realpath(path.join(home, p)) })),
+      operations: relaxation.readOnly ? ["read"] : ["read", "write"],
+      targets,
     });
   }
 
@@ -265,6 +278,14 @@ export function buildAccessPlan(options: {
       effect: "allow",
       operations: ["read", "write"],
       targets: config.exemptRoots.map((p) => ({ kind: "subpath", path: realpath(p) })),
+    });
+  }
+
+  if (relaxation?.readOnly) {
+    plan.push({
+      comment: "Read-only group paths remain protected even inside exceptions",
+      effect: "deny", operations: ["write"],
+      targets: relaxation.allowPaths.map((p) => ({ kind: "subpath", path: realpath(path.join(home, p)) })),
     });
   }
 

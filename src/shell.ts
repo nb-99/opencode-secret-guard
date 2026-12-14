@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { CommandAnalysis } from "./command-policy.ts";
 import { analyzeCommand, analyzeSegments, parseCommand, shellWords } from "./command-policy.ts";
 import { findRepoRoot } from "./gitignore.ts";
+import { repositoryPolicies } from "./repository-policy.ts";
 import { isInside, matchesAny, realpath } from "./paths.ts";
 import type { GuardConfig } from "./policy.ts";
 import type { SandboxBackend } from "./sandbox.ts";
@@ -99,7 +100,8 @@ export function resolveShellPlan(
     home,
     writeProtectedRoots: guardConfig.writeProtectedRoots,
   });
-  const launch = backend.shellCommand({ config: guardConfig, home, cwd, group: analysis.group, tamper });
+  const config = repositoryPolicies(guardConfig)(cwd);
+  const launch = backend.shellCommand({ config, home, cwd, group: analysis.group, tamper });
   const scrub = scrubbedEnvironment(guardConfig, analysis.group);
   return {
     sandbox: launch.command,
@@ -332,8 +334,8 @@ export function failureHint(options: {
     return conditional(
       `secret-guard: if this failed on a missing file or a read-only file system, it is because \`${hidden.word}\` ` +
         `lies in ${hidden.directory}, which Git ignores. The ${backend.name} sandbox shows each Git-ignored ` +
-        "directory empty and read-only, so a command can neither read nor write its files. If it holds build " +
-        "output, ask the user to add its name to `artifactAllowlist`; otherwise use a path Git does not ignore.",
+        "directory empty and read-only. For non-secret build output, show the user the narrow worktree-relative " +
+        "`artifactAllowlist` JSON entry to merge with `secret-guard policy-edit` in their terminal. Retry after saving.",
     );
   }
 

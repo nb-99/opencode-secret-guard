@@ -123,18 +123,18 @@ Outside the Nix wrapper, set `SECRET_GUARD_BUN` to the absolute path of `bun` (t
 
 The plugin reads `~/.config/opencode/secret-guard.json` (or `$OPENCODE_SECRET_GUARD_CONFIG`). Start from [`policy/default.json`](policy/default.json). Roots may begin with `~`, which expands at runtime.
 
-Validation fails closed: an unsupported `configVersion`, invalid regex, non-absolute root, or non-`$HOME`-relative `allowPaths` entry aborts startup and refuses guarded tool calls. The current format is **`configVersion` 10**; versions 1 through 9 still load with defaults for newer fields.
+Validation fails closed: an unsupported `configVersion`, invalid regex, non-absolute root, or non-`$HOME`-relative `allowPaths` entry aborts startup and refuses guarded tool calls. The current format is **`configVersion` 11**; versions 1 through 10 still load with defaults for newer fields.
 
 | Key | Description |
 | --- | --- |
-| `configVersion` | Format version (`10`; `1` to `9` remain accepted). |
+| `configVersion` | Format version (`11`; `1` to `10` remain accepted). |
 | `mode` | `"shell+files"` (default) or `"files-only"`. |
 | `cleanupRoot` | Opt-in root for `cleanup_temp` (supports `~` and `$TMPDIR`), or `null` to disable. Requires `shell+files`. |
 | `tools.git` | Absolute path to `git` spawned by the guard (never resolved via `PATH`). |
 | `secretPatterns` | Regexes matching protected files and directories. |
 | `secretExceptions` | Regexes carving out non-secret lookalikes (for example `.env.example`). |
-| `artifactAllowlist` | Directory and file names allowed despite `.gitignore` (still subject to `secretPatterns`). |
-| `relaxationGroups` | Maps group names (`aws`, `azure`, `gcp`, `kube`, `npm`, `oci`, `ssh`, etc.) to `binaries`, `$HOME`-relative `allowPaths`, `allowEnvironment` regexes, and `allowSockets`, the Unix sockets the Linux sandbox hides but the group may reach (`ssh` keeps `$SSH_AUTH_SOCK`). |
+| `artifactAllowlist` | Names allowed despite `.gitignore`. In version 11 a path with a slash, such as `.agents/.audit`, starts at the Git worktree root. Secret patterns still apply. |
+| `relaxationGroups` | Maps group names to `binaries` (basenames), `trustedExecutables` (exact store paths), `$HOME`-relative `allowPaths`, `readOnly`, `allowEnvironment` regexes, and `allowSockets` (`ssh` keeps `$SSH_AUTH_SOCK`). |
 | `secretPrintingCommands` | `{ "binary", "args" }` rules refused outright because their output is a secret. |
 | `denyRoots` | Absolute paths that are never relaxed and never excepted. |
 | `exemptRoots` | Existing directory trees exempted from secret checks (tamper and cache protection still win). |
@@ -144,6 +144,42 @@ Validation fails closed: an unsupported `configVersion`, invalid regex, non-abso
 | `secretEnvironmentPatterns` | Regexes for environment variables stripped unless a group's `allowEnvironment` keeps them. |
 | `cacheTtlMs` | Milliseconds before a cached macOS sandbox profile is regenerated (`2000` by default). Linux computes the sandbox for every command. |
 | `permissionReview` | Optional model reviewer for shell `ask` prompts (see below). |
+
+### Configure a single clone
+
+In `shell+files` mode, run `secret-guard policy-edit` from your terminal anywhere in the checkout. Home Manager installs the command. For a standalone Nix package, run its `bin/secret-guard`. The command opens the policy in `$VISUAL`, `$EDITOR` or `vi` and checks it on exit. `secret-guard policy-path` prints its location without creating it.
+
+Merge the entries you need into the existing lists. For example:
+
+```json
+{
+  "artifactAllowlist": [".agents/.audit", "module/bin", "test-report.xml"],
+  "trackedSourceFiles": ["lib/secrets/client.go"]
+}
+```
+
+- `artifactAllowlist` adds non-secret outputs to the global defaults. A name like `test-report.xml` matches at any depth. A path with a slash starts at the worktree root and includes its subtree. Other secret rules still apply.
+- `trackedSourceFiles` grants read access to exact non-secret source paths under `secrets/`. Each worktree must have a regular, tracked, non-ignored file with no merge conflict. Other secret patterns still apply. Tracking alone does not prove a file is safe to read.
+
+These are the only two keys. Use literal paths, without globs, `..` or a leading slash. Remove an entry to revoke it. Invalid policy files block affected calls until corrected.
+
+The guard protects `$XDG_CONFIG_HOME/opencode/secret-guard.d/` (normally `~/.config/opencode/secret-guard.d/`) against agent writes in every project. Linked worktrees share a file. A separate clone or submodule gets its own. Moving the common Git directory changes the policy path. Checkouts with a separate Git directory need a matching `core.worktree` or a registered worktree backlink. Otherwise only global rules apply.
+
+File tools use the target's repository. They still refuse exceptions if the filesystem cannot establish a match across possible case aliases. Start shell commands in the intended worktree. The next tool call sees your changes without a rebuild or restart. Running commands retain their original sandbox.
+
+### Pin a read-only monitor
+
+For a packaged status tool, create a separate group rather than adding its name to the Git group:
+
+```nix
+extraRelaxationGroups.monitor = {
+  trustedExecutables = [ "${monitor}/bin/pr-mr-watch" ];
+  allowPaths = [ ".config/gh/hosts.yml" ];
+  readOnly = true;
+};
+```
+
+Invoke the canonical Nix store path directly, with plain arguments such as `snapshot https://github.com/owner/repo/pull/42`. Profile links, wrappers, shell expansions, redirections and pipelines do not select this group. Use an immutable launcher with pinned dependencies and a narrow command interface. `readOnly` protects the local login files; the tool and the host account determine which remote operations are possible.
 
 ### Guarded temporary cleanup (`cleanup_temp`)
 

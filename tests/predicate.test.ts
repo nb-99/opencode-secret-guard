@@ -138,6 +138,54 @@ async function validatedV1() {
 
 const filterSearchOutput = (...args: Parameters<typeof filterSearchResult>) => filterSearchResult(...args).output;
 
+test("a worktree artifact is relative to its root and never overrides secret rules", () => {
+  const scoped = { ...config, artifactAllowlist: ["private-notes/nested"] };
+  const report = path.join(repo, "private-notes/nested/deep.md");
+  const privateFile = put("private-notes/nested/.env");
+  const sibling = put("private-notes/other/private-notes/nested/report.txt");
+  expect(classifyPath(report, scoped, "write")).toBe("allow");
+  expect(classifyPath(privateFile, scoped)).toBe("deny");
+  expect(classifyPath(sibling, scoped)).toBe("deny");
+  expect(classifyPaths([report, privateFile, sibling], scoped).get(report)).toBe("allow");
+});
+
+test("only a named regular source tracked by the worktree is readable under secrets", () => {
+  const file = put("lib/secrets/client.go");
+  const local = put("lib/secrets/local.go");
+  const key = put("lib/secrets/client.key");
+  expect(spawnSync(config.tools.git, ["-C", repo, "add", "lib/secrets/client.go", "lib/secrets/client.key"]).status).toBe(0);
+  const scoped = { ...config, trackedSourceFiles: ["lib/secrets/client.go", "lib/secrets/local.go", "lib/secrets/client.key"] };
+  expect(classifyPath(file, scoped)).toBe("allow");
+  expect(classifyPath(file, scoped, "write")).toBe("deny");
+  expect(classifyPath(local, scoped)).toBe("deny");
+  expect(classifyPath(key, scoped)).toBe("deny");
+  expect(classifyPath(file, config)).toBe("deny");
+});
+
+test("tracked-source reads exclude ignored, linked and unmerged entries", () => {
+  const names = ["lib/secrets/ignored.go", "lib/secrets/linked.go", "lib/secrets/conflict.go"];
+  const [ignored, linked, conflict] = names.map((name) => put(name));
+  const git = (args: string[], input?: string) => {
+    const result = spawnSync(config.tools.git, ["-C", repo, ...args], { input, encoding: "utf8" });
+    expect(result.status).toBe(0);
+    return result.stdout.trim();
+  };
+  git(["add", ...names]);
+  put("lib/secrets/.gitignore", "ignored.go\n");
+  fs.unlinkSync(linked);
+  fs.symlinkSync("local-source.go", linked);
+  put("lib/secrets/local-source.go");
+  const blob = git(["rev-parse", `:${names[2]}`]);
+  git(["update-index", "--index-info"], `0 ${"0".repeat(blob.length)}\t${names[2]}\n100644 ${blob} 2\t${names[2]}\n`);
+  const scoped = { ...config, trackedSourceFiles: names };
+  try {
+    for (const file of [ignored, linked, conflict]) expect(classifyPath(file, scoped)).toBe("deny");
+    expect(gitignoreRules(config.tools.git, repo, [], 0, names).trackedSources).toEqual([]);
+  } finally {
+    git(["add", names[2]]);
+  }
+});
+
 describe("configuration loading", () => {
   /** Writes a candidate policy and returns its path. */
   const policy = (name: string, value: unknown): string => {
@@ -153,7 +201,7 @@ describe("configuration loading", () => {
   });
 
   test("the generated policy validates", () => {
-    expect(baseConfig.configVersion).toBe(10);
+    expect(baseConfig.configVersion).toBe(11);
     expect(baseConfig.secretPatterns.length).toBeGreaterThan(0);
   });
 
@@ -174,7 +222,11 @@ describe("configuration loading", () => {
   });
 
   test.each([
-    ["a newer configVersion", { configVersion: 11 }, /unsupported configVersion 11/],
+    ["a newer configVersion", { configVersion: 12 }, /unsupported configVersion 12/],
+    ["an unpinned tool", { relaxationGroups: { watch: { binaries: [], allowPaths: [], trustedExecutables: ["/tmp/watch"] } } }, /canonical Nix store/],
+    ["an old policy with a read-only group", { configVersion: 10, relaxationGroups: { watch: { binaries: [], allowPaths: [], readOnly: true } } }, /configVersion 11/],
+    ["a parent artifact", { artifactAllowlist: ["work/../output"] }, /repository-relative/],
+    ["an absolute source", { trackedSourceFiles: ["/other/secrets/module.go"] }, /repository-relative/],
     ["a relative scan exclusion", { scanExcludedRoots: ["go/pkg/mod"] }, /absolute path/],
     [
       "a relative socket",
@@ -236,7 +288,7 @@ describe("configuration loading", () => {
     expect(loaded.secretEnvironmentPatterns).toEqual([]);
     expect(loaded.writeProtectedRoots).toEqual([]);
     expect(loaded.permissionReview).toEqual({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "attention", restrictionScreen: true });
-    expect(loaded.configVersion).toBe(10);
+    expect(loaded.configVersion).toBe(11);
     expect(loaded.scanExcludedRoots).toContain(path.join(os.homedir(), "go/pkg/mod"));
   });
 

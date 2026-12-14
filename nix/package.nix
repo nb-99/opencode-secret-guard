@@ -75,8 +75,13 @@ runCommand "opencode-secret-guard"
       install -m755 ${../bin/opencode-secret-guard} "$out/bin/opencode-secret-guard"
       # A store-path interpreter: the wrapper must not resolve bash through PATH.
       patchShebangs "$out/bin/opencode-secret-guard"
-      # --set-default so a caller can still point at another interpreter.
+      # Resolve policy before running project code. Neither entry point should
+      # inherit Bun settings or environment files from the working directory.
+      touch "$out/lib/bunfig.toml"
+      makeWrapper ${bun}/bin/bun "$out/lib/guard-bun" \
+        --add-flags "--no-env-file --config=$out/lib/bunfig.toml"
       wrapProgram "$out/bin/opencode-secret-guard" \
-        --set-default SECRET_GUARD_BUN ${bun}/bin/bun
+        --set SECRET_GUARD_BUN "$out/lib/guard-bun"
+      makeWrapper "$out/lib/guard-bun" "$out/bin/secret-guard" --add-flags "$out/lib/policy-cli.ts"
     ''
   )
