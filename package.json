@@ -15,7 +15,7 @@
   "devDependencies": {
     "@opentui/core": "0.9.13",
     "@opentui/solid": "0.9.17",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "solid-js": "1.9.20",
     "typescript": "7.0.2"
   },
