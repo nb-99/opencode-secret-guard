@@ -342,6 +342,32 @@ describe("startup and V1 notice", () => {
     expect(runInTz("UTC")).toBe("2026-12-23T15:52:06.395Z");
   });
 
+  test("prefers ctx.experimental.generate.text over deprecated ctx.generate.text", async () => {
+    const experimentalCalls: unknown[] = [];
+    const legacyCalls: unknown[] = [];
+    const h = createHarness({
+      judge: async (input) => {
+        legacyCalls.push(input);
+        return { text: wireAssessment({ risk: "low", effect: "Legacy." }) };
+      },
+    });
+    (h.ctx as { experimental?: ReviewContext["experimental"] }).experimental = {
+      generate: {
+        async text(input) {
+          experimentalCalls.push(input);
+          return { text: wireAssessment({ risk: "low", effect: "Experimental." }) };
+        },
+      },
+    };
+    const cleanup = await setupPermissionReview(h.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), h.deps);
+    await h.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_1", tool: "shell", input: { command: "git status" } });
+    const ev = await h.evaluate({ action: "shell", resources: ["git status"] });
+    expect(ev.effect).toBe("allow");
+    expect(experimentalCalls).toHaveLength(1);
+    expect(legacyCalls).toHaveLength(0);
+    cleanup!();
+  });
+
   test("createV1Hooks writes stderr notice when permissionReview mode is not off", () => {
     const writes: string[] = [];
     const orig = process.stderr.write.bind(process.stderr);
