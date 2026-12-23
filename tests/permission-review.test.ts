@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,7 +16,7 @@ import {
 } from "../src/permission-review.ts";
 import { UNVERIFIED_EFFECT } from "../src/review-decision.ts";
 import type { JudgeAssessment } from "../src/review-judge.ts";
-import { fileReviewLog, type ReviewRecord } from "../src/review-log.ts";
+import { fileReviewLog, formatLocalTimestamp, type ReviewRecord } from "../src/review-log.ts";
 import { LOG_UNAVAILABLE_NOTICE } from "../src/review-message.ts";
 import { createV1Hooks } from "../src/v1.ts";
 import { DECLINED, denied, rejected, v2 } from "./v2-fixtures.ts";
@@ -294,18 +295,51 @@ describe("startup and V1 notice", () => {
     expect(logs.some((l) => l.includes("unavailable"))).toBe(true);
   });
 
-  test("logs start record without requiring ctx.integration", async () => {
-    const h = createHarness();
+  test("logs plugin.start record with location metadata without requiring ctx.integration", async () => {
+    const h = createHarness({ now: () => Date.UTC(2026, 11, 23, 15, 52, 6, 395) });
+    (h.ctx as { location: ReviewContext["location"] }).location = {
+      directory: PROJECT,
+      project: { id: "proj_1" },
+      workspaceID: "ws_1",
+    };
     const cleanup = await setupPermissionReview(h.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), h.deps);
     expect(cleanup).toBeDefined();
     expect(h.records).toHaveLength(1);
+    const expectedLocationID = createHash("sha256").update(path.resolve(PROJECT)).digest("hex").slice(0, 12);
     expect(h.records[0]).toMatchObject({
-      event: "start",
+      event: "plugin.start",
       backend: "opencode",
       model: "openai/gpt-5.4-mini",
+      projectID: "proj_1",
+      workspaceID: "ws_1",
+      locationID: expectedLocationID,
       hostVersion: "2.5.1",
+      time: formatLocalTimestamp(Date.UTC(2026, 11, 23, 15, 52, 6, 395)),
     });
+    expect(JSON.stringify(h.records[0])).not.toContain(PROJECT);
     cleanup!();
+  });
+
+  test("formatLocalTimestamp formats RFC 3339 timestamps with the system timezone offset", () => {
+    const sample = Date.UTC(2026, 11, 23, 15, 52, 6, 395);
+    const formatted = formatLocalTimestamp(sample);
+    expect(formatted).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}(Z|[+-]\d{2}:\d{2})$/);
+    expect(Date.parse(formatted)).toBe(sample);
+
+    const runInTz = (tz: string) =>
+      execFileSync(
+        process.execPath,
+        [
+          "-e",
+          `import { formatLocalTimestamp } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/review-log.ts"))}; console.log(formatLocalTimestamp(${sample}));`,
+        ],
+        { env: { ...process.env, TZ: tz }, encoding: "utf8" },
+      ).trim();
+
+    expect(runInTz("Etc/GMT-1")).toBe("2026-12-23T16:52:06.395+01:00");
+    expect(runInTz("Etc/GMT+5")).toBe("2026-12-23T10:52:06.395-05:00");
+    expect(runInTz("Asia/Kolkata")).toBe("2026-12-23T21:22:06.395+05:30");
+    expect(runInTz("UTC")).toBe("2026-12-23T15:52:06.395Z");
   });
 
   test("createV1Hooks writes stderr notice when permissionReview mode is not off", () => {
@@ -950,8 +984,12 @@ describe("Section 3 security invariants", () => {
       expect(raw).not.toContain(uniqueCommand);
       expect(raw).not.toContain(uniquePrompt);
       const lines = raw.trim().split("\n").map((line) => JSON.parse(line));
-      expect(lines.some((entry) => entry.event === "start")).toBe(true);
-      expect(lines.some((entry) => entry.event === "review" && entry.outcome === "approve-once")).toBe(true);
+      const start = lines.find((entry) => entry.event === "plugin.start");
+      const review = lines.find((entry) => entry.event === "review" && entry.outcome === "approve-once");
+      expect(start).toBeDefined();
+      expect(review).toBeDefined();
+      expect(review.locationID).toBe(start.locationID);
+      expect(raw).not.toContain(PROJECT);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

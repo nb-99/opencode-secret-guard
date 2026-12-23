@@ -214,10 +214,78 @@ The reviewer appends one JSON object per line to `${XDG_STATE_HOME:-~/.local/sta
 
 - The file is private: mode `0600` in a `0700` directory owned by you. The reviewer refuses a file or directory with wider permissions, a symlink, or a hard link.
 - When the file would exceed 1 MiB, it is renamed to `permission-review.jsonl.1`, replacing the previous one.
-- A record holds decision codes, risk, scope, authorization level, reason, timing, token counts, and session, message, and call IDs.
+- Every record carries an RFC 3339 `time` in the host's local timezone (for example `2026-12-23T16:52:06.395+01:00`, or `Z` in UTC), the OpenCode process `pid`, the review `mode`, and an `event` name.
 - A record never holds a command, path, user message, credential, or model request or response.
 
 The log is a best-effort diagnostic aid, not an audit trail. Anything that runs as your user can write to it. A write failure never changes a decision. The prompt then shows "Secret Guard: diagnostic log unavailable."
+
+### Events
+
+OpenCode loads one plugin instance per open project or workspace location, not one per session. One plugin instance handles every session opened in that location, so `plugin.start` carries location identifiers rather than a `sessionID`.
+
+| Event | When it is written |
+| --- | --- |
+| `plugin.start` | Once per loaded project or workspace location after reviewer hooks register. Expect one line per open directory when OpenCode starts or loads another project. |
+| `review` | Once per reviewed `ask` permission prompt, with the decision, model assessment metadata, timing, and session/call identifiers. |
+| `reply` | Once when you answer a prompt that this plugin instance evaluated and left as `ask`. |
+| `unavailable` | When reviewer hooks cannot register or the OpenCode event stream ends. |
+
+### Fields
+
+#### Common and `plugin.start` fields
+
+| Field | Meaning |
+| --- | --- |
+| `time` | RFC 3339 timestamp in the host's local timezone. |
+| `pid` | OS process ID of the OpenCode server running the plugin. |
+| `mode` | Configured review mode (`observe` or `auto`). |
+| `event` | Event type (`plugin.start`, `review`, `reply`, or `unavailable`). |
+| `backend` | Configured judge backend (`opencode` or `endpoint`). |
+| `model` | Configured judge model string. |
+| `locationID` | First 12 hex characters of the SHA-256 hash of the normalized directory path (`path.resolve(ctx.location.directory)`). Present on `plugin.start`, `review`, `reply`, and `unavailable` (when known) so records from one directory correlate without logging paths. |
+| `projectID` | OpenCode's `ctx.location.project.id` when provided (for Git repositories, OpenCode uses the root commit hash; `global` for non-Git directories). |
+| `workspaceID` | OpenCode's `ctx.location.workspaceID` when running in a named workspace. |
+| `guardVersion` | Short Git revision of `opencode-secret-guard` injected by the Nix build (with `-dirty` for an uncommitted tree), or `null` when run outside Nix. |
+| `hostVersion` | OpenCode host version from `ctx.app.version`, or `null`. |
+| `promptVersion` | First 12 hex characters of the SHA-256 hash of the judge instructions and assessment JSON schema in `src/review-judge.ts`. Also recorded on every `review` event. |
+
+#### `review`, `reply`, and `unavailable` fields
+
+| Field | Meaning |
+| --- | --- |
+| `action` | Permission action name (`shell`, `edit`, `write`, `external_directory`, `read`, and so on). |
+| `outcome` | Decision-table outcome (`approve-once`, `defer`, or `deny`). |
+| `applied` | Effect actually left on OpenCode (`allow` in `auto` mode on `approve-once`, otherwise `ask`). |
+| `reason` | Decision-table reason code (for example `low-risk`, `medium-risk`, `high-risk-authorized`, `risk-critical`, `user-restricted`, `human-only`, `evidence-missing`, `evidence-stale`). |
+| `unavailableReason` | Fixed code naming why the model was skipped or failed (see below). |
+| `risk`, `scope`, `authLevel` | Model assessment values (`risk`, `scope`, and `authorization.level`) when the judge returned a valid response. |
+| `modelCalled`, `eligible` | Booleans showing whether the request passed pre-model checks and whether a model call ran. |
+| `evidence` | Sorted tags describing which context sections were included (for example `git-target`, `related-target`, `skills`, `attachments`, `original-user`). |
+| `contextCompacted`, `outsideProject` | Booleans emitted when context warnings apply. |
+| `related` | `true` when an external target matched a related target (worktree, reference, or user-named path). |
+| `changes`, `retried` | Snapshot fields that changed during inference and whether one safe retry ran. |
+| `cancelledBy` | Event that cancelled an in-flight review (for example `session.updated` or `events-ended`). |
+| `skipDetail` | Details when a prior refusal skipped inference (`refusal` kind and `position`). |
+| `inputTokens`, `outputTokens` | Token usage reported by the `endpoint` backend (omitted on `opencode`, where `generate.text` returns only text). |
+| `requestBytes`, `requestCount`, `requestMaxBytes` | Serialized judge request size in bytes, plus call count and largest size when more than one attempt ran. |
+| `queuedMs`, `elapsedMs` | Milliseconds spent waiting for a concurrency slot (`queuedMs`, when queued) and total review time (`elapsedMs`). |
+| `reviewID` | UUID unique to a single review evaluation. |
+| `sessionID`, `messageID`, `callID` | OpenCode session, assistant message, and tool call IDs. Present on `review` and `reply` so each user answer matches its review. |
+| `reply` | User's answer on a `reply` event (`once`, `always`, or `reject`). |
+| `notice` | Static host failure notice on an `unavailable` event. |
+
+### Mapping identifiers
+
+- **Map a directory to `locationID`:** hash the directory's absolute path without a trailing newline or trailing slash:
+
+  ```sh
+  printf %s "$PWD" | shasum -a 256 | cut -c1-12   # macOS
+  printf %s "$PWD" | sha256sum | cut -c1-12      # Linux
+  ```
+
+- **Map `guardVersion` to source code:** run `git show <guardVersion>` inside the `opencode-secret-guard` repository.
+- **Map `promptVersion` to prompt text and schema:** check out the commit from `guardVersion` and inspect `JUDGE_INSTRUCTIONS` and `ASSESSMENT_SCHEMA` in `src/review-judge.ts`, or print the hash directly with `bun -e 'import { PROMPT_VERSION } from "./src/review-judge.ts"; console.log(PROMPT_VERSION)'`.
+- **Correlate events for one prompt or location:** match `locationID` across `plugin.start`, `review`, `reply`, and `unavailable`; match `sessionID`, `messageID`, and `callID` between a `review` record and its `reply` record.
 
 Common `unavailableReason` codes in the log:
 
