@@ -126,6 +126,11 @@ export interface ReviewContext {
   readonly generate?: {
     text?(input: unknown): Promise<unknown>;
   };
+  readonly experimental?: {
+    readonly generate?: {
+      text?(input: unknown): Promise<unknown>;
+    };
+  };
   readonly app?: { readonly version?: unknown };
 }
 
@@ -428,9 +433,14 @@ export async function setupPermissionReview(
     return undefined;
   }
 
+  const generate = ctx.experimental?.generate?.text
+    ? ctx.experimental.generate
+    : ctx.generate?.text
+      ? ctx.generate
+      : undefined;
   const backend = createJudgeBackend(settings, {
     fetch: dependencies.fetch,
-    text: ctx.generate?.text ? (input) => ctx.generate!.text!(input) : undefined,
+    text: generate?.text ? (input) => generate.text!(input) : undefined,
   });
   const { deadlineMs } = backend;
   const credentials = credentialCheck(secrets);
