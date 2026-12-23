@@ -7,6 +7,8 @@
  * must not throw; it withholds the result instead.
  */
 import * as path from "node:path";
+import { buildAgentGuidance } from "./agent-guidance.ts";
+import { windowsDrives } from "./bubblewrap.ts";
 import { CLEANUP_INPUT_SCHEMA, createCleanupTool } from "./cleanup.ts";
 import { checkToolCall, FILES_ONLY_WARNING, guardsTool, hostDirectory, isRecord } from "./guard.ts";
 import type { GuardConfig } from "./policy.ts";
@@ -53,11 +55,15 @@ interface ToolDefinition {
   execute(input: unknown, context: ToolExecution): Promise<{ content: string }>;
 }
 
+export interface SessionContextEvent {
+  system?: Array<{ type: string; text?: string }>;
+}
+
 /**
  * V2's context subset; see index.ts for the structural typing rationale. The
  * reviewer's members are optional and read only when it is enabled.
  */
-export interface V2Context extends Omit<ReviewContext, "tool" | "permission"> {
+export interface V2Context extends Omit<ReviewContext, "tool" | "permission" | "session"> {
   readonly location: { readonly directory: string };
   readonly shell: {
     hook(name: "create.before", callback: (event: { shell?: unknown }) => MaybePromise): Promise<unknown>;
@@ -66,6 +72,9 @@ export interface V2Context extends Omit<ReviewContext, "tool" | "permission"> {
     hook(name: "execute.before", callback: (event: ToolBefore) => MaybePromise): Promise<unknown>;
     hook(name: "execute.after", callback: (event: ToolAfter) => MaybePromise): Promise<unknown>;
     transform?(callback: (editor: { add(tool: ToolDefinition): void }) => void): Promise<unknown>;
+  };
+  readonly session?: ReviewContext["session"] & {
+    hook?(name: "context", callback: (event: SessionContextEvent) => MaybePromise): Promise<unknown>;
   };
   /** `assert` exists from v2.0.29; cleanup_temp needs it. */
   readonly permission?: NonNullable<ReviewContext["permission"]> & {
@@ -257,7 +266,7 @@ export async function setupV2(
   moduleDirectory: string,
   reviewDependencies: Partial<ReviewDependencies> = {},
 ): Promise<ReviewCleanup | undefined> {
-  selectBackend(guardConfig);
+  const backend = selectBackend(guardConfig);
   const base = hostDirectory(ctx.location?.directory);
 
   if (guardConfig.mode === "files-only") {
@@ -304,8 +313,49 @@ export async function setupV2(
       ? undefined
       : await setupPermissionReview(ctx, { ...review, mode: review.mode }, base, guardConfig, reviewDependencies);
 
-  if (guardConfig.cleanupRoot) await registerCleanup(ctx, guardConfig);
+  const cleanupRegistered = guardConfig.cleanupRoot ? await registerCleanup(ctx, guardConfig) : false;
+  await registerGuidance(ctx, guardConfig, backend, cleanupRegistered);
   return cleanup;
+}
+
+function safeWindowsDrives(): string[] {
+  try {
+    return windowsDrives();
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Injects runtime-aware Secret Guard guidance into outgoing session context.
+ * Best-effort: a host without `session.hook` or one that rejects registration
+ * leaves the guard's enforcement hooks running unaffected.
+ */
+async function registerGuidance(
+  ctx: V2Context,
+  guardConfig: GuardConfig,
+  backend: ReturnType<typeof selectBackend>,
+  cleanupRegistered: boolean,
+): Promise<void> {
+  const hook = ctx.session?.hook?.bind(ctx.session);
+  if (!hook) return;
+  const text = buildAgentGuidance({
+    config: guardConfig,
+    backend,
+    cleanupRegistered,
+    wslDrives: backend?.name === "bubblewrap" ? safeWindowsDrives() : [],
+  });
+  try {
+    await hook("context", (event) => {
+      if (Array.isArray(event?.system)) {
+        event.system.push({ type: "text", text });
+      }
+    });
+  } catch (error) {
+    process.stderr.write(
+      `secret-guard: could not register agent guidance: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
 }
 
 /**
@@ -316,7 +366,7 @@ export async function setupV2(
  * registration, leaves the guard running without it. V2 logs a definition it
  * skips as invalid itself; that does not reach here.
  */
-async function registerCleanup(ctx: V2Context, guardConfig: GuardConfig): Promise<void> {
+async function registerCleanup(ctx: V2Context, guardConfig: GuardConfig): Promise<boolean> {
   const permission = ctx.permission;
   const assert = permission?.assert?.bind(permission);
   const transform = ctx.tool.transform?.bind(ctx.tool);
@@ -324,7 +374,7 @@ async function registerCleanup(ctx: V2Context, guardConfig: GuardConfig): Promis
     process.stderr.write(
       `secret-guard: cleanup_temp needs OpenCode ${CLEANUP_MINIMUM_VERSION} or newer, where plugin tools can request permission.\n`,
     );
-    return;
+    return false;
   }
   const tool = createCleanupTool(guardConfig);
   try {
@@ -350,10 +400,12 @@ async function registerCleanup(ctx: V2Context, guardConfig: GuardConfig): Promis
         }),
       }),
     );
+    return true;
   } catch (error) {
     process.stderr.write(
       `secret-guard: could not register cleanup_temp: ${error instanceof Error ? error.message : String(error)}\n`,
     );
+    return false;
   }
 }
 
