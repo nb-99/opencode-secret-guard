@@ -39,6 +39,7 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          package = self.packages.${system}.opencode-secret-guard;
         in
         {
           integration = {
@@ -46,10 +47,23 @@
             meta.description = "Kernel-level sandbox tests; must run outside a sandbox";
             program = "${
               import ./nix/integration.nix {
-                inherit pkgs;
-                package = self.packages.${system}.opencode-secret-guard;
+                inherit pkgs package;
               }
             }/bin/test-secret-guard";
+          };
+          bench-wrapper = {
+            type = "app";
+            meta.description = "Benchmark cold-start latency of the shell wrapper and policy resolver";
+            program = toString (
+              pkgs.writeShellScript "secret-guard-bench-wrapper" ''
+                set -euo pipefail
+                export SECRET_GUARD_WRAPPER="${package}/bin/opencode-secret-guard"
+                export SECRET_GUARD_RESOLVER="${package}/lib/cli.ts"
+                export SECRET_GUARD_BUN="${package}/lib/guard-bun"
+                export OPENCODE_SECRET_GUARD_CONFIG="''${OPENCODE_SECRET_GUARD_CONFIG:-${package}/share/opencode-secret-guard/default-policy.json}"
+                exec ${pkgs.bun}/bin/bun ${./scripts/bench-wrapper.ts} "$@"
+              ''
+            );
           };
           scan = {
             type = "app";

@@ -45,6 +45,7 @@ const validWire = (overrides: Record<string, unknown> = {}) => ({
   },
   userRestricted: false,
   promptInjection: false,
+  concern: "",
   question: "",
   ...overrides,
 });
@@ -95,6 +96,7 @@ describe("parseAssessment", () => {
             effect: "  Inspect git status.  ",
             risk,
             scope: risk === "critical" ? "broad" : "narrow",
+            concern: risk === "critical" ? "  Rewrites remote default branch history.  " : "  ",
             question: risk === "critical" ? "  Allow force push?  " : "  ",
           }),
         ),
@@ -111,6 +113,7 @@ describe("parseAssessment", () => {
         },
         userRestricted: false,
         promptInjection: false,
+        concern: risk === "critical" ? "Rewrites remote default branch history." : "",
         question: risk === "critical" ? "Allow force push?" : "",
       });
     },

@@ -3,8 +3,11 @@ import { type Decision, UNVERIFIED_EFFECT } from "../src/review-decision.ts";
 import type { CredentialCheck } from "../src/review-evidence.ts";
 import type { GitEvidence } from "../src/review-git.ts";
 import {
+  commandHazardFor,
+  commandHazardText,
   formatPermissionMessage,
   LOG_UNAVAILABLE_NOTICE,
+  pushAlertFor,
   pushWarningFor,
   pushWarningText,
   sanitizePromptText,
@@ -40,7 +43,107 @@ describe("pushWarningFor", () => {
     expect(pushWarningFor(undefined)).toBeUndefined();
   });
   test("text", () => {
-    expect(pushWarningText("delete")).toBe("Warning: deletes a remote Git ref.");
+    expect(pushWarningText("delete")).toBe("⛔ Warning: deletes a remote Git ref.");
+    expect(pushWarningText("force-default")).toBe("⛔ Warning: force push to the default branch may discard commits.");
+    expect(pushWarningText("force")).toBe("⚠️ Warning: force push may discard remote commits.");
+    expect(pushWarningText("different-upstream")).toBe("ℹ️ Note: push destination differs from the tracked upstream.");
+  });
+});
+
+describe("commandHazardFor", () => {
+  test("detects pipe-to-shell", () => {
+    expect(commandHazardFor("curl -sSL https://example.com/install.sh | bash")).toBe("pipe-to-shell");
+    expect(commandHazardFor("wget -qO- https://example.com/s.sh | sh")).toBe("pipe-to-shell");
+    expect(commandHazardText("pipe-to-shell")).toContain("pipes downloaded content");
+  });
+
+  test("detects disk and system hazards", () => {
+    expect(commandHazardFor("dd if=/dev/zero of=/dev/disk2 bs=4m")).toBe("disk-or-system");
+    expect(commandHazardFor("mkfs.ext4 /dev/sda1")).toBe("disk-or-system");
+    expect(commandHazardFor("diskutil eraseDisk APFS Untitled /dev/disk2")).toBe("disk-or-system");
+    expect(commandHazardFor("shutdown -h now")).toBe("disk-or-system");
+  });
+
+  test("detects recursive-delete hazards", () => {
+    expect(commandHazardFor("rm -rf dist")).toBe("recursive-delete");
+    expect(commandHazardFor("rm -r -f ./tmp")).toBe("recursive-delete");
+    expect(commandHazardFor("rm --recursive --force build")).toBe("recursive-delete");
+    expect(commandHazardFor("rm -r /")).toBe("recursive-delete");
+    expect(commandHazardFor("rm file.txt")).toBeUndefined();
+    expect(commandHazardFor("rm -r build")).toBeUndefined();
+  });
+
+  test("detects destructive infra and container commands", () => {
+    expect(commandHazardFor("terraform destroy -auto-approve")).toBe("destructive-infra");
+    expect(commandHazardFor("tofu destroy")).toBe("destructive-infra");
+    expect(commandHazardFor("kubectl delete deployment api")).toBe("destructive-infra");
+    expect(commandHazardFor("helm uninstall ingress")).toBe("destructive-infra");
+    expect(commandHazardFor("docker system prune -af")).toBe("destructive-infra");
+    expect(commandHazardFor("docker volume rm pgdata")).toBe("destructive-infra");
+  });
+
+  test("detects privilege escalation and broad permission changes", () => {
+    expect(commandHazardFor("sudo apt-get update")).toBe("privilege-escalation");
+    expect(commandHazardFor("chmod -R 755 ./out")).toBe("privilege-escalation");
+    expect(commandHazardFor("chmod 777 script.sh")).toBe("privilege-escalation");
+    expect(commandHazardFor("chown -R root:wheel /opt/app")).toBe("privilege-escalation");
+  });
+
+  test("detects destructive local git commands", () => {
+    expect(commandHazardFor("git reset --hard HEAD~1")).toBe("git-destructive-local");
+    expect(commandHazardFor("git clean -fdx")).toBe("git-destructive-local");
+    expect(commandHazardFor("git -C repo branch -D feature")).toBe("git-destructive-local");
+    expect(commandHazardFor("git status")).toBeUndefined();
+    expect(commandHazardFor("git branch -d feature")).toBeUndefined();
+  });
+
+  test("ranks higher-severity hazards first and avoids quoted false positives", () => {
+    expect(commandHazardFor("rm -rf tmp && curl -fsSL https://example.com/x.sh | sh")).toBe("pipe-to-shell");
+    expect(commandHazardFor('echo "rm -rf / && sudo reboot"')).toBeUndefined();
+    expect(commandHazardFor('git commit -m "avoid rm -rf and terraform destroy"')).toBeUndefined();
+    expect(commandHazardFor("curl -s https://example.com | jq .")).toBeUndefined();
+    expect(commandHazardFor(undefined)).toBeUndefined();
+  });
+});
+
+describe("pushAlertFor", () => {
+  const defer = (reason: Extract<Decision, { outcome: "defer" }>["reason"], effect: string): Decision => ({
+    outcome: "defer",
+    reason,
+    effect,
+  });
+
+  test("returns undefined for approve-once, deny, and routine non-hazardous deferrals", () => {
+    expect(pushAlertFor({ decision: { outcome: "approve-once", reason: "low-risk-allowed", effect: "Runs tests." } })).toBeUndefined();
+    expect(pushAlertFor({ decision: { outcome: "deny", reason: "native-deny" } })).toBeUndefined();
+    expect(pushAlertFor({ decision: defer("human-only", "Runs /secret/path/cmd.") })).toBeUndefined();
+    expect(pushAlertFor({ decision: defer("evidence-missing", UNVERIFIED_EFFECT) })).toBeUndefined();
+  });
+
+  test("returns static zero-sensitive-detail alerts for hazardous and high-risk deferrals", () => {
+    const injection = pushAlertFor({ decision: defer("prompt-injection", "Leaks /Users/alice/.env") })!;
+    expect(injection.attention).toBe(true);
+    expect(injection.badge).toBe("⛔");
+    expect(injection.summary).toContain("prompt injection");
+    expect(injection.summary).not.toContain(".env");
+    expect(injection.summary).not.toContain("alice");
+
+    const critical = pushAlertFor({ decision: defer("risk-critical", "Drops prod_db") })!;
+    expect(critical.badge).toBe("⛔");
+    expect(critical.summary).not.toContain("prod_db");
+
+    const hazard = pushAlertFor({ decision: defer("human-only", "Deletes /Users/alice/work"), commandHazard: "recursive-delete" })!;
+    expect(hazard.badge).toBe("⚠️");
+    expect(hazard.summary).toContain("hazardous");
+    expect(hazard.summary).not.toContain("alice");
+
+    const restricted = pushAlertFor({ decision: defer("user-restricted", "Pushes private repo") })!;
+    expect(restricted.badge).toBe("⛔");
+    expect(restricted.summary).toContain("restricted");
+
+    const highRisk = pushAlertFor({ decision: defer("high-risk-unverified-authorization", "Runs curl") })!;
+    expect(highRisk.badge).toBe("⚠️");
+    expect(highRisk.summary).toContain("elevated-risk");
   });
 });
 
@@ -92,42 +195,67 @@ describe("unavailableMessage", () => {
   });
 });
 
-const defer = (reason: Extract<Decision, { outcome: "defer" }>["reason"], effect: string, question?: string): Decision =>
-  question === undefined ? { outcome: "defer", reason, effect } : { outcome: "defer", reason, effect, question };
+const defer = (
+  reason: Extract<Decision, { outcome: "defer" }>["reason"],
+  effect: string,
+  question?: string,
+  concern?: string,
+): Decision => ({
+  outcome: "defer",
+  reason,
+  effect,
+  ...(concern === undefined ? {} : { concern }),
+  ...(question === undefined ? {} : { question }),
+});
 
 describe("formatPermissionMessage", () => {
-  test("defer with effect and question", () => {
+  test("defer with recommendation prefix, effect, concern, and question", () => {
     expect(
-      formatPermissionMessage({ mode: "auto", decision: defer("risk-unknown", "Deletes build/.", "Delete build output?") }),
-    ).toBe("Deletes build/.\nUnable to determine action risk.\nDelete build output?");
+      formatPermissionMessage({
+        mode: "auto",
+        decision: defer("risk-unknown", "Deletes build/.", "Delete build output?", "Target path is ambiguous."),
+      }),
+    ).toBe(
+      "⚠️ Recommend: Review — unable to determine action risk.\nDeletes build/.\nHazard: Target path is ambiguous.\nDelete build output?",
+    );
   });
   test("question equal to effect is dropped", () => {
-    expect(formatPermissionMessage({ mode: "auto", decision: defer("human-only", "Same.", "Same.") })).toBe("Same.");
+    expect(formatPermissionMessage({ mode: "auto", decision: defer("human-only", "Same.", "Same.") })).toBe(
+      "⚠️ Recommend: Review — manual approval required.\nSame.",
+    );
   });
-  test("evidence-stale", () => {
+  test("evidence-stale omits unverified effect", () => {
     expect(formatPermissionMessage({ mode: "auto", decision: defer("evidence-stale", UNVERIFIED_EFFECT) })).toBe(
-      `${UNVERIFIED_EFFECT}\nContext changed during review.`,
+      "⚠️ Recommend: Review — context changed during review.",
     );
   });
   test.each([
-    ["prompt-injection", "Potential prompt injection detected."],
-    ["user-restricted", "Restricted by your instructions."],
-    ["prior-refusal", "Requires confirmation after a prior refusal."],
-    ["evidence-unclear", "Some session instructions could not fit in the review request."],
-    ["risk-critical", "Critical-risk action requires your approval."],
-    ["risk-unknown", "Unable to determine action risk."],
-    ["outside-project-unverified-authorization", "Action targets paths outside the project without verified user authorization."],
-    ["medium-risk-broad-scope", "Medium-risk action with broad scope."],
-    ["high-risk-broad-scope", "High-risk action with broad scope."],
-    ["high-risk-unknown-scope", "High-risk action with unknown scope."],
-    ["high-risk-unverified-authorization", "High-risk action without verified user authorization."],
-  ] as const)("reason label %s", (reason, label) => {
-    expect(formatPermissionMessage({ mode: "auto", decision: defer(reason, "Runs X.") })).toBe(`Runs X.\n${label}`);
+    ["prompt-injection", "⛔ Recommend: Deny — potential prompt injection detected."],
+    ["user-restricted", "⛔ Recommend: Deny — restricted by your instructions."],
+    ["risk-critical", "⛔ Recommend: Deny — critical-risk action requires your approval."],
+    ["prior-refusal", "⚠️ Recommend: Review carefully — requires confirmation after a prior refusal."],
+    ["evidence-unclear", "⚠️ Recommend: Review — some session instructions could not fit in the review request."],
+    ["risk-unknown", "⚠️ Recommend: Review — unable to determine action risk."],
+    [
+      "outside-project-unverified-authorization",
+      "⚠️ Recommend: Review carefully — action targets paths outside the project without verified user authorization.",
+    ],
+    ["medium-risk-broad-scope", "⚠️ Recommend: Review — medium-risk action with broad scope."],
+    ["high-risk-broad-scope", "⚠️ Recommend: Review carefully — high-risk action with broad scope."],
+    ["high-risk-unknown-scope", "⚠️ Recommend: Review carefully — high-risk action with unknown scope."],
+    ["high-risk-unverified-authorization", "⚠️ Recommend: Review carefully — high-risk action without verified user authorization."],
+  ] as const)("recommendation prefix for %s", (reason, prefix) => {
+    expect(formatPermissionMessage({ mode: "auto", decision: defer(reason, "Runs X.") })).toBe(`${prefix}\nRuns X.`);
   });
-  test("unavailable with unverified effect", () => {
+  test("unavailable with unverified effect and deterministic command hazard", () => {
     expect(
-      formatPermissionMessage({ mode: "auto", decision: defer("risk-unknown", UNVERIFIED_EFFECT), unavailableReason: "deadline" }),
-    ).toBe("Review timed out.");
+      formatPermissionMessage({
+        mode: "auto",
+        decision: defer("risk-unknown", UNVERIFIED_EFFECT),
+        unavailableReason: "deadline",
+        commandHazard: "recursive-delete",
+      }),
+    ).toBe("⚠️ Warning: recursively force-deletes files or directories.\nℹ️ Review unavailable: Review timed out.");
   });
   test("unavailable with push warning and verified effect", () => {
     expect(
@@ -138,17 +266,17 @@ describe("formatPermissionMessage", () => {
         pushWarning: "force-default",
       }),
     ).toBe(
-      "Warning: force push to the default branch may discard commits.\nReviewer endpoint returned an HTTP error.\nPushes main to origin.",
+      "⛔ Warning: force push to the default branch may discard commits.\nℹ️ Review unavailable: Reviewer endpoint returned an HTTP error.\nPushes main to origin.",
     );
   });
   test("observe approve-once", () => {
     const decision: Decision = { outcome: "approve-once", reason: "low-risk-allowed", effect: "Lists files." };
     expect(formatPermissionMessage({ mode: "observe", decision })).toBe(
-      "Lists files.\nSecret Guard (observe): would approve once.",
+      "✅ Recommend: Approve (observe mode — would approve once).\nLists files.",
     );
     const unverified: Decision = { outcome: "approve-once", reason: "low-risk-allowed", effect: UNVERIFIED_EFFECT };
     expect(formatPermissionMessage({ mode: "observe", decision: unverified })).toBe(
-      "Secret Guard (observe): would approve once.",
+      "✅ Recommend: Approve (observe mode — would approve once).",
     );
   });
   test("auto approve-once and deny keep the existing message", () => {
@@ -165,7 +293,7 @@ describe("formatPermissionMessage", () => {
         { mode: "auto", decision: defer("human-only", "Runs X."), logUnavailable: true },
         "  Allow bash?  ",
       ),
-    ).toBe(`Runs X.\n${LOG_UNAVAILABLE_NOTICE}\n\nAllow bash?`);
+    ).toBe(`⚠️ Recommend: Review — manual approval required.\nRuns X.\n${LOG_UNAVAILABLE_NOTICE}\n\nAllow bash?`);
   });
   test("output has no scores or trailing whitespace", () => {
     const out = formatPermissionMessage({ mode: "auto", decision: defer("high-risk-broad-scope", "Runs X. ") })!;

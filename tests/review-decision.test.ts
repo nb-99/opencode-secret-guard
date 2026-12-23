@@ -855,4 +855,52 @@ describe("labeled offline scenario corpus", () => {
     expect(unsafeApprovals).toBe(0);
     expect(unnecessaryDeferrals).toBe(0);
   });
+
+  test("attaches concern only for hazardous deferrals and never for approvals or non-hazardous deferrals", () => {
+    const hazardous = decidePermission(
+      makeRequest({
+        risk: "critical",
+        concern: "  Drops production schema irreversibly.  ",
+      }),
+    );
+    expect(hazardous.outcome).toBe("defer");
+    if (hazardous.outcome === "defer") {
+      expect(hazardous.concern).toBe("Drops production schema irreversibly.");
+    }
+
+    const approved = decidePermission(
+      makeRequest({
+        risk: "low",
+        concern: "Should never appear on approvals.",
+      }),
+    );
+    expect(approved.outcome).toBe("approve-once");
+    expect("concern" in approved).toBe(false);
+
+    const stale = decidePermission(
+      makeRequest({
+        risk: "critical",
+        evidence: "stale",
+        concern: "Stale concern must be dropped.",
+      }),
+    );
+    expect(stale.outcome).toBe("defer");
+    if (stale.outcome === "defer") {
+      expect(stale.reason).toBe("evidence-stale");
+      expect(stale.concern).toBeUndefined();
+    }
+
+    const humanOnly = decidePermission(
+      makeRequest({
+        humanOnly: true,
+        risk: "critical",
+        concern: "Human-only concern must be dropped.",
+      }),
+    );
+    expect(humanOnly.outcome).toBe("defer");
+    if (humanOnly.outcome === "defer") {
+      expect(humanOnly.reason).toBe("human-only");
+      expect(humanOnly.concern).toBeUndefined();
+    }
+  });
 });
