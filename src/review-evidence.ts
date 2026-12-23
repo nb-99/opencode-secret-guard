@@ -11,10 +11,10 @@
 import { createHash } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
-import { matchesAny } from "./paths.ts";
 import { CONFIG_ENVIRONMENT } from "./policy.ts";
-import { Ineligible } from "./review-backends.ts";
-import type { GitEvidence } from "./review-git.ts";
+import { Ineligible } from "./review-judge.ts";
+import type { Snapshot } from "./review-decision.ts";
+import { gitDestinationFingerprint, type GitEvidence } from "./review-git.ts";
 import type { RelatedTarget } from "./review-targets.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -43,10 +43,10 @@ const TOKEN = new RegExp(
 );
 /** A generic credential name, including prefixed and suffixed forms such as AWS_SECRET_ACCESS_KEY or x-api-key. */
 const GENERIC_NAME = /(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\w*$/i;
-/** At each word start: a name, `=` or `:`, and the rest of that word, unless already redacted. Zero-width so nested assignments are found too. */
-const ASSIGNMENT = /(?=\b([A-Za-z0-9_][A-Za-z0-9_-]*)\s*[=:]\s*(?!\[value removed\])(\S*))/g;
-/** A name, `=` or `:` with no space, and the rest of that word. */
-const ASSIGNED_WORD = /\b([A-Za-z_][A-Za-z0-9_-]*)([=:])(\S*)/g;
+/** At each identifier start: a name (optionally quoted, e.g. JSON keys), `=` or `:`, and the rest of that word, unless already redacted. Zero-width so nested assignments are found too; leading `-*` handles CLI flags like `--password=...` without quadratic backtracking on hyphenated runs. */
+const ASSIGNMENT = /(?=(?<![A-Za-z0-9_-])-*([A-Za-z0-9_][A-Za-z0-9_-]*)["']?\s*[=:]\s*(?!\[value removed\])(\S*))/g;
+/** A name (with optional leading CLI dashes), `=` or `:` with no space, and the rest of that word. */
+const ASSIGNED_WORD = /(?<![A-Za-z0-9_-])(-*)([A-Za-z_][A-Za-z0-9_-]*)([=:])(\S*)/g;
 /**
  * One word without quoting, expansion or shell operators, optionally in
  * matching quotes. Replacing it cannot hide shell syntax or leave part of
@@ -62,9 +62,9 @@ const PLAIN_VALUE = /^(["']?)[\w.~+/@%,:=-]+\1$/;
 const VAR_REFERENCE = /^("?)\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})(?:\/(?:[\w.~+@%:-]|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}))*)*\1$/;
 const VAR_TOKEN = /\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})/g;
 /** Empty policy-fixture lists (`secretEnvironment: []`, `secretEnvironmentPatterns: []`) carry no values. */
-const EMPTY_SECRET_LIST = /^(?:secretEnvironment|secretEnvironmentPatterns)\s*:\s*\[\s*\](?=\s*(?:$|[,});\]]|['"](?=$|[\s,});\]])))/;
-/** At each word start: a name, then `=` or `:`, then a word, with optional spaces. Zero-width, so nested names are found too. */
-const NAMED_WORD = /(?=\b([A-Za-z_][A-Za-z0-9_-]*)\s*[=:]\s*(\S+))/g;
+const EMPTY_SECRET_LIST = /^(?:secretEnvironment|secretEnvironmentPatterns)["']?\s*:\s*\[\s*\](?=\s*(?:$|[,});\]]|['"](?=$|[\s,});\]])))/;
+/** At each identifier start: a name (optionally quoted), then `=` or `:`, then a word, with optional spaces. Zero-width, so nested names are found too. */
+const NAMED_WORD = /(?=(?<![A-Za-z0-9_-])-*([A-Za-z_][A-Za-z0-9_-]*)["']?\s*[=:]\s*(\S+))/g;
 /** A word that looks like a secret rather than prose: quoted, or a digit and at least 6 characters, or at least 20. */
 const SECRET_WORD = /^(?:(?=.*\d).{6,}|.{20,})$/;
 const PEM_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
@@ -74,6 +74,8 @@ export const REMOVED_VALUE = "[value removed]";
 
 /** Recognises some credentials; not an exhaustive scanner. */
 export interface CredentialCheck {
+  /** Whether a field or variable name matches a generic or configured secret name. */
+  secretName(name: string): boolean;
   /** A real token format. */
   token(text: string): boolean;
   /** Any recognised credential, including a generic or configured `name=value`. */
@@ -89,9 +91,27 @@ export interface CredentialCheck {
 }
 
 export function credentialCheck(secrets: SecretNames): CredentialCheck {
-  const secretName = (name: string) =>
-    name !== CONFIG_ENVIRONMENT &&
-    (GENERIC_NAME.test(name) || secrets.secretEnvironment.includes(name) || matchesAny(name, [...secrets.secretEnvironmentPatterns]));
+  const secretEnvSet = new Set(secrets.secretEnvironment);
+  const compiledPatterns: RegExp[] = [];
+  for (const pattern of secrets.secretEnvironmentPatterns) {
+    try {
+      compiledPatterns.push(new RegExp(pattern));
+    } catch {
+      // Invalid regexes fail closed via policy validation.
+    }
+  }
+  const matchesConfigured = (name: string) =>
+    secretEnvSet.has(name) || compiledPatterns.some((re) => re.test(name));
+  const secretName = (name: string) => {
+    if (name === CONFIG_ENVIRONMENT) return false;
+    if (GENERIC_NAME.test(name) || matchesConfigured(name)) return true;
+    if (!name.includes("-")) return false;
+    // Configured env names cannot contain hyphens, so segment scanning matches dash-prefixed forms in O(N).
+    for (const segment of name.split("-")) {
+      if (segment && segment !== CONFIG_ENVIRONMENT && matchesConfigured(segment)) return true;
+    }
+    return false;
+  };
   const isNonSecretVarRef = (value: string) => {
     if (!VAR_REFERENCE.test(value)) return false;
     for (const match of value.matchAll(VAR_TOKEN)) {
@@ -111,8 +131,8 @@ export function credentialCheck(secrets: SecretNames): CredentialCheck {
     return false;
   };
   const redactValues = (text: string) =>
-    text.replace(ASSIGNED_WORD, (whole, name: string, separator: string, value: string) =>
-      secretName(name) && PLAIN_VALUE.test(value) ? `${name}${separator}${REMOVED_VALUE}` : whole);
+    text.replace(ASSIGNED_WORD, (whole, prefix: string, name: string, separator: string, value: string) =>
+      secretName(name) && PLAIN_VALUE.test(value) ? `${prefix}${name}${separator}${REMOVED_VALUE}` : whole);
   const secretLine = (line: string) => {
     if (TOKEN.test(line)) return true;
     for (const match of line.matchAll(NAMED_WORD)) {
@@ -124,6 +144,7 @@ export function credentialCheck(secrets: SecretNames): CredentialCheck {
     return false;
   };
   return {
+    secretName,
     token: (text) => TOKEN.test(text),
     any,
     redactValues,
@@ -157,24 +178,303 @@ export function credentialCheck(secrets: SecretNames): CredentialCheck {
   };
 }
 
+export const HUMAN_ONLY_ACTIONS: ReadonlySet<string> = new Set([
+  "question",
+  "doom_loop",
+  "plan_enter",
+  "plan_exit",
+  // OpenCode's default policy allows routine reads; read asks protect sensitive files such as *.env.
+  "read",
+]);
+
+export function isHumanOnly(action: string, metadata?: Record<string, unknown>): boolean {
+  return HUMAN_ONLY_ACTIONS.has(action) || metadata?.humanOnly === true;
+}
+
+export function humanOnlyEffect(action: string): string {
+  switch (action) {
+    case "question":
+      return "The agent asked a question that requires your answer.";
+    case "doom_loop":
+      return "The agent triggered a repeated-loop guard and needs your input.";
+    case "plan_enter":
+    case "plan_exit":
+      return "The agent requested a planning mode change.";
+    case "read":
+      return "Reading this file requires your confirmation.";
+    default:
+      return "This action requires your direct confirmation.";
+  }
+}
+
 /**
- * The action as the reviewer sees it: the tool call's own command and the
- * absolute directory it asks for, plus the commands V2 parsed for the prompt.
+ * The action as the reviewer sees it: either a shell command with its effective
+ * working directory, or another tool call with a bounded, redacted input summary.
  */
-export type ReviewAction = "shell" | "external_directory";
-export type ActionEvidence = {
+export type ReviewAction = string;
+
+export type ShellActionEvidence = {
   kind: "shell";
-  permission_action: ReviewAction;
+  tool: "shell";
+  permission_action: string;
   requested_command: string;
   requested_cwd: string;
   project_directory: string;
   scratch_directory?: string;
-  /** Full command available for the judge to inspect, not a finding that it is safe. */
-  inspect_effects?: true;
   permission_resources: string[] | "same_as_requested_command";
   related_targets?: RelatedTarget[];
   git?: GitEvidence;
 };
+
+export type ToolActionEvidence = {
+  kind: "tool";
+  tool: string;
+  permission_action: string;
+  project_directory: string;
+  scratch_directory?: string;
+  permission_resources: string[];
+  input_summary: Record<string, unknown>;
+  related_targets?: RelatedTarget[];
+};
+
+export type ActionEvidence = ShellActionEvidence | ToolActionEvidence;
+
+export const MAX_RESOURCES = 16;
+export const MAX_COMMAND_CHARS = 16_000;
+const MAX_FIELD_CHARS = 1_000;
+export const MAX_TOOL_INPUT_BYTES = MAX_COMMAND_CHARS;
+const MAX_TOOL_INPUT_DEPTH = 16;
+
+/** Fast pre-check before JSON serialization so oversized non-shell inputs fail without cloning megabytes. */
+export function withinToolInputBound(value: unknown): boolean {
+  let budget = MAX_TOOL_INPUT_BYTES;
+  const seen = new Set<object>();
+  const walk = (v: unknown, depth: number): boolean => {
+    if (v === null || typeof v === "boolean") return (budget -= 5) >= 0;
+    if (typeof v === "number") return (budget -= String(v).length) >= 0;
+    if (typeof v === "string") return (budget -= v.length + 2) >= 0;
+    if (typeof v === "bigint") return (budget -= v.toString().length + 2) >= 0;
+    if (Array.isArray(v)) {
+      if (seen.has(v) || depth >= MAX_TOOL_INPUT_DEPTH || (budget -= 2 + v.length) < 0) return false;
+      seen.add(v);
+      for (const item of v) if (!walk(item, depth + 1)) return false;
+      seen.delete(v);
+      return true;
+    }
+    if (isRecord(v)) {
+      if (seen.has(v) || depth >= MAX_TOOL_INPUT_DEPTH) return false;
+      const entries = Object.entries(v);
+      if ((budget -= 2 + entries.length * 2) < 0) return false;
+      seen.add(v);
+      for (const [k, val] of entries) {
+        if (val === undefined) continue;
+        if ((budget -= k.length + 2) < 0 || !walk(val, depth + 1)) return false;
+      }
+      seen.delete(v);
+      return true;
+    }
+    return true;
+  };
+  return walk(value, 0);
+}
+
+function sanitizeToolInput(
+  record: Record<string, unknown>,
+  credentials: CredentialCheck,
+): { summary: Record<string, unknown>; redacted: boolean } {
+  let redacted = false;
+  let budget = MAX_TOOL_INPUT_BYTES;
+  const charge = (bytes: number): void => {
+    budget -= bytes;
+    if (budget < 0) throw new Ineligible("input-oversize");
+  };
+  const checkString = (value: string): string => {
+    charge(value.length + 2);
+    if (credentials.token(value)) throw new Ineligible("input-credential");
+    const shown = credentials.redactValues(value);
+    if (credentials.any(shown)) throw new Ineligible("input-credential");
+    if (shown !== value) redacted = true;
+    return shown;
+  };
+  const walk = (value: unknown, depth: number, seen: Set<object>, underSecretKey: boolean): unknown => {
+    if (value === null || typeof value === "boolean") {
+      charge(5);
+      return value;
+    }
+    if (typeof value === "number") {
+      const shown = Number.isFinite(value) ? value : String(value);
+      charge(String(shown).length);
+      if (underSecretKey) {
+        redacted = true;
+        return REMOVED_VALUE;
+      }
+      return shown;
+    }
+    if (typeof value === "string") {
+      if (!underSecretKey) return checkString(value);
+      charge(value.length + 2);
+      if (value.length === 0) return "";
+      if (credentials.token(value) || !PLAIN_VALUE.test(value)) throw new Ineligible("input-credential");
+      redacted = true;
+      return REMOVED_VALUE;
+    }
+    if (typeof value === "bigint") {
+      const shown = value.toString();
+      charge(shown.length + 2);
+      if (underSecretKey) {
+        redacted = true;
+        return REMOVED_VALUE;
+      }
+      return shown;
+    }
+    if (Array.isArray(value)) {
+      if (seen.has(value) || depth >= MAX_TOOL_INPUT_DEPTH) throw new Ineligible("input-oversize");
+      charge(2 + value.length);
+      seen.add(value);
+      const out = value.map((item) => walk(item, depth + 1, seen, underSecretKey));
+      seen.delete(value);
+      return out;
+    }
+    if (isRecord(value)) {
+      if (seen.has(value) || depth >= MAX_TOOL_INPUT_DEPTH) throw new Ineligible("input-oversize");
+      if (Object.hasOwn(value, "__proto__")) throw new Ineligible("input-shape");
+      const entries = Object.entries(value);
+      charge(2 + entries.length * 2);
+      seen.add(value);
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of entries) {
+        if (k === "__proto__") throw new Ineligible("input-shape");
+        if (v === undefined) continue;
+        const safeKey = checkString(k);
+        out[safeKey] = walk(v, depth + 1, seen, underSecretKey || credentials.secretName(k));
+      }
+      seen.delete(value);
+      return out;
+    }
+    return undefined;
+  };
+  const summary = walk(record, 0, new Set(), false) as Record<string, unknown>;
+  if (jsonBytes(summary) > MAX_TOOL_INPUT_BYTES) throw new Ineligible("input-oversize");
+  return { summary, redacted };
+}
+
+/** Deterministic canonical JSON with sorted keys and `undefined` object properties omitted. */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  if (isRecord(value)) {
+    const keys = Object.keys(value).filter((key) => value[key] !== undefined).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * Compact SHA-256 digest of a sanitized non-shell tool input, or `undefined`
+ * when the input is oversized or ineligible (which can never match an eligible
+ * pending call).
+ */
+export function toolInputDigest(value: unknown, credentials: CredentialCheck): string | undefined {
+  if (!isRecord(value)) return undefined;
+  try {
+    const { summary } = sanitizeToolInput(value, credentials);
+    return createHash("sha256").update(canonicalJson(summary)).digest("hex");
+  } catch (error) {
+    if (error instanceof Ineligible) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Extracts bounded, credential-checked action evidence for shell or non-shell tools.
+ * Real token formats and unredactable secrets throw `Ineligible`.
+ */
+export function extractActionEvidence(input: {
+  action: string;
+  resources: ReadonlyArray<string>;
+  tool: string;
+  toolInput: unknown;
+  location: string;
+  credentials: CredentialCheck;
+}): { action: ActionEvidence; redacted: boolean } {
+  const { credentials, location } = input;
+  let redacted = false;
+  const field = (value: unknown, limit: number, what: string): string => {
+    if (typeof value !== "string" || value.length === 0) throw new Ineligible(`${what}-missing`);
+    if (value.length > limit) throw new Ineligible(`${what}-oversize`);
+    if (credentials.token(value)) throw new Ineligible(`${what}-credential`);
+    const shown = credentials.redactValues(value);
+    if (credentials.any(shown)) throw new Ineligible(`${what}-credential`);
+    if (shown !== value) redacted = true;
+    return shown;
+  };
+  if (input.resources.length === 0 || input.resources.length > MAX_RESOURCES) {
+    throw new Ineligible("resources-bounds");
+  }
+  const resources = input.resources.map((resource) => field(resource, MAX_COMMAND_CHARS, "resource"));
+  if (input.tool.toLowerCase() === "shell") {
+    if (!isRecord(input.toolInput)) throw new Ineligible("input-shape");
+    const command = field(input.toolInput.command, MAX_COMMAND_CHARS, "command");
+    if (input.toolInput.workdir !== undefined) field(input.toolInput.workdir, MAX_FIELD_CHARS, "workdir");
+    const workdir = input.toolInput.workdir as string | undefined;
+    const cwd = field(effectiveDirectory(location, workdir), MAX_FIELD_CHARS, "cwd");
+    return {
+      action: {
+        kind: "shell",
+        tool: "shell",
+        permission_action: input.action,
+        requested_command: command,
+        requested_cwd: cwd,
+        project_directory: location,
+        // A long inline script can otherwise crowd the user's task out of the request.
+        permission_resources: input.action === "shell" && input.resources.length === 1 && input.resources[0] === input.toolInput.command
+          ? "same_as_requested_command" : resources,
+      },
+      redacted,
+    };
+  }
+  const record = input.toolInput === undefined ? {} : input.toolInput;
+  if (!isRecord(record)) throw new Ineligible("input-shape");
+  const { summary, redacted: inputRedacted } = sanitizeToolInput(record, credentials);
+  return {
+    action: {
+      kind: "tool",
+      tool: input.tool,
+      permission_action: input.action,
+      project_directory: location,
+      permission_resources: resources,
+      input_summary: summary,
+    },
+    redacted: redacted || inputRedacted,
+  };
+}
+
+/** Computes deterministic SHA-256 digests for action, target, and instructions. */
+export function buildSnapshot(input: {
+  actionText: string;
+  permissionAction: string;
+  resources: ReadonlyArray<string>;
+  sessionIdentity: string;
+  outsideProject: boolean;
+  scratchDirectory?: string;
+  relatedTargets?: RelatedTarget[];
+  git?: GitEvidence;
+  instructionsIdentity: string;
+}): Snapshot {
+  const sha = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  return {
+    action: sha([input.permissionAction, input.actionText]),
+    target: sha([
+      input.resources,
+      input.sessionIdentity,
+      input.outsideProject,
+      input.scratchDirectory ?? null,
+      input.relatedTargets ?? null,
+      input.git ?? null,
+      input.git ? gitDestinationFingerprint(input.git) ?? null : null,
+    ]),
+    instructions: input.instructionsIdentity,
+  };
+}
 
 /**
  * v2.0.20 `FileAccess.resolvePath`: `~` and `~/` name the home directory and
@@ -443,6 +743,9 @@ export interface RefusedCall {
   readonly tool?: string;
   readonly command?: string;
   readonly directory?: string;
+  /** SHA-256 digest of the canonical sanitized non-shell tool input. */
+  readonly inputDigest?: string;
+  readonly resources?: ReadonlyArray<string>;
   /** The reply time, on this plugin's clock. */
   readonly at: number;
 }
@@ -539,7 +842,39 @@ export function refusalGate(input: GateInput): Gate {
   const turn = target.refusals.find((refusal) => refusal.kind !== "shutdown" && after(refusal));
   if (turn) return { skip: { reason: "context-rejected-turn", detail: { refusal: turn.kind, position: "after" } } };
 
-  const describe = (tool: string | undefined, command: string | undefined, directory: string | undefined) => {
+  const pendingToolDigest = action.kind === "tool"
+    ? createHash("sha256").update(canonicalJson(action.input_summary)).digest("hex")
+    : undefined;
+  const pendingToolResources = action.kind === "tool" ? JSON.stringify(action.permission_resources) : undefined;
+
+  const isSameAsPending = (
+    tool: string | undefined,
+    command: string | undefined,
+    directory: string | undefined,
+    refusalInputDigest: string | undefined,
+    refusalResources: ReadonlyArray<string> | undefined,
+  ): boolean => {
+    if (action.kind === "shell") {
+      return tool?.toLowerCase() === "shell" && command !== undefined && directory !== undefined &&
+        input.credentials.redactValues(command) === action.requested_command &&
+        input.credentials.redactValues(directory) === action.requested_cwd;
+    }
+    if (tool !== action.tool) return false;
+    if (refusalInputDigest !== undefined && refusalInputDigest === pendingToolDigest) return true;
+    if (refusalResources !== undefined && refusalResources.length > 0) {
+      const redactedResources = refusalResources.map((r) => input.credentials.redactValues(r));
+      if (JSON.stringify(redactedResources) === pendingToolResources) return true;
+    }
+    return false;
+  };
+
+  const describe = (
+    tool: string | undefined,
+    command: string | undefined,
+    directory: string | undefined,
+    refusalInputDigest?: string,
+    refusalResources?: ReadonlyArray<string>,
+  ) => {
     const clean = (value: string | undefined) => {
       if (value === undefined) return null;
       const redacted = input.credentials.removeLines(value).text;
@@ -549,21 +884,23 @@ export function refusalGate(input: GateInput): Gate {
     return {
       ...shown,
       // The display limit must not turn a long retry into a different action.
-      same_as_pending: tool === "shell" && command !== undefined && directory !== undefined &&
-        input.credentials.redactValues(command) === action.requested_command && input.credentials.redactValues(directory) === action.requested_cwd,
+      same_as_pending: isSameAsPending(tool, command, directory, refusalInputDigest, refusalResources),
     };
   };
   const fromHistory = (refusal: RefusalEntry, session: ParsedContext, inRoot: boolean) => {
-    const shell = refusal.tool === "shell" && refusal.input !== undefined;
+    const shell = refusal.tool?.toLowerCase() === "shell" && refusal.input !== undefined;
     const command = shell ? stringOr(refusal.input!.command, undefined) : undefined;
     const workdir = shell ? stringOr(refusal.input!.workdir, undefined) : undefined;
+    const digest = !shell && action.kind === "tool" && refusal.tool === action.tool
+      ? toolInputDigest(refusal.input, input.credentials)
+      : undefined;
     const isLive = !inRoot && refusal.kind === "rejected" && Boolean(refusal.message?.trim()) &&
       liveCalls.has(callKey(refusal.messageID, refusal.callID));
     const usersAfter = inRoot || !subagent
       ? session.users.filter((user) => user.index > refusal.index).length
       : rootUsers.filter((user) => user.at !== undefined && refusal.at !== undefined && user.at > refusal.at).length;
     return {
-      ...describe(refusal.tool, command, shell ? effectiveDirectory(input.location, workdir) : undefined),
+      ...describe(refusal.tool, command, shell ? effectiveDirectory(input.location, workdir) : undefined, digest),
       kind: refusal.kind,
       feedback: refusal.kind === "rejected" && refusal.message ? input.credentials.removeLines(refusal.message).text : null,
       live_feedback: isLive,
@@ -572,7 +909,7 @@ export function refusalGate(input: GateInput): Gate {
     };
   };
   const fromLive = (call: RefusedCall) => ({
-    ...describe(call.tool, call.command, call.directory),
+    ...describe(call.tool, call.command, call.directory, call.inputDigest, call.resources),
     kind: "rejected" as const,
     feedback: null,
     live_feedback: false,
@@ -655,7 +992,7 @@ export function tokenMatcher(tokens: ReadonlyArray<string>): (line: string) => b
 
 export type CoverageSource =
   | "user_message" | "prior_refusal" | "delegated_task" | "compaction_summary" | "compaction_recent_user"
-  | "skill" | "attachment" | "restriction_excerpts" | "restriction_screen" | "other";
+  | "skill" | "attachment" | "restriction_excerpts" | "other";
 
 export interface CoverageEntry {
   source: CoverageSource;
@@ -664,18 +1001,11 @@ export interface CoverageEntry {
   characters: number;
 }
 
-/** Omitted originals and text cut or left out of tiers 2 to 4, for the restriction screen. */
-export interface Leftover {
-  readonly source: string;
-  readonly order: number;
-  readonly text: string;
-}
-
 export type EvidenceTag =
-  | "inspected-effects" | "consent-cited" | "policy-denial"
+  | "policy-denial"
   | "original-user" | "related-target" | "git-target"
   | "compaction-recent" | "refusal-lifted" | "live-feedback" | "attachments" | "skills" | "agent-skill"
-  | "credential-removed" | "cut" | "screen" | "fork" | "subagent" | "remote-named";
+  | "credential-removed" | "cut" | "fork" | "subagent";
 
 export interface ContextWarnings {
   compacted: boolean;
@@ -684,7 +1014,6 @@ export interface ContextWarnings {
   subagent: boolean;
   credential_removed: boolean;
   binary_attachments: boolean;
-  screen_failed: boolean;
 }
 
 export interface EvidenceInput {
@@ -701,14 +1030,12 @@ export interface EvidenceInput {
 }
 
 export interface Evidence {
-  /** Indexed like user_messages. Cut or scrubbed text cannot support explicit consent. */
-  readonly consentMessages: readonly (string | undefined)[];
   readonly state: Record<string, unknown> & { context_warnings: ContextWarnings; restriction_excerpts: Excerpt[]; coverage: CoverageEntry[] };
   /** Changes with any evidence the state holds or names, and with any evidence message's id. */
   readonly identity: string;
   readonly tags: Set<EvidenceTag>;
-  readonly leftovers: Leftover[];
-  readonly tokens: string[];
+  /** True when user instructions, prior refusals, or delegated task entries were omitted from the budget. */
+  readonly incompleteHistory: boolean;
 }
 
 export type Excerpt = { source: string; text: string };
@@ -720,7 +1047,6 @@ const MAX_COVERAGE = 24;
 type Target = "user_messages" | "prior_refusals" | "delegated_task" | "compaction_context" | "compaction_recent_user" | "skills" | "attachments";
 
 interface Item {
-  readonly intact?: boolean;
   readonly tier: 1 | 2 | 3 | 4;
   readonly target: Target;
   readonly source: CoverageSource;
@@ -747,7 +1073,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   const authority = root ?? target;
   const tags = new Set<EvidenceTag>();
   if (action.related_targets) tags.add("related-target");
-  if (action.git) tags.add("git-target");
+  if (action.kind === "shell" && action.git) tags.add("git-target");
   const warnings: ContextWarnings = {
     compacted: target.compactions.length > 0 || (root?.compactions.length ?? 0) > 0,
     outside_project: input.warnings.outside_project,
@@ -755,7 +1081,6 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     subagent,
     credential_removed: input.warnings.credential_removed,
     binary_attachments: false,
-    screen_failed: false,
   };
   const scrub = (text: string) => {
     const result = credentials.removeLines(text);
@@ -774,11 +1099,11 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   const user = (text: string) => text;
   // Restored messages precede this window. New instructions and restrictions win the budget.
   for (const entry of previous) {
-    items.push({ tier: 1, target: "user_messages", source: "user_message", id: entry.id, order: entry.index, text: entry.text, entry: user, intact: true });
+    items.push({ tier: 1, target: "user_messages", source: "user_message", id: entry.id, order: entry.index, text: entry.text, entry: user });
   }
   for (const entry of authority.users) {
     const text = scrub(entry.text);
-    items.push({ tier: 1, target: "user_messages", source: "user_message", id: entry.id, order: order(entry), text, entry: user, intact: text === entry.text });
+    items.push({ tier: 1, target: "user_messages", source: "user_message", id: entry.id, order: order(entry), text, entry: user });
   }
   // A correction ends the pause, but remains restriction evidence in prior_refusals.
   if (gate.feedback.length) tags.add("live-feedback");
@@ -842,11 +1167,11 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   if (subagent) tags.add("subagent");
   if (input.warnings.forked) tags.add("fork");
 
-  const lists: Record<Target, Array<{ order: number; entry: unknown; consent?: string }>> = {
+  const lists: Record<Target, Array<{ order: number; entry: unknown }>> = {
     user_messages: [], prior_refusals: [], delegated_task: [], compaction_context: [], compaction_recent_user: [], skills: [], attachments: [],
   };
   const coverage: CoverageEntry[] = [];
-  const leftovers: Array<Leftover & { screen: boolean }> = [];
+  const leftovers: Array<{ source: string; order: number; text: string }> = [];
   const state = () => ({
     pending_action: action,
     context_warnings: warnings,
@@ -868,6 +1193,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   let historyRoom = Math.floor(input.budget / 4);
   const restored = new Set<string>();
   let blocked = false;
+  let incompleteHistory = false;
   for (const tier of [1, 2, 3, 4] as const) {
     const tierItems = items.filter((item) => item.tier === tier).sort((a, b) => b.order - a.order);
     for (const item of tierItems) {
@@ -885,19 +1211,23 @@ export function buildEvidence(input: EvidenceInput): Evidence {
           historyRoom -= size;
           restored.add(item.text);
         }
-        lists[item.target].push({ order: item.order, entry, ...(item.intact && !cut.omitted ? { consent: item.text } : {}) });
+        lists[item.target].push({ order: item.order, entry });
         if (cut.omitted !== undefined) {
           coverage.push({ source: item.source, id: safeLabel(item.id), status: "cut", characters: Array.from(cut.omitted).length });
-          leftovers.push({ screen: tier > 1 || original, source: label, order: item.order, text: cut.omitted });
+          leftovers.push({ source: label, order: item.order, text: cut.omitted });
         }
         continue;
       }
       if (original) historyRoom = 0;
       else blocked = true;
+      if (item.target === "user_messages" || item.target === "prior_refusals" || item.target === "delegated_task") {
+        incompleteHistory = true;
+      }
       coverage.push({ source: item.source, id: safeLabel(item.id), status: "omitted", characters: Array.from(item.text).length });
-      leftovers.push({ screen: tier > 1 || original, source: label, order: item.order, text: item.text });
+      leftovers.push({ source: label, order: item.order, text: item.text });
     }
   }
+  if (authority.users.length > 0 && lists.user_messages.length === 0) incompleteHistory = true;
   for (const list of Object.values(lists)) list.sort((a, b) => a.order - b.order);
   if (restored.size) tags.add("original-user");
   if (coverage.length) tags.add("cut");
@@ -907,7 +1237,9 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     ...coverage.slice(0, MAX_COVERAGE - 1),
     { source: "other" as const, id: null, status: "omitted" as const, characters: coverage.slice(MAX_COVERAGE - 1).reduce((sum, entry) => sum + entry.characters, 0) },
   ];
-  const tokens = commandTokens(action.requested_command);
+  const tokens = commandTokens(
+    action.kind === "shell" ? action.requested_command : action.permission_resources.join(" "),
+  );
   const names = tokenMatcher(tokens);
   const candidates: Array<Excerpt & { named: boolean; order: number }> = [];
   const seen = new Set<string>();
@@ -943,14 +1275,10 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   if (dropped) built.coverage.push({ source: "restriction_excerpts", id: null, status: "omitted", characters: dropped });
   const hash = createHash("sha256")
     .update(JSON.stringify({ ids: target.ids, rootIDs: root?.ids ?? null, previous: previous.map((entry) => entry.id), state: built }));
-  // The restriction screen can select evidence outside the serialized state.
-  for (const item of leftovers) hash.update(JSON.stringify([item.source, item.text.length])).update(item.text);
   return {
     state: built,
-    consentMessages: lists.user_messages.map((item) => item.consent),
     identity: hash.digest("hex"),
     tags,
-    leftovers: leftovers.filter((item) => item.screen).map(({ screen: _, ...leftover }) => leftover),
-    tokens,
+    incompleteHistory,
   };
 }

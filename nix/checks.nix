@@ -4,7 +4,6 @@ let
   packageJson = builtins.fromJSON (builtins.readFile ../package.json);
   packageLock = builtins.fromJSON (builtins.readFile ../package-lock.json);
   zod = pkgs.callPackage ./zod.nix { };
-  tuiTypes = pkgs.callPackage ./tui-types.nix { };
   testPolicy = import ./test-policy.nix { inherit pkgs; };
 
   typesNodeVersion = packageJson.devDependencies."@types/node";
@@ -49,10 +48,6 @@ in
         cp ${../tsconfig.json} tsconfig.json
         mkdir -p node_modules/@types/node
         ln -s ${zod} node_modules/zod
-        mkdir -p node_modules/@opentui
-        ln -s ${tuiTypes.core} node_modules/@opentui/core
-        ln -s ${tuiTypes.solid} node_modules/@opentui/solid
-        ln -s ${tuiTypes.solidJs} node_modules/solid-js
         tar -xzf ${typesNode} -C node_modules/@types/node --strip-components=1
         tsc --noEmit
         touch $out
@@ -87,7 +82,6 @@ in
         cp ${../bin/opencode-secret-guard} pkg/bin/opencode-secret-guard
         mkdir -p node_modules
         ln -s ${zod} node_modules/zod
-        ln -s ${tuiTypes.solidJs} node_modules/solid-js
         export HOME="$TMPDIR"
         export OPENCODE_SECRET_GUARD_CONFIG=${testPolicy}
         git config --global user.email test@example.com
@@ -176,9 +170,14 @@ in
           "~/Applications/OpenCode.app"
         ];
         permissionReview = {
-          confidenceThreshold = 0.95;
+          mode = "observe";
+          backend = "opencode";
+          opencode = {
+            model = "github-copilot/gpt-6-luna#low";
+            deadlineMs = 15000;
+          };
           # The module passes unset blocks as null; they must not reach the policy.
-          opencode = null;
+          endpoint = null;
         };
       };
       mergedFile = pkgs.writeText "merged-policy.json" (builtins.toJSON merged);
@@ -223,7 +222,15 @@ in
           JSON.stringify(["/opt/homebrew/Cellar/opencode", "/home/example/Applications/OpenCode.app"]),
           "extra write-protected roots not appended or not expanded");
         const review = config.permissionReview;
-        assert(review.mode === "off" && review.confidenceThreshold === 0.95 && review.logPayloads === false, "permissionReview settings not decoded");
+        assert(
+          review.mode === "observe" &&
+            review.backend === "opencode" &&
+            review.opencode?.model === "github-copilot/gpt-6-luna#low" &&
+            review.opencode?.deadlineMs === 15000 &&
+            review.opencode?.maxRequestBytes === null &&
+            review.endpoint === undefined,
+          "permissionReview settings not decoded",
+        );
       '
       touch $out
     '';
@@ -271,11 +278,15 @@ in
       policyOf = config: config.programs.opencode-secret-guard.policyFile;
       plain = evaluate { };
       guarded = evaluate { mode = "shell+files"; };
-      opencodeV9 = evaluate {
-        settings.configVersion = 9;
+      opencode = evaluate {
         permissionReview = {
+          mode = "auto";
           backend = "opencode";
-          opencode.model = "opencode/jev-1.13-free";
+          opencode = {
+            model = "github-copilot/gpt-6-luna#low";
+            deadlineMs = 15000;
+            maxRequestBytes = 64000;
+          };
         };
       };
       endpointReview = {
@@ -288,48 +299,20 @@ in
         };
       };
       endpoint = evaluate { permissionReview = endpointReview; };
-      endpointDecisions = evaluate {
-        permissionReview = endpointReview // {
-          endpoint = endpointReview.endpoint // {
-            api = "decisions";
-          };
-        };
-      };
-      endpointSystemOne = evaluate {
-        permissionReview = endpointReview // {
-          endpoint = endpointReview.endpoint // {
-            api = "systemone";
-          };
-        };
-      };
-      opencodeText = evaluate {
-        permissionReview = {
-          mode = "auto";
-          backend = "opencode";
-          toasts = "all";
-          restrictionScreen = false;
-          opencode = {
-            model = "github-copilot/gpt-6-luna#low";
-            complexModel = "github-copilot/claude-haiku-5.5#low";
-            api = "text";
-            deadlineMs = 15000;
-            maxRequestBytes = 64000;
-          };
-        };
-      };
     in
     assert !failed plain;
     assert plain.home.packages == [ ];
     assert builtins.length guarded.home.packages == 1;
+    assert !failed opencode;
     assert !failed endpoint;
-    assert !failed endpointDecisions;
-    assert !failed endpointSystemOne;
-    assert !failed opencodeText;
+    assert failed (evaluate {
+      permissionReview.mode = "observe";
+    });
     assert failed (evaluate {
       permissionReview.backend = "opencode";
     });
     assert failed (evaluate {
-      permissionReview.opencode.model = "opencode/jev-1.13-free";
+      permissionReview.opencode.model = "github-copilot/gpt-6-luna#low";
     });
     assert
       !rejected {
@@ -337,7 +320,6 @@ in
           backend = "opencode";
           opencode = {
             model = "github-copilot/gpt-6-luna";
-            api = "text";
             deadlineMs = 30000;
           };
         };
@@ -347,12 +329,10 @@ in
         backend = "opencode";
         opencode = {
           model = "github-copilot/gpt-6-luna";
-          api = "text";
           deadlineMs = 30001;
         };
       };
     };
-    assert rejected { permissionReview.toasts = "none"; };
     assert rejected {
       permissionReview = {
         backend = "endpoint";
@@ -368,23 +348,27 @@ in
         const { loadConfig } = await import("./src/policy.ts");
         const assert = (ok, message) => { if (!ok) throw new Error(message); };
         const review = (file) => JSON.stringify(loadConfig(file, "/home/example").permissionReview);
-        assert(review("${policyOf plain}") ===
-          JSON.stringify({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "attention", restrictionScreen: true }),
-          "default review settings changed");
-        const endpoint = (api) => JSON.stringify({
-          mode: "observe", logPayloads: false, confidenceThreshold: 0.9, backend: "endpoint", toasts: "attention", restrictionScreen: true,
-          endpoint: { baseURL: "http://127.0.0.1:11434/v1", model: "local-judge",
-            apiKeyFile: "/home/example/.config/secrets/judge", deadlineMs: 20000, api, maxRequestBytes: null },
-        });
-        assert(review("${policyOf endpoint}") === endpoint("text"), "endpoint review settings not written");
-        assert(review("${policyOf endpointDecisions}") === endpoint("decisions"), "endpoint decisions API not written");
-        assert(review("${policyOf endpointSystemOne}") === endpoint("systemone"), "endpoint System One API not written");
-        assert(JSON.parse(review("${policyOf opencodeV9}")).opencode.model === "opencode/jev-1.13-free", "version 9 review settings changed");
-        assert(review("${policyOf opencodeText}") === JSON.stringify({
-          mode: "auto", logPayloads: false, confidenceThreshold: 0.9, backend: "opencode", toasts: "all", restrictionScreen: false,
-          opencode: { model: "github-copilot/gpt-6-luna#low", complexModel: "github-copilot/claude-haiku-5.5#low",
-            api: "text", deadlineMs: 15000, maxRequestBytes: 64000 },
-        }), "opencode text API, toasts, screen or request limit not written");
+        assert(review("${policyOf plain}") === JSON.stringify({ mode: "off" }), "default review settings changed");
+        assert(review("${policyOf opencode}") === JSON.stringify({
+          mode: "auto",
+          backend: "opencode",
+          opencode: {
+            model: "github-copilot/gpt-6-luna#low",
+            deadlineMs: 15000,
+            maxRequestBytes: 64000,
+          },
+        }), "opencode review settings not written");
+        assert(review("${policyOf endpoint}") === JSON.stringify({
+          mode: "observe",
+          backend: "endpoint",
+          endpoint: {
+            baseURL: "http://127.0.0.1:11434/v1",
+            model: "local-judge",
+            apiKeyFile: "/home/example/.config/secrets/judge",
+            deadlineMs: 20000,
+            maxRequestBytes: null,
+          },
+        }), "endpoint review settings not written");
       '
       touch $out
     '';
@@ -431,20 +415,15 @@ in
     test -f ${package}/lib/sandbox-exec.ts
     test -f ${package}/lib/bubblewrap.ts
     test -f ${package}/lib/access-plan.ts
-    test -f ${package}/lib/tui.ts
-    test -f ${package}/lib/gui.ts
-    test -f ${package}/lib/gui-experimental.cjs
-    test -f ${package}/lib/review-panel.ts
-    test -f ${package}/lib/review-display.ts
-    test -f ${package}/lib/review-rpc.ts
-    test -f ${package}/lib/review-status.ts
-    test -f ${package}/lib/review-summary.ts
-    test -f ${package}/lib/review-questions.ts
+    test -f ${package}/lib/permission-review.ts
+    test -f ${package}/lib/review-decision.ts
+    test -f ${package}/lib/review-judge.ts
     test -f ${package}/lib/review-evidence.ts
-    test -f ${package}/lib/review-screen.ts
-    test -f ${package}/lib/review-consent.ts
-    test -f ${package}/lib/review-routing.ts
-    test -f ${package}/lib/review-report.ts
+    test -f ${package}/lib/review-message.ts
+    test -f ${package}/lib/review-log.ts
+    test -f ${package}/lib/review-git.ts
+    test -f ${package}/lib/review-targets.ts
+    test -f ${package}/lib/review-history.ts
     # The package records its source revision for the decision log.
     grep -q '^export const GUARD_REVISION: string | null = "' ${package}/lib/build-info.ts
     test -f ${package}/lib/node_modules/zod/package.json
@@ -456,40 +435,6 @@ in
       if (typeof plugin.id !== "string" || typeof plugin.setup !== "function" || typeof plugin.server !== "function") {
         throw new Error("lib/index.ts must default-export { id, setup, server }");
       }
-      // V2 TUI loads <plugin directory>/tui beside the server entry.
-      const { default: tui } = await import("${package}/lib/tui.ts");
-      if (tui.id !== "opencode-secret-guard.tui" || typeof tui.setup !== "function") {
-        throw new Error("lib/tui.ts must default-export { id, setup }");
-      }
-      // OpenCode 2.5.1+ Desktop evaluates <plugin directory>/gui-experimental.cjs in both main and window processes.
-      const guiCode = await Bun.file("${package}/lib/gui-experimental.cjs").text();
-      const evalGui = (req) => {
-        const mod = { exports: {} };
-        new Function("require", "module", "exports", guiCode)(req, mod, mod.exports);
-        return "default" in mod.exports ? mod.exports.default : mod.exports;
-      };
-      const mainGui = evalGui((name) => {
-        throw new Error("gui-experimental.cjs must not require at module scope: " + name);
-      });
-      if (!mainGui || typeof mainGui.setup !== "function") {
-        throw new Error("lib/gui-experimental.cjs must default-export { setup }");
-      }
-      const tokens = { ComposerPill: Symbol("ComposerPill"), Panel: Symbol("Panel"), Style: Symbol("Style") };
-      const registered = [];
-      const windowGui = evalGui((name) => {
-        if (name === "@opencode/plugin/gui") return tokens;
-        if (name === "solid-js") return { createComponent: () => null, createEffect: () => {}, createSignal: (v) => [() => v, () => v], onCleanup: () => {} };
-        if (name === "solid-js/web") return { Dynamic: () => null };
-        throw new Error("gui-experimental.cjs required unshared module: " + name);
-      });
-      const stopGui = windowGui.setup({
-        id: "opencode-secret-guard",
-        add: (registry) => { registered.push(registry); return () => {}; },
-      });
-      if (!registered.includes(tokens.ComposerPill) || !registered.includes(tokens.Panel)) {
-        throw new Error("lib/gui-experimental.cjs did not register ComposerPill and Panel");
-      }
-      if (typeof stopGui === "function") stopGui();
       const { expectedShell } = await import("${package}/lib/shell.ts");
       const expected = expectedShell("${package}/lib");
       if (expected !== "${package}/bin/opencode-secret-guard") {

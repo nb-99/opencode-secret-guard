@@ -25,7 +25,7 @@ const config: GuardConfig = {
   secretEnvironment: [],
   secretEnvironmentPatterns: [],
   cacheTtlMs: 0,
-  permissionReview: { mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "all" },
+  permissionReview: { mode: "off" },
 };
 
 const group = (command: string) => resolveGroup(command, config);

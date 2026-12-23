@@ -1,11 +1,9 @@
 {
-  "configVersion": 11,
+  "configVersion": 12,
   "mode": "shell+files",
   "cleanupRoot": null,
   "permissionReview": {
-    "mode": "off",
-    "logPayloads": false,
-    "confidenceThreshold": 0.9
+    "mode": "off"
   },
   "tools": {
     "git": "/usr/bin/git"

@@ -201,7 +201,7 @@ describe("configuration loading", () => {
   });
 
   test("the generated policy validates", () => {
-    expect(baseConfig.configVersion).toBe(11);
+    expect(baseConfig.configVersion).toBe(12);
     expect(baseConfig.secretPatterns.length).toBeGreaterThan(0);
   });
 
@@ -222,7 +222,7 @@ describe("configuration loading", () => {
   });
 
   test.each([
-    ["a newer configVersion", { configVersion: 12 }, /unsupported configVersion 12/],
+    ["a newer configVersion", { configVersion: 13 }, /unsupported configVersion 13/],
     ["an unpinned tool", { relaxationGroups: { watch: { binaries: [], allowPaths: [], trustedExecutables: ["/tmp/watch"] } } }, /canonical Nix store/],
     ["an old policy with a read-only group", { configVersion: 10, relaxationGroups: { watch: { binaries: [], allowPaths: [], readOnly: true } } }, /configVersion 11/],
     ["a parent artifact", { artifactAllowlist: ["work/../output"] }, /repository-relative/],
@@ -237,13 +237,9 @@ describe("configuration loading", () => {
     ["a null permissionReview mode", { permissionReview: { mode: null } }, /"permissionReview.mode" must be one of/],
     ["an unknown permissionReview key", { permissionReview: { mode: "auto", model: "x" } }, /unknown keys: model/],
     ["a non-object permissionReview", { permissionReview: "auto" }, /"permissionReview" must be an object/],
-    ["a string logPayloads", { permissionReview: { mode: "auto", logPayloads: "true" } }, /"permissionReview.logPayloads" must be true or false/],
-    ["a numeric logPayloads", { permissionReview: { mode: "auto", logPayloads: 1 } }, /"permissionReview.logPayloads"/],
-    ["a threshold of 0.5", { permissionReview: { mode: "auto", confidenceThreshold: 0.5 } }, /"permissionReview.confidenceThreshold" must be a number above 0.5/],
-    ["a threshold above 1", { permissionReview: { mode: "auto", confidenceThreshold: 1.01 } }, /confidenceThreshold/],
-    ["a string threshold", { permissionReview: { mode: "auto", confidenceThreshold: "0.9" } }, /confidenceThreshold/],
-    ["a null threshold", { permissionReview: { mode: "auto", confidenceThreshold: null } }, /confidenceThreshold/],
-    ["a negative threshold", { permissionReview: { mode: "auto", confidenceThreshold: -0.9 } }, /confidenceThreshold/],
+    ["removed logPayloads key", { permissionReview: { mode: "off", logPayloads: true } }, /"permissionReview" has keys removed in configVersion 12: logPayloads/],
+    ["removed confidenceThreshold key", { permissionReview: { mode: "off", confidenceThreshold: 0.9 } }, /"permissionReview" has keys removed in configVersion 12: confidenceThreshold/],
+    ["active mode without backend", { permissionReview: { mode: "auto" } }, /"permissionReview.backend" is required when mode is not "off"/],
     ["a missing configVersion", { configVersion: undefined }, /unsupported configVersion/],
     ["a non-string list entry", { artifactAllowlist: ["dist", 7] }, /must be an array of strings/],
     ["a negative cacheTtlMs", { cacheTtlMs: -1 }, /"cacheTtlMs"/],
@@ -287,8 +283,8 @@ describe("configuration loading", () => {
     expect(loaded.tools.git).toBe("/usr/bin/git");
     expect(loaded.secretEnvironmentPatterns).toEqual([]);
     expect(loaded.writeProtectedRoots).toEqual([]);
-    expect(loaded.permissionReview).toEqual({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "attention", restrictionScreen: true });
-    expect(loaded.configVersion).toBe(11);
+    expect(loaded.permissionReview).toEqual({ mode: "off" });
+    expect(loaded.configVersion).toBe(12);
     expect(loaded.scanExcludedRoots).toContain(path.join(os.homedir(), "go/pkg/mod"));
   });
 
@@ -304,23 +300,30 @@ describe("configuration loading", () => {
 
   test("permissionReview needs configVersion 5 and defaults to off", () => {
     expect(loadConfig(policy("review-off.json", { ...valid(), permissionReview: undefined })).permissionReview)
-      .toEqual({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "attention", restrictionScreen: true });
-    expect(loadConfig(policy("review-auto.json", { ...valid(), permissionReview: { mode: "auto" } })).permissionReview)
-      .toEqual({ mode: "auto", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "attention", restrictionScreen: true });
+      .toEqual({ mode: "off" });
+    expect(loadConfig(policy("review-empty.json", { ...valid(), permissionReview: {} })).permissionReview)
+      .toEqual({ mode: "off" });
     expect(
-      loadConfig(policy("review-full.json", { ...valid(), permissionReview: { mode: "observe", logPayloads: true, confidenceThreshold: 1 } }))
-        .permissionReview,
-    ).toEqual({ mode: "observe", logPayloads: true, confidenceThreshold: 1, backend: "jev", toasts: "attention", restrictionScreen: true });
-    for (const [name, permissionReview, expected] of [
-      ["empty", {}, {}],
-      ["threshold", { confidenceThreshold: 0.95 }, { confidenceThreshold: 0.95 }],
-      ["payloads", { logPayloads: true }, { logPayloads: true }],
-    ] as const) {
-      expect(loadConfig(policy(`review-${name}.json`, { ...valid(), permissionReview })).permissionReview)
-        .toEqual({ mode: "off", logPayloads: false, confidenceThreshold: 0.9, backend: "jev", toasts: "attention", restrictionScreen: true, ...expected });
-    }
-    expect(() => loadConfig(policy("review-v4.json", { ...valid(), configVersion: 4, permissionReview: { mode: "auto" } })))
-      .toThrow(/requires configVersion 5/);
+      loadConfig(
+        policy("review-auto.json", {
+          ...valid(),
+          permissionReview: { mode: "auto", backend: "opencode", opencode: { model: "github-copilot/gpt-6-luna#low" } },
+        }),
+      ).permissionReview,
+    ).toEqual({
+      mode: "auto",
+      backend: "opencode",
+      opencode: { model: "github-copilot/gpt-6-luna#low", deadlineMs: 10_000, maxRequestBytes: null },
+    });
+    expect(() =>
+      loadConfig(
+        policy("review-v4.json", {
+          ...valid(),
+          configVersion: 4,
+          permissionReview: { mode: "auto", backend: "opencode", opencode: { model: "github-copilot/gpt-6-luna#low" } },
+        }),
+      ),
+    ).toThrow(/requires configVersion 5/);
   });
 
   test("an uncompilable secret pattern is rejected", () => {

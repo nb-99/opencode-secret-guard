@@ -17,7 +17,7 @@ OpenCode's `permission.bash` rules match the command string, which shell expansi
 - **Secret-printing refusals and environment scrubbing:** Refuses commands whose output is a secret (`gh auth token`, `kubectl get secret -o yaml`, `aws eks get-token`, `op read`, `sops -d`, and similar) and strips secret environment variables (`*_TOKEN`, `*_SECRET`, `*_API_KEY`, etc.) before execution.
 - **Tamper protection:** Blocks writes to OpenCode's config, plugin and tool directories, caches, this package, the policy file, `~/.zshenv`, user-writable `PATH` directories, Homebrew's CA bundle directory, and configured `writeProtectedRoots`. Prevents renaming protected directories or hard-linking secrets.
 - **Guarded temporary cleanup (`cleanup_temp`):** Opt-in tool that lets an agent delete task directories under a configured scratch root (such as `$TMPDIR/opencode`) using OpenCode `edit` permissions and a deletion worker that removes only the approved entries inside a write-confined sandbox, without weakening bash `rm` rules.
-- **Optional permission review:** Off by default. Sends eligible shell `ask` prompts to a model (Jev via OpenCode Zen, an OpenCode model, or an OpenAI-compatible endpoint) for one-time auto-approval. The [permission warning](docs/permission-review.md#permission-warnings) shows failed checks and limits beside the request in the TUI and desktop app.
+- **Optional permission review:** Off by default. Sends eligible `ask` prompts to a model (an OpenCode model or an OpenAI-compatible endpoint), which judges risk, scope, and user authorization. A deterministic decision table approves low-risk requests once and leaves the rest to you, attaching a short explanation to OpenCode's [native permission prompt](docs/permission-review.md#native-permission-prompts) (shown in the desktop and web approval dock; TUI display awaits upstream OpenCode support).
 
 ## Requirements and modes
 
@@ -26,8 +26,7 @@ Requires **OpenCode 2**.
 | Feature | Minimum OpenCode version |
 | --- | --- |
 | Core file and shell guard | 2.0 |
-| Optional permission review | 2.0.20+ (TUI sidebar and callout: 2.1.4+; desktop plugin: 2.2.0+; `opencode` backend: 2.2.5+) |
-| Permission warnings | Verified in the 2.5.1 TUI and desktop app. The [tested iPhone app](docs/permission-review.md#iphone-verification) showed only the command. |
+| Optional permission review | 2.0.20+ (`opencode` backend: 2.2.6+) |
 | `cleanup_temp` tool | 2.0.29+ |
 
 | Mode | Shell tool | File tools | Platform |
@@ -73,8 +72,12 @@ in
       "/Applications/OpenCode.app"
     ];
 
-    # Optional model review of shell `ask` prompts.
-    permissionReview.mode = "observe";
+    # Optional model review of `ask` prompts.
+    permissionReview = {
+      mode = "observe";
+      backend = "opencode";
+      opencode.model = "github-copilot/gpt-6-luna#low";
+    };
 
     # Whole-key overrides (applied after extra* options).
     settings = {
@@ -123,11 +126,11 @@ Outside the Nix wrapper, set `SECRET_GUARD_BUN` to the absolute path of `bun` (t
 
 The plugin reads `~/.config/opencode/secret-guard.json` (or `$OPENCODE_SECRET_GUARD_CONFIG`). Start from [`policy/default.json`](policy/default.json). Roots may begin with `~`, which expands at runtime.
 
-Validation fails closed: an unsupported `configVersion`, invalid regex, non-absolute root, or non-`$HOME`-relative `allowPaths` entry aborts startup and refuses guarded tool calls. The current format is **`configVersion` 11**; versions 1 through 10 still load with defaults for newer fields.
+Validation fails closed: an unsupported `configVersion`, invalid regex, non-absolute root, or non-`$HOME`-relative `allowPaths` entry aborts startup and refuses guarded tool calls. The current format is **`configVersion` 12**; versions 1 through 11 still load with defaults for newer fields when `permissionReview.mode` is `"off"`, except that removed pre-v12 `permissionReview` keys (`logPayloads`, `confidenceThreshold`, `toasts`, `restrictionScreen`, `api`, `complexModel`) are rejected. Enabling `permissionReview` (`mode` set to `"observe"` or `"auto"`) requires `configVersion` 12 and an explicit `backend`. If you copied an earlier `default-policy.json`, remove those keys or start from the current `policy/default.json`.
 
 | Key | Description |
 | --- | --- |
-| `configVersion` | Format version (`11`; `1` to `10` remain accepted). |
+| `configVersion` | Format version (`12`; `1` to `11` remain accepted). |
 | `mode` | `"shell+files"` (default) or `"files-only"`. |
 | `cleanupRoot` | Opt-in root for `cleanup_temp` (supports `~` and `$TMPDIR`), or `null` to disable. Requires `shell+files`. |
 | `tools.git` | Absolute path to `git` spawned by the guard (never resolved via `PATH`). |
@@ -143,7 +146,7 @@ Validation fails closed: an unsupported `configVersion`, invalid regex, non-abso
 | `secretEnvironment` | Exact environment variable names always stripped before a command runs. |
 | `secretEnvironmentPatterns` | Regexes for environment variables stripped unless a group's `allowEnvironment` keeps them. |
 | `cacheTtlMs` | Milliseconds before a cached macOS sandbox profile is regenerated (`2000` by default). Linux computes the sandbox for every command. |
-| `permissionReview` | Optional model reviewer for shell `ask` prompts (see below). |
+| `permissionReview` | Optional model reviewer for `ask` prompts (see below). |
 
 ### Configure a single clone
 
@@ -226,35 +229,33 @@ The first snippet belongs in the guard's policy, next to the other groups. `$TMU
 
 ### Optional permission review
 
-Permission review is off by default. It never denies requests, never saves persistent "always" rules, and never relaxes the sandbox. It only evaluates eligible shell `ask` prompts:
+Permission review is off by default and needs OpenCode V2. It never denies requests, never saves persistent "always" rules, and never relaxes the sandbox. It reviews eligible `ask` prompts and skips human-only actions such as `question` and `plan_exit`:
 
 - `off`: Disabled (default).
-- `observe`: Reviews prompts and logs judgments. You still decide.
-- `auto`: Grants a one-time `allow` when every check clears `confidenceThreshold`; otherwise falls back to the normal prompt.
+- `observe`: Reviews prompts, logs decisions, and adds a note to the native prompt. You still decide.
+- `auto`: Grants a one-time `allow` when the decision table approves; otherwise falls back to the normal prompt.
+
+The model rates risk, scope, and user authorization. Low and medium risk are approved once. High risk is approved only for a narrow scope that the user authorized. Critical and unknown risk always stay with you. See [how a request is decided](docs/permission-review.md#how-a-request-is-decided).
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `mode` | `"off"` | `"off"`, `"observe"`, or `"auto"`. |
-| `backend` | `"jev"` | `"jev"` (Jev via OpenCode Zen), `"opencode"` (any model OpenCode can reach), or `"endpoint"` (OpenAI-compatible server). |
-| `confidenceThreshold` | `0.9` | Number in `(0.5, 1]`. At the default, positive checks require 90% (80% for the text API) and negative checks allow at most 10%. See [approval rules](docs/permission-review.md#how-a-request-is-approved). |
-| `toasts` | `"attention"` | `"attention"` shows toasts only when you need to act (progress and auto-approvals stay in the sidebar); `"all"` shows every review phase. |
-| `restrictionScreen` | `true` | Screens omitted context chunks for agent rules when evidence exceeds the request size limit. |
-| `logPayloads` | `false` | Logs review requests, responses and delivered root user messages locally, even when no review follows. See [payload log](docs/permission-review.md#payload-log). |
-| `opencode` | unset | Required when `backend` is `"opencode"`: `{ "model": "provider/model[#variant]", "api": "decisions" \| "text", "deadlineMs": 10000, "maxRequestBytes": null }`. Optionally set [`complexModel`](docs/permission-review.md#choosing-a-judge) to route complex reviews to another model. |
-| `endpoint` | unset | Required when `backend` is `"endpoint"`: `{ "baseURL": "https://...", "model": "...", "apiKeyFile": null, "api": "text" \| "decisions" \| "systemone", "deadlineMs": 20000, "maxRequestBytes": null }`. `baseURL` must be HTTPS or loopback HTTP. |
+| `backend` | unset | `"opencode"` (any model OpenCode can reach) or `"endpoint"` (OpenAI-compatible server). Required when `mode` is not `"off"`. |
+| `opencode` | unset | Required when `backend` is `"opencode"`: `{ "model": "provider/model[#variant]", "deadlineMs": 10000, "maxRequestBytes": null }`. |
+| `endpoint` | unset | Required when `backend` is `"endpoint"`: `{ "baseURL": "https://...", "model": "...", "apiKeyFile": null, "deadlineMs": 20000, "maxRequestBytes": null }`. `baseURL` must be HTTPS or loopback HTTP. |
 
-Example policy snippet using an OpenCode-configured decision model:
+`maxRequestBytes` accepts `null` (48000 bytes) or a whole number from 32000 to 360000. `deadlineMs` accepts 1 to 30000. The reviewer writes a metadata-only [diagnostic log](docs/permission-review.md#diagnostic-log).
+
+Example policy snippet using an OpenCode model:
 
 ```json
 {
-  "configVersion": 8,
+  "configVersion": 12,
   "permissionReview": {
     "mode": "auto",
     "backend": "opencode",
-    "toasts": "attention",
     "opencode": {
-      "model": "opencode/jev-1.13-free",
-      "api": "decisions"
+      "model": "github-copilot/gpt-6-luna#low"
     }
   }
 }
@@ -296,7 +297,6 @@ ln -s ../result/bin/path-lookup bin/path-lookup
 ln -s ../result/bin/cleanup-worker bin/cleanup-worker
 ln -s ../result/bin/secret-guard-launch bin/secret-guard-launch
 bun test tests/*.test.ts
-bun --conditions=browser tests/render-review-prompt.ts  # Headless OpenTUI with the client-side Solid runtime
 ```
 
 ## License

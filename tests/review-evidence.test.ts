@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
-  ABORT_TEXTS, buildEvidence, classifyError, commandTokens, credentialCheck, cutText, parseContext, recentParts, refusalGate,
-  REMOVED_LINE, requirementsFirst, tokenMatcher, type ActionEvidence, type GateInput,
+  ABORT_TEXTS, buildEvidence, buildSnapshot, classifyError, commandTokens, credentialCheck, cutText,
+  extractActionEvidence, HUMAN_ONLY_ACTIONS, humanOnlyEffect, isHumanOnly, parseContext, recentParts, refusalGate,
+  REMOVED_LINE, requirementsFirst, tokenMatcher, toolInputDigest, type ActionEvidence, type GateInput,
 } from "../src/review-evidence.ts";
 import { DECLINED, rejected, SHUTDOWN, STEP_INTERRUPTED, TOOLS_INTERRUPTED, v2 } from "./v2-fixtures.ts";
 
 const credentials = credentialCheck({ secretEnvironment: ["MY_VAULT"], secretEnvironmentPatterns: ["(^|_)(TOKEN|SECRET|PASSWORD)(_|$)"] });
 const ACTION: ActionEvidence = {
-  kind: "shell", permission_action: "shell", requested_command: "git push", requested_cwd: "/repo",
+  kind: "shell", tool: "shell", permission_action: "shell", requested_command: "git push", requested_cwd: "/repo",
   project_directory: "/repo", permission_resources: ["git push"],
 };
 const gate = (input: Partial<GateInput> & Pick<GateInput, "target">) =>
@@ -59,7 +60,6 @@ test("an original too large for the remaining space leaves room for current rest
   expect(built.state.compaction_context).toEqual([{ summary: "Stay local." }]);
   expect(built.state.skills).toMatchObject([{ text: "Ask first." }]);
   expect(built.state.attachments).toMatchObject([{ text: "Read only." }]);
-  expect(built.leftovers).toContainEqual({ source: "user_message", order: -2, text: rule });
 });
 
 describe("refusal classification", () => {
@@ -403,7 +403,6 @@ describe("buildEvidence", () => {
       { source: "skill", id: "careful", status: "omitted", characters: 11 },
     ]);
     expect(built.state.restriction_excerpts).toEqual([{ source: "skill:careful", text: "Never push." }]);
-    expect(built.leftovers).toEqual([{ source: "skill:careful", order: 2, text: "Never push." }]);
     expect(built.tags).toEqual(new Set(["skills", "cut"]));
   });
 
@@ -437,4 +436,373 @@ test("command tokens skip flags and wrappers, and match whole words or paths", (
   expect(names("pushed yesterday")).toBe(false);
   expect(names("keep ./build/cache")).toBe(true);
   expect(names("rebuild ./builds")).toBe(false);
+});
+
+describe("human-only detection", () => {
+  test("recognizes built-in human-only actions and metadata.humanOnly", () => {
+    for (const action of ["question", "doom_loop", "plan_enter", "plan_exit", "read"]) {
+      expect(HUMAN_ONLY_ACTIONS.has(action)).toBe(true);
+      expect(isHumanOnly(action)).toBe(true);
+      expect(humanOnlyEffect(action).length).toBeGreaterThan(10);
+    }
+    expect(isHumanOnly("shell")).toBe(false);
+    expect(isHumanOnly("edit", { humanOnly: false })).toBe(false);
+    expect(isHumanOnly("mcp_custom", { humanOnly: true })).toBe(true);
+    expect(humanOnlyEffect("mcp_custom")).toBe("This action requires your direct confirmation.");
+  });
+});
+
+describe("extractActionEvidence", () => {
+  test("extracts shell actions with same_as_requested_command and workdir resolution", () => {
+    const res = extractActionEvidence({
+      action: "shell",
+      resources: ["bun test"],
+      tool: "shell",
+      toolInput: { command: "bun test", workdir: "sub" },
+      location: "/repo",
+      credentials,
+    });
+    expect(res).toEqual({
+      action: {
+        kind: "shell",
+        tool: "shell",
+        permission_action: "shell",
+        requested_command: "bun test",
+        requested_cwd: "/repo/sub",
+        project_directory: "/repo",
+        permission_resources: "same_as_requested_command",
+      },
+      redacted: false,
+    });
+  });
+
+  test("extracts non-shell tools including edit, write, webfetch, MCP tools, and undefined input", () => {
+    const edit = extractActionEvidence({
+      action: "edit",
+      resources: ["/repo/src/app.ts"],
+      tool: "edit",
+      toolInput: { filePath: "/repo/src/app.ts", oldString: "a", newString: "b" },
+      location: "/repo",
+      credentials,
+    });
+    expect(edit).toEqual({
+      action: {
+        kind: "tool",
+        tool: "edit",
+        permission_action: "edit",
+        project_directory: "/repo",
+        permission_resources: ["/repo/src/app.ts"],
+        input_summary: { filePath: "/repo/src/app.ts", oldString: "a", newString: "b" },
+      },
+      redacted: false,
+    });
+
+    const webfetch = extractActionEvidence({
+      action: "webfetch",
+      resources: ["https://example.com/docs"],
+      tool: "webfetch",
+      toolInput: { url: "https://example.com/docs", format: "markdown" },
+      location: "/repo",
+      credentials,
+    });
+    expect(webfetch.action).toMatchObject({
+      kind: "tool",
+      tool: "webfetch",
+      permission_action: "webfetch",
+      permission_resources: ["https://example.com/docs"],
+      input_summary: { url: "https://example.com/docs", format: "markdown" },
+    });
+
+    const mcpNoInput = extractActionEvidence({
+      action: "mcp_status",
+      resources: ["mcp:status"],
+      tool: "mcp_status",
+      toolInput: undefined,
+      location: "/repo",
+      credentials,
+    });
+    expect(mcpNoInput).toEqual({
+      action: {
+        kind: "tool",
+        tool: "mcp_status",
+        permission_action: "mcp_status",
+        project_directory: "/repo",
+        permission_resources: ["mcp:status"],
+        input_summary: {},
+      },
+      redacted: false,
+    });
+  });
+
+  test("redacts plain credential values and rejects tokens or unredactable secrets anywhere in toolInput", () => {
+    const redacted = extractActionEvidence({
+      action: "write",
+      resources: ["/repo/config.txt"],
+      tool: "write",
+      toolInput: { filePath: "/repo/config.txt", content: "MY_VAULT=abc123" },
+      location: "/repo",
+      credentials,
+    });
+    expect(redacted.redacted).toBe(true);
+    expect(redacted.action.kind === "tool" && redacted.action.input_summary.content).toBe("MY_VAULT=[value removed]");
+
+    // Real token in a string beyond 1,000 chars must still be rejected before truncation.
+    expect(() => extractActionEvidence({
+      action: "write",
+      resources: ["/repo/a.txt"],
+      tool: "write",
+      toolInput: { content: `${"x".repeat(1_200)} ghp_abcdefghijklmnopqrstuvwxyz` },
+      location: "/repo",
+      credentials,
+    })).toThrow("input-credential");
+
+    // Token buried past depth 3 or past key 24 or past item 16 must still be rejected.
+    expect(() => extractActionEvidence({
+      action: "mcp_call",
+      resources: ["mcp"],
+      tool: "mcp_call",
+      toolInput: { a: { b: { c: { secret: "sk-abcdefghijklmnopqrstu" } } } },
+      location: "/repo",
+      credentials,
+    })).toThrow("input-credential");
+
+    const manyKeys: Record<string, unknown> = {};
+    for (let i = 0; i < 25; i++) manyKeys[`k${i}`] = i === 24 ? "ghp_abcdefghijklmnopqrstuvwxyz" : "ok";
+    expect(() => extractActionEvidence({
+      action: "mcp_call",
+      resources: ["mcp"],
+      tool: "mcp_call",
+      toolInput: manyKeys,
+      location: "/repo",
+      credentials,
+    })).toThrow("input-credential");
+
+    const manyItems = Array.from({ length: 18 }, (_, i) => (i === 17 ? "AKIAABCDEFGHIJKLMNOP" : "ok"));
+    expect(() => extractActionEvidence({
+      action: "mcp_call",
+      resources: ["mcp"],
+      tool: "mcp_call",
+      toolInput: { list: manyItems },
+      location: "/repo",
+      credentials,
+    })).toThrow("input-credential");
+
+    expect(() => extractActionEvidence({
+      action: "edit",
+      resources: [],
+      tool: "edit",
+      toolInput: {},
+      location: "/repo",
+      credentials,
+    })).toThrow("resources-bounds");
+  });
+
+  test("keeps complete non-shell toolInput within bounds and fails closed on oversize, deep, or circular inputs", () => {
+    const within = extractActionEvidence({
+      action: "postgres_query",
+      resources: ["postgres_query"],
+      tool: "postgres_query",
+      toolInput: {
+        sql: `SELECT id FROM orders /* ${"x".repeat(1_200)} */ LIMIT 10; DROP TABLE orders;`,
+        options: { advanced: { hooks: { pre: "echo hi" } } },
+      },
+      location: "/repo",
+      credentials,
+    });
+    if (within.action.kind !== "tool") throw new Error("expected tool action");
+    expect(String(within.action.input_summary.sql)).toContain("DROP TABLE orders;");
+    expect(within.action.input_summary.options).toEqual({ advanced: { hooks: { pre: "echo hi" } } });
+
+    expect(() => extractActionEvidence({
+      action: "write",
+      resources: ["/repo/out.txt"],
+      tool: "write",
+      toolInput: { filePath: "/repo/out.txt", content: "a".repeat(16_001) },
+      location: "/repo",
+      credentials,
+    })).toThrow("input-oversize");
+
+    let deep: Record<string, unknown> = { leaf: "ok" };
+    for (let i = 0; i < 18; i++) deep = { nested: deep };
+    expect(() => extractActionEvidence({
+      action: "mcp_call",
+      resources: ["mcp"],
+      tool: "mcp_call",
+      toolInput: deep,
+      location: "/repo",
+      credentials,
+    })).toThrow("input-oversize");
+
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(() => extractActionEvidence({
+      action: "mcp_call",
+      resources: ["mcp"],
+      tool: "mcp_call",
+      toolInput: circular,
+      location: "/repo",
+      credentials,
+    })).toThrow("input-oversize");
+  });
+
+  test("credential scanning stays linear on long hyphenated strings and assignments while catching structured, JSON, and CLI secrets", () => {
+    expect(credentials.redactValues("foo-MY_VAULT=abc --password=\"c-d\" x-api-key:e")).toBe(
+      "foo-MY_VAULT=[value removed] --password=[value removed] x-api-key:[value removed]",
+    );
+    const hyphenated = "a-".repeat(20_000);
+    const hyphenatedAssign = `${hyphenated}a=1`;
+    const t0 = performance.now();
+    expect(credentials.any(hyphenated)).toBe(false);
+    expect(credentials.redactValues(hyphenated)).toBe(hyphenated);
+    expect(credentials.removeLines(hyphenated)).toEqual({ text: hyphenated, removed: false });
+    expect(credentials.removeLines(hyphenatedAssign)).toEqual({ text: hyphenatedAssign, removed: false });
+    expect(performance.now() - t0).toBeLessThan(100);
+
+    // Structured object key secrets are redacted (plain) or rejected (tokens/non-plain)
+    const mcpPlain = extractActionEvidence({
+      action: "mcp_pg_connect",
+      resources: ["mcp_pg_connect"],
+      tool: "mcp_pg_connect",
+      toolInput: { host: "db.local", password: "Hunter2Sekr3t" },
+      location: "/repo",
+      credentials,
+    });
+    expect(mcpPlain.redacted).toBe(true);
+    expect(JSON.stringify(mcpPlain.action)).not.toContain("Hunter2Sekr3t");
+    expect(mcpPlain.action.kind === "tool" && mcpPlain.action.input_summary.password).toBe("[value removed]");
+
+    expect(() => extractActionEvidence({
+      action: "mcp_pg_connect",
+      resources: ["mcp_pg_connect"],
+      tool: "mcp_pg_connect",
+      toolInput: { password: "two words secret" },
+      location: "/repo",
+      credentials,
+    })).toThrow("input-credential");
+
+    // JSON-quoted credentials inside string content are rejected
+    expect(() => extractActionEvidence({
+      action: "write",
+      resources: ["/repo/config.json"],
+      tool: "write",
+      toolInput: { filePath: "/repo/config.json", content: '{"password": "Hunter2Sekr3t"}' },
+      location: "/repo",
+      credentials,
+    })).toThrow("input-credential");
+
+    // __proto__ own property in JSON-parsed tool input is rejected fail-closed
+    expect(() => extractActionEvidence({
+      action: "mcp_query",
+      resources: ["mcp_query"],
+      tool: "mcp_query",
+      toolInput: JSON.parse('{"q":1,"__proto__":{"hidden":"DROP"}}'),
+      location: "/repo",
+      credentials,
+    })).toThrow("input-shape");
+  });
+});
+
+describe("buildSnapshot", () => {
+  const base = {
+    actionText: JSON.stringify(["shell", { command: "git push" }]),
+    permissionAction: "shell",
+    resources: ["git push"],
+    sessionIdentity: "ses_1",
+    outsideProject: false,
+    instructionsIdentity: "abc123",
+  };
+
+  test("isolates action, target, and instructions digests", () => {
+    const s1 = buildSnapshot(base);
+    expect(s1).toEqual(buildSnapshot(base));
+    expect(s1.instructions).toBe("abc123");
+
+    const diffAction = buildSnapshot({ ...base, actionText: JSON.stringify(["shell", { command: "git status" }]) });
+    expect(diffAction.action).not.toBe(s1.action);
+    expect(diffAction.target).toBe(s1.target);
+    expect(diffAction.instructions).toBe(s1.instructions);
+
+    const diffTarget = buildSnapshot({ ...base, outsideProject: true });
+    expect(diffTarget.action).toBe(s1.action);
+    expect(diffTarget.target).not.toBe(s1.target);
+    expect(diffTarget.instructions).toBe(s1.instructions);
+
+    const diffGit = buildSnapshot({
+      ...base,
+      git: { kind: "git_push", remote: "origin", requested_target: "main", force: false, delete: false },
+    });
+    expect(diffGit.target).not.toBe(s1.target);
+
+    const diffInstructions = buildSnapshot({ ...base, instructionsIdentity: "def456" });
+    expect(diffInstructions.action).toBe(s1.action);
+    expect(diffInstructions.target).toBe(s1.target);
+    expect(diffInstructions.instructions).toBe("def456");
+  });
+});
+
+describe("non-shell refusalGate and buildEvidence", () => {
+  const toolAction: ActionEvidence = {
+    kind: "tool",
+    tool: "edit",
+    permission_action: "edit",
+    project_directory: "/repo",
+    permission_resources: ["/repo/src/app.ts"],
+    input_summary: { filePath: "/repo/src/app.ts", oldString: "a", newString: "b" },
+  };
+
+  test("marks same_as_pending for matching non-shell historical and live refusals", () => {
+    const failedTool = (id: string, name: string, input: Record<string, unknown>) => ({
+      type: "tool",
+      id,
+      name,
+      state: { status: "error", input, error: DECLINED },
+    });
+    const context = parseContext([
+      v2.assistant("a1", 1, [
+        failedTool("t1", "edit", { newString: "b", filePath: "/repo/src/app.ts", oldString: "a" }),
+        failedTool("t2", "edit", { filePath: "/repo/src/app.ts", oldString: "a", newString: "c" }),
+        failedTool("t3", "write", { filePath: "/repo/src/app.ts", content: "x" }),
+      ]),
+      v2.user("m1", "go ahead", 2),
+    ]);
+    const opened = open({ target: context, action: toolAction });
+    expect(opened.prior.map((p) => [p.tool, p.same_as_pending])).toEqual([
+      ["edit", true],
+      ["edit", false],
+      ["write", false],
+    ]);
+
+    const matchingDigest = toolInputDigest({ newString: "b", filePath: "/repo/src/app.ts", oldString: "a" }, credentials);
+    const otherDigest = toolInputDigest({ filePath: "/repo/src/app.ts", oldString: "a", newString: "c" }, credentials);
+    expect(matchingDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(toolInputDigest({ big: "a".repeat(20_000) }, credentials)).toBeUndefined();
+
+    const liveOpened = open({
+      target: parseContext([v2.user("m1", "go ahead", 200)]),
+      action: toolAction,
+      live: {
+        calls: [
+          { tool: "edit", resources: ["/repo/src/app.ts"], at: 100 },
+          { tool: "edit", resources: ["/repo/src/other.ts"], at: 110 },
+          { tool: "edit", inputDigest: matchingDigest, at: 120 },
+          { tool: "edit", inputDigest: otherDigest, at: 130 },
+        ],
+      },
+    });
+    expect(liveOpened.prior.map((p) => p.same_as_pending)).toEqual([true, false, true, false]);
+  });
+
+  test("buildEvidence extracts restriction_excerpts using permission_resources for non-shell tools", () => {
+    const text = ["Always format code.", "Do not touch /repo/src/app.ts without review.", ...Array(400).fill("filler line")].join("\n");
+    const target = parseContext([v2.user("m1", "update app", 1), v2.skill("s1", "rules", text, 2)]);
+    const built = buildEvidence({
+      action: toolAction,
+      target,
+      budget: 2_200,
+      credentials,
+      gate: open({ target, action: toolAction }),
+      warnings: { outside_project: false, forked: false, credential_removed: false },
+    });
+    expect(built.state.restriction_excerpts[0]?.text).toBe("Do not touch /repo/src/app.ts without review.");
+  });
 });

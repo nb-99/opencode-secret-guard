@@ -1,14 +1,12 @@
 /**
- * The permission reviewer's JSONL logs: one JSON object per line, appended to
- * a fixed per-user file. Only the reviewer writes them, only while review is
+ * The permission reviewer's JSONL log: one JSON object per line, appended to
+ * a fixed per-user file. Only the reviewer writes it, only while review is
  * enabled, and a failure to write never reaches a decision.
  *
- * Decision-log records carry codes, identifiers and numeric scores only, never a command,
+ * Decision-log records carry codes, identifiers and counts only, never a command,
  * resource, path, message text, credential, host error text or response body.
- * Payload-log records, written only with the opt-in `logPayloads`, do contain
- * delivered user messages as well as request and response bodies. The
- * files are observability, not policy: anything running as the user can write
- * to them.
+ * The file is observability, not policy: anything running as the user can write
+ * to it.
  *
  * Every record opens the file anew without following a symlink or blocking on
  * a FIFO, checks it is a private regular file of this user, and appends one
@@ -21,17 +19,9 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ReviewScores } from "./review-status.ts";
 
 export const MAX_LOG_BYTES = 1024 * 1024;
 const MAX_RECORD_BYTES = 4096;
-
-/**
- * The opt-in payload log (`logPayloads`) holds request and response bodies,
- * so its records are larger: a request of up to 360 kB or a 64 kB response,
- * JSON-escaped. Unlike the decision log it contains commands and the user's messages.
- */
-export const PAYLOAD_LOG_LIMITS = { maxRecordBytes: 512 * 1024, maxLogBytes: 8 * 1024 * 1024 } as const;
 
 function stateDirectory(): string {
   // XDG ignores a relative value, which would otherwise land in the working directory.
@@ -41,11 +31,10 @@ function stateDirectory(): string {
 }
 
 export const reviewLogPath = (): string => path.join(stateDirectory(), "permission-review.jsonl");
-export const payloadLogPath = (): string => path.join(stateDirectory(), "permission-review-payloads.jsonl");
 
 /** Fixed codes, numbers and identifiers only in the decision log; see above. */
 export type ReviewRecordValue =
-  | string | number | boolean | null | ReviewScores | readonly string[]
+  | string | number | boolean | null | readonly string[]
   | { readonly [key: string]: string | number | boolean | null };
 export type ReviewRecord = Record<string, ReviewRecordValue>;
 export type ReviewLogWriter = (record: ReviewRecord) => void;
