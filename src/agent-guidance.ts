@@ -98,7 +98,8 @@ function bubblewrapSection(config: GuardConfig, wslDrives: readonly string[]): s
     "- `sudo` fails, and `ps` and `pgrep` see only the command's own processes. Ask the user for host process information.",
   );
 
-  const socketGroups = ["rex", "docker"].filter((name) => name in config.relaxationGroups);
+  const allBinaries = new Set(Object.values(config.relaxationGroups).flatMap((group) => group.binaries));
+  const socketGroups = ["rex", "docker"].filter((binary) => allBinaries.has(binary));
   if (socketGroups.length > 0) {
     const names = socketGroups.map((name) => `\`${name}\``).join(" and ");
     const errors: string[] = [];
