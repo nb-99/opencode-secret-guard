@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { shellWords } from "./command-policy.ts";
 import { findRepoRoot } from "./gitignore.ts";
-import { loadConfig, repositoryPolicyDirectory } from "./policy.ts";
+import { loadConfig, loadPolicyCliConfig, repositoryPolicyDirectory } from "./policy.ts";
 import { policyFileStats, readRules, repositoryPolicyPath } from "./repository-policy.ts";
 
 function main(args: string[]) {
@@ -10,7 +10,7 @@ function main(args: string[]) {
   if (args.length !== 1 || (command !== "policy-path" && command !== "policy-edit")) {
     throw new Error("usage: secret-guard policy-path | policy-edit");
   }
-  const config = loadConfig();
+  const config = command === "policy-path" ? loadPolicyCliConfig() : loadConfig();
   if (config.mode !== "shell+files") throw new Error("repository policies require shell+files mode");
   const root = findRepoRoot(process.cwd());
   const file = root && repositoryPolicyPath(config.tools.git, root, { requireIdentity: true });

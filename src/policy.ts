@@ -554,12 +554,33 @@ function validEndpointURL(text: string): boolean {
   return url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname);
 }
 
-export function validateConfig(
-  raw: unknown,
-  source: string,
-  home: string,
-  temporary = os.tmpdir(),
-): GuardConfig {
+export interface PolicyCliConfig {
+  readonly mode: GuardMode;
+  readonly tools: GuardTools;
+}
+
+function readPolicyJson(source: string): unknown {
+  let text: string;
+  try {
+    text = fs.readFileSync(source, "utf8");
+  } catch {
+    throw new Error(
+      `secret-guard: cannot read the policy at ${source}. Install one there or set ${CONFIG_ENVIRONMENT}.`,
+    );
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw configError(source, `invalid JSON: ${message}`);
+  }
+}
+
+function requirePolicyRecord(raw: unknown, source: string): {
+  record: Record<string, unknown>;
+  configVersion: number;
+  mode: GuardMode;
+} {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw configError(source, "policy must be a JSON object");
   }
@@ -575,14 +596,6 @@ export function validateConfig(
     );
   }
 
-  if (
-    typeof record.cacheTtlMs !== "number" ||
-    !Number.isFinite(record.cacheTtlMs) ||
-    record.cacheTtlMs < 0
-  ) {
-    throw configError(source, '"cacheTtlMs" must be a non-negative finite number');
-  }
-
   // Defaulting to the strong mode means an older policy that predates this
   // field keeps its full boundary rather than silently weakening.
   const mode = record.mode === undefined ? "shell+files" : record.mode;
@@ -593,6 +606,25 @@ export function validateConfig(
     );
   }
 
+  return { record, configVersion: record.configVersion, mode: mode as GuardMode };
+}
+
+export function validateConfig(
+  raw: unknown,
+  source: string,
+  home: string,
+  temporary = os.tmpdir(),
+): GuardConfig {
+  const { record, configVersion, mode } = requirePolicyRecord(raw, source);
+
+  if (
+    typeof record.cacheTtlMs !== "number" ||
+    !Number.isFinite(record.cacheTtlMs) ||
+    record.cacheTtlMs < 0
+  ) {
+    throw configError(source, '"cacheTtlMs" must be a non-negative finite number');
+  }
+
   let cleanupRoot: string | null = null;
   if (record.cleanupRoot != null) {
     if (typeof record.cleanupRoot !== "string" || !record.cleanupRoot.trim() || /[\0\r\n]/.test(record.cleanupRoot)) {
@@ -601,7 +633,7 @@ export function validateConfig(
     cleanupRoot = expandTemporary(expandHome(record.cleanupRoot, home), temporary);
   }
   if (cleanupRoot !== null) {
-    if (record.configVersion < 2) {
+    if (configVersion < 2) {
       throw configError(source, '"cleanupRoot" requires configVersion 2 or later');
     }
     if (!path.isAbsolute(cleanupRoot) || path.resolve(cleanupRoot) === path.parse(cleanupRoot).root) {
@@ -612,8 +644,8 @@ export function validateConfig(
     }
   }
 
-  const permissionReview = requirePermissionReview(record.permissionReview, record.configVersion, source, home);
-  const relaxationGroups = requireRelaxationGroups(record.relaxationGroups, source, record.configVersion);
+  const permissionReview = requirePermissionReview(record.permissionReview, configVersion, source, home);
+  const relaxationGroups = requireRelaxationGroups(record.relaxationGroups, source, configVersion);
   const denyRoots = requireRoots(record.denyRoots, "denyRoots", source, home);
   const exemptRoots = requireRoots(record.exemptRoots, "exemptRoots", source, home);
   const writeProtectedRoots = record.writeProtectedRoots === undefined
@@ -621,11 +653,11 @@ export function validateConfig(
     : requireRoots(record.writeProtectedRoots, "writeProtectedRoots", source, home);
   // An older guard would not know the field. Its version gate refuses the
   // policy instead, but only if the policy declares the version that added it.
-  if (writeProtectedRoots.length > 0 && record.configVersion < 4) {
+  if (writeProtectedRoots.length > 0 && configVersion < 4) {
     throw configError(source, '"writeProtectedRoots" requires configVersion 4 or later');
   }
   const scanExcludedRoots = requireRoots(record.scanExcludedRoots ?? DEFAULT_SCAN_EXCLUDED_ROOTS, "scanExcludedRoots", source, home);
-  if (Array.isArray(record.scanExcludedRoots) && record.scanExcludedRoots.length > 0 && record.configVersion < 9) {
+  if (Array.isArray(record.scanExcludedRoots) && record.scanExcludedRoots.length > 0 && configVersion < 9) {
     throw configError(source, '"scanExcludedRoots" requires configVersion 9 or later');
   }
   const artifactAllowlist = requireStringArray(record.artifactAllowlist, "artifactAllowlist", source);
@@ -633,7 +665,7 @@ export function validateConfig(
     throw configError(source, '"trackedSourceFiles" belongs in a repository-relative policy. Use secret-guard policy-edit.');
   }
   const relativeArtifacts = artifactAllowlist.filter((name) => name.includes("/"));
-  if (relativeArtifacts.length && record.configVersion < 11) {
+  if (relativeArtifacts.length && configVersion < 11) {
     throw configError(source, "repository-relative artifacts require configVersion 11 or later");
   }
   for (const entry of relativeArtifacts) {
@@ -683,24 +715,20 @@ export function validateConfig(
 }
 
 export function loadConfig(source = configPath(), home = os.homedir()): GuardConfig {
-  let text: string;
-  try {
-    text = fs.readFileSync(source, "utf8");
-  } catch {
-    throw new Error(
-      `secret-guard: cannot read the policy at ${source}. Install one there or set ${CONFIG_ENVIRONMENT}.`,
-    );
-  }
+  return validateConfig(readPolicyJson(source), source, home);
+}
 
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw configError(source, `invalid JSON: ${message}`);
-  }
-
-  return validateConfig(raw, source, home);
+/**
+ * Loads only the fields `secret-guard policy-path` needs without pinning
+ * `exemptRoots` on disk, so it works inside an active shell sandbox where
+ * `denyRoots` cannot be scanned.
+ */
+export function loadPolicyCliConfig(source = configPath()): PolicyCliConfig {
+  const { record, mode } = requirePolicyRecord(readPolicyJson(source), source);
+  return {
+    mode,
+    tools: requireTools(record.tools, source),
+  };
 }
 
 /** Valid JavaScript syntax need not fit the bounded filesystem-alias grammar. */

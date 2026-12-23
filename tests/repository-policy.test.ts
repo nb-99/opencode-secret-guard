@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { checkToolCall } from "../src/guard.ts";
 import * as gitignore from "../src/gitignore.ts";
 import * as lookup from "../src/lookup.ts";
-import { loadConfig, repositoryPolicyDirectory } from "../src/policy.ts";
+import { configPath, loadConfig, loadPolicyCliConfig, repositoryPolicyDirectory } from "../src/policy.ts";
 import { classifyPath, classifyPaths } from "../src/predicate.ts";
 import { repositoryPolicies, repositoryPolicyPath } from "../src/repository-policy.ts";
 import { profilePath } from "../src/sandbox-exec.ts";
@@ -250,4 +250,58 @@ test("reject invalid grants as a unit and recover after saving a valid file", ()
   fs.unlinkSync(file);
   fs.linkSync(foreign, file);
   expect(() => classifyPath(target, config)).toThrow("without links");
+});
+
+test("loadPolicyCliConfig reads mode and tools without scanning unreadable denyRoots", () => {
+  const blocked = path.join(parent, "blocked-vault");
+  const exempt = path.join(blocked, "agent-memory");
+  fs.mkdirSync(exempt, { recursive: true });
+  const policyFile = path.join(parent, "cli-policy.json");
+  const raw = JSON.parse(fs.readFileSync(configPath(), "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(
+    policyFile,
+    JSON.stringify({ ...raw, denyRoots: [blocked], exemptRoots: [exempt] }),
+  );
+
+  // Simulate macOS APFS case-insensitive ancestor lookup with a sandbox-denied parent.
+  mode = "insensitive";
+  if (process.getuid?.() !== 0) {
+    fs.chmodSync(blocked, 0o000);
+    try {
+      expect(() => loadConfig(policyFile, parent)).toThrow(/EACCES|EPERM/);
+      const loaded = loadPolicyCliConfig(policyFile);
+      expect(loaded.mode).toBe("shell+files");
+      expect(loaded.tools.git).toBe(config.tools.git);
+      if (fs.existsSync(path.resolve(import.meta.dir, "../bin/path-lookup"))) {
+        const cli = path.resolve(import.meta.dir, "../src/policy-cli.ts");
+        const run = Bun.spawnSync([process.execPath, cli, "policy-path"], {
+          cwd: repo,
+          env: { ...process.env, OPENCODE_SECRET_GUARD_CONFIG: policyFile },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(run.exitCode).toBe(0);
+        const printed = new TextDecoder().decode(run.stdout).trim();
+        expect(path.dirname(printed)).toBe(repositoryPolicyDirectory());
+        expect(path.basename(printed)).toMatch(/^a_clone-[0-9a-f]{24}\.json$/);
+      }
+    } finally {
+      fs.chmodSync(blocked, 0o755);
+    }
+  } else {
+    const loaded = loadPolicyCliConfig(policyFile);
+    expect(loaded.mode).toBe("shell+files");
+    expect(loaded.tools.git).toBe(config.tools.git);
+  }
+
+  for (const invalid of [
+    "{",
+    "[]",
+    JSON.stringify({ ...raw, configVersion: 999 }),
+    JSON.stringify({ ...raw, mode: "invalid" }),
+    JSON.stringify({ ...raw, tools: { git: "git" } }),
+  ]) {
+    fs.writeFileSync(policyFile, invalid);
+    expect(() => loadPolicyCliConfig(policyFile)).toThrow();
+  }
 });
