@@ -68,6 +68,7 @@ export interface JudgeChannel {
 
 export interface JudgeBackend {
   readonly model: string;
+  readonly deadlineMs: number;
   readonly maxRequestBytes: number;
   requestBytes(request: JudgeRequest): number;
   prepare(signal: AbortSignal): Promise<JudgeChannel>;
@@ -222,7 +223,10 @@ const scrubber = (key: string) => (text: string) =>
   [key, JSON.stringify(key).slice(1, -1)].reduce((out, form) => out.split(form).join("[redacted]"), text);
 
 /** At most MAX_RESPONSE_BYTES of the body; `omitted` says why the rest is missing. */
-async function readBounded(response: ReviewResponseLike): Promise<{ text: string; omitted?: "declared-oversize" | "oversize" }> {
+async function readBounded(
+  response: ReviewResponseLike,
+  signal: AbortSignal,
+): Promise<{ text: string; omitted?: "declared-oversize" | "oversize" }> {
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
     response.body?.cancel().catch(() => {});
@@ -230,20 +234,32 @@ async function readBounded(response: ReviewResponseLike): Promise<{ text: string
   }
   if (!response.body) return { text: "" };
   const reader = response.body.getReader();
+  const cancel = () => {
+    reader.cancel().catch(() => {});
+  };
+  if (signal.aborted) {
+    cancel();
+    return { text: "" };
+  }
+  signal.addEventListener("abort", cancel, { once: true });
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done || !value) break;
-    if (size + value.byteLength > MAX_RESPONSE_BYTES) {
-      // Not awaited: cancellation must not extend the deadline.
-      reader.cancel().catch(() => {});
-      return { text: "", omitted: "oversize" };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      if (size + value.byteLength > MAX_RESPONSE_BYTES) {
+        // Not awaited: cancellation must not extend the deadline.
+        cancel();
+        return { text: "", omitted: "oversize" };
+      }
+      size += value.byteLength;
+      chunks.push(value);
     }
-    size += value.byteLength;
-    chunks.push(value);
+    return { text: new TextDecoder().decode(Buffer.concat(chunks)) };
+  } finally {
+    signal.removeEventListener("abort", cancel);
   }
-  return { text: new TextDecoder().decode(Buffer.concat(chunks)) };
 }
 
 const tokenCount = (value: unknown) => (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : undefined);
@@ -323,6 +339,7 @@ function opencodeBackend(settings: OpencodeReviewSettings, host: JudgeHost): Jud
   const limit = settings.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
   return {
     model: settings.model,
+    deadlineMs: settings.deadlineMs,
     maxRequestBytes: limit,
     requestBytes: (request) => bytes(JSON.stringify({ model, prompt: judgePrompt(request) })),
     async prepare() {
@@ -398,7 +415,7 @@ async function exchange(
   }
   let read: Awaited<ReturnType<typeof readBounded>>;
   try {
-    read = await within(readBounded(response), signal);
+    read = await within(readBounded(response, signal), signal);
   } catch (error) {
     throw error instanceof Ineligible ? error : new Ineligible("response-json");
   }
@@ -412,6 +429,7 @@ function endpointBackend(settings: EndpointReviewSettings, host: JudgeHost): Jud
   const limit = settings.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
   return {
     model: settings.model,
+    deadlineMs: settings.deadlineMs,
     maxRequestBytes: limit,
     requestBytes: (request) => bytes(JSON.stringify(chatRequest(settings.model, request))),
     async prepare(signal) {

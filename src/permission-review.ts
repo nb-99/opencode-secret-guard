@@ -65,7 +65,6 @@ import { inspectScratchRoot, inScratch, sameScratchRoot } from "./scratch-paths.
 export type { ReviewFetch } from "./review-judge.ts";
 export type { SecretNames } from "./review-evidence.ts";
 
-const REVIEW_DEADLINE_MS = 10_000;
 const MAX_CONCURRENT_REVIEWS = 4;
 const PENDING_TTL_MS = 15 * 60_000;
 const MAX_PENDING_CALLS = 512;
@@ -127,11 +126,6 @@ export interface ReviewContext {
   readonly generate?: {
     text?(input: unknown): Promise<unknown>;
   };
-  readonly experimental?: {
-    readonly generate?: {
-      text?(input: unknown): Promise<unknown>;
-    };
-  };
   readonly app?: { readonly version?: unknown };
 }
 
@@ -139,7 +133,6 @@ export type ReviewCleanup = () => void;
 
 export interface ReviewDependencies {
   fetch: ReviewFetch;
-  deadlineMs: number;
   now: () => number;
   log: (line: string) => void;
   record: ReviewLogWriter;
@@ -150,7 +143,6 @@ const defaultDependencies = (): ReviewDependencies => {
   const logPath = reviewLogPath();
   return {
     fetch: (globalThis as unknown as { fetch: ReviewFetch }).fetch,
-    deadlineMs: REVIEW_DEADLINE_MS,
     now: Date.now,
     log: (line) => process.stderr.write(`secret-guard: permission review: ${line}\n`),
     record: fileReviewLog(logPath),
@@ -169,8 +161,10 @@ const inside = (root: string, target: string) => {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 };
 
+const MAX_SHELL_INPUT_BYTES = MAX_COMMAND_CHARS + 4_096;
+
 function inputFingerprint(input: unknown): string | undefined {
-  if (!isRecord(input)) return undefined;
+  if (!isRecord(input) || !withinToolInputBound(input, MAX_SHELL_INPUT_BYTES)) return undefined;
   try {
     return createHash("sha256").update(canonicalJson(input)).digest("hex");
   } catch {
@@ -239,7 +233,11 @@ function snapshot(event: ToolCallBefore): { tool: string; input: unknown; text: 
   const tool = event.tool;
   const input = event.input;
   if (typeof tool !== "string") throw new Ineligible("call-shape");
-  if (tool.toLowerCase() !== "shell" && input !== undefined && !withinToolInputBound(input)) {
+  const isShell = tool.toLowerCase() === "shell";
+  if (input !== undefined && !withinToolInputBound(input, isShell ? MAX_SHELL_INPUT_BYTES : undefined)) {
+    if (isShell && isRecord(input) && typeof input.command === "string" && input.command.length > MAX_COMMAND_CHARS) {
+      throw new Ineligible("command-oversize");
+    }
     throw new Ineligible("input-oversize");
   }
   const text = snapshotText(event);
@@ -419,12 +417,11 @@ export async function setupPermissionReview(
     return undefined;
   }
 
-  const textHost = ctx.generate?.text ? ctx.generate : ctx.experimental?.generate;
   const backend = createJudgeBackend(settings, {
     fetch: dependencies.fetch,
-    text: textHost?.text ? (input) => textHost.text!(input) : undefined,
+    text: ctx.generate?.text ? (input) => ctx.generate!.text!(input) : undefined,
   });
-  const deadlineMs = settings.endpoint?.deadlineMs ?? settings.opencode?.deadlineMs ?? dependencies.deadlineMs;
+  const { deadlineMs } = backend;
   const credentials = credentialCheck(secrets);
   const history = createReviewHistory(sessions, location, credentials);
 
@@ -727,15 +724,19 @@ export async function setupPermissionReview(
         let requestSize = backend.requestBytes({ state: evidence.state });
         let prevRequestSize = requestSize;
         let step = 0;
-        for (let attempt = 1; attempt < FIT_ATTEMPTS && requestSize > backend.maxRequestBytes; attempt++) {
+        for (
+          let attempt = 1;
+          attempt < FIT_ATTEMPTS && !evidence.incompleteHistory && requestSize > backend.maxRequestBytes;
+          attempt++
+        ) {
           const over = requestSize - backend.maxRequestBytes + 1_024;
           step = attempt > 1 && requestSize >= prevRequestSize ? Math.max(over, step * 2) : over;
           prevRequestSize = requestSize;
-          budget -= step;
+          const stateBytes = Buffer.byteLength(JSON.stringify(evidence.state));
+          budget = Math.min(budget, stateBytes) - step;
           evidence = build(contexts, gate, budget);
           requestSize = backend.requestBytes({ state: evidence.state });
         }
-        if (requestSize > backend.maxRequestBytes) throw new Ineligible("request-oversize");
         contextWarnings = evidence.state.context_warnings;
         info.tags = evidence.tags;
         if (contexts.policyDenial) evidence.tags.add("policy-denial");
@@ -747,6 +748,7 @@ export async function setupPermissionReview(
               priorRefusal: false,
               userRestricted: false,
               promptInjection: false,
+              outsideUnresolved: false,
               evidence: "unclear",
               effect: UNVERIFIED_EFFECT,
               risk: "unknown",
@@ -756,6 +758,7 @@ export async function setupPermissionReview(
             contextWarnings,
           };
         }
+        if (requestSize > backend.maxRequestBytes) throw new Ineligible("request-oversize");
         const request: JudgeRequest = { state: evidence.state };
         if (signal.aborted) throw new Ineligible("deadline");
 
@@ -784,6 +787,7 @@ export async function setupPermissionReview(
             priorRefusal: false,
             userRestricted: false,
             promptInjection: false,
+            outsideUnresolved: false,
             evidence: "stale",
             effect: UNVERIFIED_EFFECT,
             risk: assessment.risk,
@@ -816,8 +820,6 @@ export async function setupPermissionReview(
         const freshFacts = facts.outsideProject || facts.git || facts.scratchDirectory ? await collect(contexts) : facts;
         const scratchLost = !facts.outsideProject && directories.length > 0 && externalTargets(currentScratch()).length > 0;
         const targetChanged =
-          freshFacts.scratchDirectory !== facts.scratchDirectory ||
-          freshFacts.outsideProject !== facts.outsideProject ||
           JSON.stringify(freshFacts) !== JSON.stringify(facts) ||
           Boolean(
             facts.git &&
@@ -1063,7 +1065,14 @@ export async function setupPermissionReview(
       const reviewID = randomUUID();
       const action = safeAction(evaluation.action);
 
-      if (isHumanOnly(evaluation.action, evaluation.metadata)) {
+      const pendingForExternal =
+        evaluation.action === "external_directory" && evaluation.source?.type === "tool"
+          ? pending.get(pendingKey(evaluation.sessionID, evaluation.source.messageID, evaluation.source.id) ?? "")
+          : undefined;
+      const nonShellExternal =
+        pendingForExternal !== undefined && pendingForExternal.event.tool.toLowerCase() !== "shell";
+
+      if (isHumanOnly(evaluation.action, evaluation.metadata) || nonShellExternal) {
         const decision = decidePermission({
           nativeEffect: "ask",
           humanOnly: true,

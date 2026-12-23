@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   ABORT_TEXTS, buildEvidence, buildSnapshot, classifyError, commandTokens, credentialCheck, cutText,
   extractActionEvidence, HUMAN_ONLY_ACTIONS, humanOnlyEffect, isHumanOnly, parseContext, recentParts, refusalGate,
-  REMOVED_LINE, requirementsFirst, tokenMatcher, toolInputDigest, type ActionEvidence, type GateInput,
+  REMOVED_LINE, requirementsFirst, tokenMatcher, toolInputDigest, withinToolInputBound, type ActionEvidence, type GateInput,
 } from "../src/review-evidence.ts";
 import { DECLINED, rejected, SHUTDOWN, STEP_INTERRUPTED, TOOLS_INTERRUPTED, v2 } from "./v2-fixtures.ts";
 
@@ -651,12 +651,25 @@ describe("extractActionEvidence", () => {
     );
     const hyphenated = "a-".repeat(20_000);
     const hyphenatedAssign = `${hyphenated}a=1`;
+    const minifiedJson = JSON.stringify(Array.from({ length: 8_000 }, (_, i) => ({ id: i, name: `item_${i}`, active: true })));
     const t0 = performance.now();
     expect(credentials.any(hyphenated)).toBe(false);
     expect(credentials.redactValues(hyphenated)).toBe(hyphenated);
     expect(credentials.removeLines(hyphenated)).toEqual({ text: hyphenated, removed: false });
     expect(credentials.removeLines(hyphenatedAssign)).toEqual({ text: hyphenatedAssign, removed: false });
-    expect(performance.now() - t0).toBeLessThan(100);
+    expect(credentials.any(minifiedJson)).toBe(false);
+    expect(credentials.removeLines(minifiedJson)).toEqual({ text: minifiedJson, removed: false });
+    expect(performance.now() - t0).toBeLessThan(200);
+
+    // Bounded pre-check exits fast on huge flat objects and shared-reference DAGs
+    const flat: Record<string, number> = {};
+    for (let i = 0; i < 200_000; i++) flat[`k${i}`] = i;
+    let dag: Record<string, unknown> = { leaf: "x" };
+    for (let i = 0; i < 20; i++) dag = { a: dag, b: dag };
+    const t1 = performance.now();
+    expect(withinToolInputBound(flat)).toBe(false);
+    expect(withinToolInputBound(dag)).toBe(false);
+    expect(performance.now() - t1).toBeLessThan(50);
 
     // Structured object key secrets are redacted (plain) or rejected (tokens/non-plain)
     const mcpPlain = extractActionEvidence({

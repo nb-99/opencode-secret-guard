@@ -235,7 +235,7 @@ Permission review is off by default and needs OpenCode V2. It never denies reque
 - `observe`: Reviews prompts, logs decisions, and adds a note to the native prompt. You still decide.
 - `auto`: Grants a one-time `allow` when the decision table approves; otherwise falls back to the normal prompt.
 
-The model rates risk, scope, and user authorization. Low and medium risk are approved once. High risk is approved only for a narrow scope that the user authorized. Critical and unknown risk always stay with you. See [how a request is decided](docs/permission-review.md#how-a-request-is-decided).
+The model rates risk, scope, and user authorization. Inside the project, low risk and narrow- or unknown-scope medium risk are approved once; broad-scope medium risk, unresolved outside-project targets without user authorization, and critical or unknown risk stay with you. High risk is approved only for a narrow scope that the user authorized. See [how a request is decided](docs/permission-review.md#how-a-request-is-decided).
 
 | Option | Default | Description |
 | --- | --- | --- |
