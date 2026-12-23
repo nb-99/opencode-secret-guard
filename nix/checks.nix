@@ -483,4 +483,54 @@ in
     '
     touch $out
   '';
+
+  nixfmt = pkgs.runCommand "secret-guard-nixfmt" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
+    nixfmt --check ${../flake.nix} ${../nix}/*.nix
+    touch $out
+  '';
+
+  actionlint =
+    pkgs.runCommand "secret-guard-actionlint" { nativeBuildInputs = [ pkgs.actionlint ]; }
+      ''
+        actionlint ${../.github/workflows}/*.yml
+        touch $out
+      '';
+
+  # Validate the Betterleaks config and scan the tracked repository tree so
+  # accidental real secrets never land on main.
+  secrets = pkgs.runCommand "secret-guard-secrets" { nativeBuildInputs = [ pkgs.betterleaks ]; } ''
+    betterleaks config check -c ${../.betterleaks.toml}
+    betterleaks dir --no-banner --redact --exit-code=1 -c ${../.betterleaks.toml} ${../.}
+    touch $out
+  '';
+
+  # Keep the runtime package closure lean and reproducible: dev/build tools
+  # must not leak into runtime dependencies, and no host or build-dir paths
+  # may appear in installed files.
+  closure =
+    let
+      info = pkgs.closureInfo { rootPaths = [ package ]; };
+    in
+    pkgs.runCommand "secret-guard-closure" { } ''
+      refs="${info}/store-paths"
+      grep -q -- '-bun-' "$refs"
+      grep -q -- '-secret-guard-zod-' "$refs"
+      ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+        grep -q -- '-bubblewrap-' "$refs"
+        grep -q -- '-zsh-' "$refs"
+        grep -q -- '-libseccomp-' "$refs"
+      ''}
+      for forbidden in typescript shellcheck betterleaks actionlint lefthook pkg-config clang-wrapper gcc-wrapper python3 nodejs; do
+        if grep -q -- "-$forbidden-" "$refs"; then
+          echo "unexpected build/dev dependency in runtime closure: $forbidden" >&2
+          cat "$refs" >&2
+          exit 1
+        fi
+      done
+      if grep -rnE '(/Users/|/home/|/tmp/nix-build|/private/tmp)' ${package}/lib ${package}/bin/opencode-secret-guard ${package}/bin/secret-guard; then
+        echo "host or build directory path leaked into package output" >&2
+        exit 1
+      fi
+      touch $out
+    '';
 }
