@@ -5,7 +5,7 @@
  * truly risky deferrals, and never carry scores, raw tool input, or
  * credentials. Mobile push alerts carry only static, non-sensitive warnings.
  */
-import { analyzeSegments, parseCommand, shellWords } from "./command-policy.ts";
+import { analyzeSegments, parseCommand, refusalScanText, shellWords } from "./command-policy.ts";
 import { type Decision, type DeferReason, UNVERIFIED_EFFECT } from "./review-decision.ts";
 import type { CredentialCheck } from "./review-evidence.ts";
 import type { GitEvidence } from "./review-git.ts";
@@ -73,9 +73,170 @@ const HAZARD_RANK: Readonly<Record<CommandHazard, number>> = {
 
 const DOWNLOAD_BINARIES = new Set(["curl", "wget", "fetch"]);
 const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh", "csh"]);
-const SYSTEM_POWER_OR_DISK = new Set(["fdisk", "parted", "wipefs", "shutdown", "reboot", "halt", "poweroff"]);
+const SYSTEM_POWER_BINARIES = new Set(["shutdown", "reboot", "halt", "poweroff"]);
 const PRIVILEGE_BINARIES = new Set(["sudo", "su", "doas"]);
 const BROAD_DELETE_TARGETS = new Set(["/", "~", "$HOME", "${HOME}", "*", "/*", "..", "../"]);
+const PSEUDO_DEVICES = new Set(["/dev/null", "/dev/zero", "/dev/full", "/dev/stdout", "/dev/stderr", "/dev/tty"]);
+const MAX_HAZARD_SCAN_CHARS = 65_536;
+
+const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+const KUBECTL_VALUE_FLAGS = new Set([
+  "-n",
+  "--namespace",
+  "--context",
+  "--kubeconfig",
+  "--cluster",
+  "--user",
+  "-s",
+  "--server",
+  "--token",
+  "--as",
+  "--as-group",
+  "--as-uid",
+  "--certificate-authority",
+  "--client-certificate",
+  "--client-key",
+  "--request-timeout",
+  "--cache-dir",
+  "-v",
+  "--v",
+]);
+const HELM_VALUE_FLAGS = new Set([
+  "-n",
+  "--namespace",
+  "--kube-context",
+  "--kubeconfig",
+  "--kube-apiserver",
+  "--kube-as-user",
+  "--kube-as-group",
+  "--kube-ca-file",
+  "--kube-token",
+  "--registry-config",
+  "--repository-cache",
+  "--repository-config",
+  "--burst-limit",
+]);
+const CONTAINER_VALUE_FLAGS = new Set([
+  "-H",
+  "--host",
+  "-c",
+  "--context",
+  "--config",
+  "-l",
+  "--log-level",
+  "--tlscacert",
+  "--tlscert",
+  "--tlskey",
+  "--root",
+  "--runroot",
+  "--storage-driver",
+  "--storage-opt",
+  "--connection",
+  "--url",
+  "--identity",
+]);
+const TERRAFORM_VALUE_FLAGS = new Set(["-chdir"]);
+const SUDO_VALUE_FLAGS = new Set([
+  "-u",
+  "--user",
+  "-g",
+  "--group",
+  "-C",
+  "--close-from",
+  "-h",
+  "--host",
+  "-p",
+  "--prompt",
+  "-r",
+  "--role",
+  "-t",
+  "--type",
+  "-T",
+  "--command-timeout",
+  "-D",
+  "--chdir",
+  "-R",
+  "--chroot",
+]);
+const DOAS_VALUE_FLAGS = new Set(["-u", "-C"]);
+const PARTED_MUTATING_OPS = new Set([
+  "mklabel",
+  "mktable",
+  "mkpart",
+  "rm",
+  "resizepart",
+  "set",
+  "name",
+  "toggle",
+  "rescue",
+  "disk_set",
+  "disk_toggle",
+  "type",
+]);
+
+function isDiskDeviceOutput(word: string): boolean {
+  if (!word.startsWith("of=/dev/")) return false;
+  const target = word.slice("of=".length);
+  return !PSEUDO_DEVICES.has(target) && !target.startsWith("/dev/fd/");
+}
+
+function subcommandAfter(
+  words: readonly string[],
+  valueFlags: ReadonlySet<string>,
+): { subcommand: string | undefined; rest: readonly string[] } {
+  let index = 0;
+  while (index < words.length) {
+    const token = words[index]!;
+    if (token === "--") {
+      index += 1;
+      break;
+    }
+    if (valueFlags.has(token)) {
+      index += 2;
+      continue;
+    }
+    if (token.startsWith("-") && token.length > 1) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return { subcommand: words[index], rest: words.slice(index + 1) };
+}
+
+function unwrapPrivilegeCommand(
+  binary: string,
+  words: readonly string[],
+): { binary: string; words: readonly string[] } | undefined {
+  if (binary !== "sudo" && binary !== "doas") return undefined;
+  const valueFlags = binary === "sudo" ? SUDO_VALUE_FLAGS : DOAS_VALUE_FLAGS;
+  let index = 0;
+  while (index < words.length) {
+    const token = words[index]!;
+    if (token === "--") {
+      index += 1;
+      break;
+    }
+    if (valueFlags.has(token)) {
+      index += 2;
+      continue;
+    }
+    if (token.startsWith("-") && token.length > 1) {
+      index += 1;
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  const innerToken = words[index];
+  if (!innerToken) return undefined;
+  const innerBinary = innerToken.replace(/^['"]+|['"]+$/g, "").split("/").pop();
+  if (!innerBinary) return undefined;
+  return { binary: innerBinary, words: words.slice(index + 1) };
+}
 
 function flagsAndOperands(words: readonly string[]): { shortFlags: Set<string>; longFlags: Set<string>; operands: string[] } {
   const shortFlags = new Set<string>();
@@ -103,8 +264,41 @@ function flagsAndOperands(words: readonly string[]): { shortFlags: Set<string>; 
 function classifySegmentHazard(binary: string, words: readonly string[]): CommandHazard | undefined {
   const { shortFlags, longFlags, operands } = flagsAndOperands(words);
 
-  if (binary.startsWith("mkfs") || SYSTEM_POWER_OR_DISK.has(binary)) return "disk-or-system";
-  if (binary === "dd" && words.some((word) => /^of=\/dev\//.test(word))) return "disk-or-system";
+  if (binary.startsWith("mkfs") || SYSTEM_POWER_BINARIES.has(binary)) return "disk-or-system";
+  if (binary === "fdisk") {
+    const readOnly =
+      shortFlags.has("l") ||
+      longFlags.has("--list") ||
+      shortFlags.has("s") ||
+      longFlags.has("--getsz") ||
+      shortFlags.has("v") ||
+      longFlags.has("--version") ||
+      shortFlags.has("h") ||
+      longFlags.has("--help");
+    if (!readOnly) return "disk-or-system";
+  }
+  if (binary === "parted") {
+    const readOnlyFlag =
+      shortFlags.has("l") ||
+      longFlags.has("--list") ||
+      shortFlags.has("v") ||
+      longFlags.has("--version") ||
+      shortFlags.has("h") ||
+      longFlags.has("--help");
+    const readOnlyOp =
+      operands.length >= 2 &&
+      ["print", "align-check", "version", "help"].includes(operands[1]!) &&
+      operands.slice(2).every((arg) => !PARTED_MUTATING_OPS.has(arg));
+    if (!readOnlyFlag && !readOnlyOp) return "disk-or-system";
+  }
+  if (binary === "wipefs") {
+    const mutates =
+      (shortFlags.has("a") || longFlags.has("--all") || shortFlags.has("o") || longFlags.has("--offset")) &&
+      !shortFlags.has("n") &&
+      !longFlags.has("--no-act");
+    if (mutates) return "disk-or-system";
+  }
+  if (binary === "dd" && words.some(isDiskDeviceOutput)) return "disk-or-system";
   if (binary === "diskutil" && operands[0] && ["eraseDisk", "eraseVolume", "partitionDisk", "zeroDisk"].includes(operands[0])) {
     return "disk-or-system";
   }
@@ -117,15 +311,25 @@ function classifySegmentHazard(binary: string, words: readonly string[]): Comman
     }
   }
 
-  if ((binary === "terraform" || binary === "tofu") && operands[0] === "destroy") return "destructive-infra";
-  if ((binary === "kubectl" || binary === "oc") && operands[0] === "delete") return "destructive-infra";
-  if (binary === "helm" && (operands[0] === "uninstall" || operands[0] === "delete")) return "destructive-infra";
-  if (
-    (binary === "docker" || binary === "podman") &&
-    ((operands[0] === "system" && operands[1] === "prune") ||
-      (operands[0] === "volume" && (operands[1] === "prune" || operands[1] === "rm")))
-  ) {
-    return "destructive-infra";
+  if (binary === "terraform" || binary === "tofu") {
+    if (subcommandAfter(words, TERRAFORM_VALUE_FLAGS).subcommand === "destroy") return "destructive-infra";
+  }
+  if (binary === "kubectl" || binary === "oc") {
+    if (subcommandAfter(words, KUBECTL_VALUE_FLAGS).subcommand === "delete") return "destructive-infra";
+  }
+  if (binary === "helm") {
+    const { subcommand } = subcommandAfter(words, HELM_VALUE_FLAGS);
+    if (subcommand === "uninstall" || subcommand === "delete") return "destructive-infra";
+  }
+  if (binary === "docker" || binary === "podman") {
+    const { subcommand, rest } = subcommandAfter(words, CONTAINER_VALUE_FLAGS);
+    const { operands: subOperands } = flagsAndOperands(rest);
+    if (
+      (subcommand === "system" && subOperands[0] === "prune") ||
+      (subcommand === "volume" && (subOperands[0] === "prune" || subOperands[0] === "rm"))
+    ) {
+      return "destructive-infra";
+    }
   }
 
   if (PRIVILEGE_BINARIES.has(binary)) return "privilege-escalation";
@@ -137,25 +341,17 @@ function classifySegmentHazard(binary: string, words: readonly string[]): Comman
   if (binary === "chown" && (shortFlags.has("R") || longFlags.has("--recursive"))) return "privilege-escalation";
 
   if (binary === "git") {
-    // Skip git global options that take a value (`-C dir`, `-c k=v`, `--git-dir path`) to find the subcommand.
-    let index = 0;
-    while (index < words.length) {
-      const token = words[index]!;
-      if (token === "-C" || token === "-c" || token === "--git-dir" || token === "--work-tree") {
-        index += 2;
-        continue;
-      }
-      if (token.startsWith("-")) {
-        index += 1;
-        continue;
-      }
-      break;
-    }
-    const subcommand = words[index];
-    const subArgs = words.slice(index + 1);
-    const sub = flagsAndOperands(subArgs);
+    const { subcommand, rest } = subcommandAfter(words, GIT_VALUE_FLAGS);
+    const sub = flagsAndOperands(rest);
     if (subcommand === "reset" && sub.longFlags.has("--hard")) return "git-destructive-local";
-    if (subcommand === "clean" && (sub.shortFlags.has("f") || sub.longFlags.has("--force"))) return "git-destructive-local";
+    if (
+      subcommand === "clean" &&
+      (sub.shortFlags.has("f") || sub.longFlags.has("--force")) &&
+      !sub.shortFlags.has("n") &&
+      !sub.longFlags.has("--dry-run")
+    ) {
+      return "git-destructive-local";
+    }
     if (subcommand === "branch" && sub.shortFlags.has("D")) return "git-destructive-local";
   }
 
@@ -164,12 +360,13 @@ function classifySegmentHazard(binary: string, words: readonly string[]): Comman
 
 /**
  * Deterministically detects high-impact non-push shell hazards from parsed
- * command segments, so quoted strings (e.g. `echo "rm -rf"`) never trigger
- * false positives and warnings still surface when the model is unavailable.
+ * command segments, so quoted strings (e.g. `echo "rm -rf"`) and heredoc data
+ * fed to text consumers never trigger false positives, while warnings still
+ * surface when the model is unavailable.
  */
 export function commandHazardFor(command: string | undefined): CommandHazard | undefined {
-  if (typeof command !== "string" || !command.trim()) return undefined;
-  const segments = analyzeSegments(command);
+  if (typeof command !== "string" || !command.trim() || command.length > MAX_HAZARD_SCAN_CHARS) return undefined;
+  const segments = analyzeSegments(refusalScanText(command));
   if (!segments) return undefined;
 
   let best: CommandHazard | undefined;
@@ -181,15 +378,23 @@ export function commandHazardFor(command: string | undefined): CommandHazard | u
   let prevBinary: string | null = null;
   for (const segment of segments) {
     const parsed = parseCommand(segment.command);
-    const binary = parsed?.binary ?? null;
-    if (segment.receivesPipe && prevBinary && DOWNLOAD_BINARIES.has(prevBinary) && binary && SHELL_BINARIES.has(binary)) {
+    const words = parsed ? shellWords(parsed.args) : null;
+    const unwrapped = parsed && words ? unwrapPrivilegeCommand(parsed.binary, words) : undefined;
+    const effectiveBinary = unwrapped?.binary ?? parsed?.binary ?? null;
+    if (
+      segment.receivesPipe &&
+      prevBinary &&
+      DOWNLOAD_BINARIES.has(prevBinary) &&
+      effectiveBinary &&
+      SHELL_BINARIES.has(effectiveBinary)
+    ) {
       consider("pipe-to-shell");
     }
-    if (parsed) {
-      const words = shellWords(parsed.args);
-      if (words) consider(classifySegmentHazard(parsed.binary, words));
+    if (parsed && words) {
+      consider(classifySegmentHazard(parsed.binary, words));
+      if (unwrapped) consider(classifySegmentHazard(unwrapped.binary, unwrapped.words));
     }
-    prevBinary = binary;
+    prevBinary = effectiveBinary;
   }
   return best;
 }
@@ -229,23 +434,24 @@ export function pushAlertFor(input: {
   readonly commandHazard?: CommandHazard;
 }): PushAlert | undefined {
   const { decision, pushWarning, commandHazard } = input;
-  if (decision.outcome !== "defer") return undefined;
+  if (decision.outcome === "deny") return undefined;
+  const deferReason = decision.outcome === "defer" ? decision.reason : undefined;
 
-  if (decision.reason === "prompt-injection") {
+  if (deferReason === "prompt-injection") {
     return {
       attention: true,
       badge: "⛔",
       summary: "⛔ Secret Guard: potential prompt injection — review carefully.",
     };
   }
-  if (decision.reason === "risk-critical" || pushWarning === "force-default" || pushWarning === "delete") {
+  if (deferReason === "risk-critical" || pushWarning === "force-default" || pushWarning === "delete") {
     return {
       attention: true,
       badge: "⛔",
       summary: "⛔ Secret Guard: critical or destructive action requires review.",
     };
   }
-  if (decision.reason === "user-restricted") {
+  if (deferReason === "user-restricted") {
     return {
       attention: true,
       badge: "⛔",
@@ -261,11 +467,12 @@ export function pushAlertFor(input: {
   }
   if (
     commandHazard !== undefined ||
-    decision.reason === "prior-refusal" ||
-    decision.reason === "outside-project-unverified-authorization" ||
-    decision.reason === "high-risk-broad-scope" ||
-    decision.reason === "high-risk-unknown-scope" ||
-    decision.reason === "high-risk-unverified-authorization"
+    deferReason === "prior-refusal" ||
+    deferReason === "risk-unknown" ||
+    deferReason === "outside-project-unverified-authorization" ||
+    deferReason === "high-risk-broad-scope" ||
+    deferReason === "high-risk-unknown-scope" ||
+    deferReason === "high-risk-unverified-authorization"
   ) {
     return {
       attention: true,

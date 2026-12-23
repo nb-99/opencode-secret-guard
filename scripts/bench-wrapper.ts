@@ -47,9 +47,16 @@ function measure(
   name: string,
   argv: string[],
   env: Record<string, string | undefined>,
+  cacheDir: string,
   iterations: number,
 ): Stats | { readonly name: string; readonly skipped: string } {
+  const resetCache = () => {
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+  };
+
   // Warm up OS file cache once and verify the command succeeds before timing.
+  resetCache();
   const probe = Bun.spawnSync(argv, { env, stdout: "pipe", stderr: "pipe" });
   if (probe.exitCode !== 0) {
     const stderr = new TextDecoder().decode(probe.stderr).trim();
@@ -58,6 +65,8 @@ function measure(
 
   const samples: number[] = [];
   for (let i = 0; i < iterations; i++) {
+    // Clear cached sandbox profiles outside the timer so every sample measures cold resolution.
+    resetCache();
     const start = performance.now();
     const run = Bun.spawnSync(argv, { env, stdout: "ignore", stderr: "ignore" });
     const elapsed = performance.now() - start;
@@ -95,10 +104,10 @@ const env: Record<string, string | undefined> = {
 let results: Array<Stats | { readonly name: string; readonly skipped: string }>;
 try {
   results = [
-    measure("resolver-strict", [bunBin, resolver, "--resolve", "true"], env, iterations),
-    measure("resolver-git", [bunBin, resolver, "--resolve", "git --version"], env, iterations),
-    measure("wrapper-strict", [wrapper, "-c", "true"], env, iterations),
-    measure("wrapper-git", [wrapper, "-c", "git --version"], env, iterations),
+    measure("resolver-strict", [bunBin, resolver, "--resolve", "true"], env, cacheDir, iterations),
+    measure("resolver-git", [bunBin, resolver, "--resolve", "git --version"], env, cacheDir, iterations),
+    measure("wrapper-strict", [wrapper, "-c", "true"], env, cacheDir, iterations),
+    measure("wrapper-git", [wrapper, "-c", "git --version"], env, cacheDir, iterations),
   ];
 } finally {
   fs.rmSync(cacheDir, { recursive: true, force: true });
