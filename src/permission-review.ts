@@ -457,6 +457,26 @@ export async function setupPermissionReview(
     string,
     { sessionID: string; messageID?: string; callID?: string; action?: string; resources?: string[] }
   >();
+  const evaluated = new Map<string, number>();
+  const evaluatedKey = (
+    sessionID: string,
+    action: string | undefined,
+    messageID: string | undefined,
+    callID: string | undefined,
+  ) => JSON.stringify([sessionID, action ?? null, messageID ?? null, callID ?? null]);
+  const trackEvaluated = (key: string) => {
+    const count = (evaluated.get(key) ?? 0) + 1;
+    evaluated.delete(key);
+    evaluated.set(key, count);
+    if (evaluated.size > MAX_ASKED) evaluated.delete(evaluated.keys().next().value!);
+  };
+  const takeEvaluated = (key: string): boolean => {
+    const count = evaluated.get(key);
+    if (!count) return false;
+    if (count === 1) evaluated.delete(key);
+    else evaluated.set(key, count - 1);
+    return true;
+  };
   const pauses = new Map<string, number>();
   let overflowSince: number | undefined;
   let everySession = false;
@@ -508,6 +528,9 @@ export async function setupPermissionReview(
       if (req.sessionID === sessionID) asked.delete(requestID);
     }
     const prefix = `${JSON.stringify(sessionID)},`;
+    for (const key of evaluated.keys()) {
+      if (key.startsWith(`[${prefix}`)) evaluated.delete(key);
+    }
     for (const key of policyDenials.keys()) {
       if (key.startsWith(`[${prefix}`)) policyDenials.delete(key);
     }
@@ -521,6 +544,7 @@ export async function setupPermissionReview(
     refusedCalls.clear();
     pauses.clear();
     asked.clear();
+    evaluated.clear();
     policyDenials.clear();
     unsafe.clear();
   };
@@ -971,7 +995,11 @@ export async function setupPermissionReview(
           if (event.type === "permission.replied") {
             const requestID = typeof data?.requestID === "string" ? data.requestID : undefined;
             const request = requestID === undefined ? undefined : asked.get(requestID);
-            if (request && REPLIES.has(data?.reply as string)) {
+            if (
+              request &&
+              REPLIES.has(data?.reply as string) &&
+              takeEvaluated(evaluatedKey(request.sessionID, request.action, request.messageID, request.callID))
+            ) {
               record({
                 event: "reply",
                 reply: data!.reply as string,
@@ -1061,6 +1089,14 @@ export async function setupPermissionReview(
       }
       if (evaluation.effect !== "ask") return;
 
+      const evalKey = evaluatedKey(
+        evaluation.sessionID,
+        evaluation.action,
+        evaluation.source?.messageID,
+        evaluation.source?.id,
+      );
+      trackEvaluated(evalKey);
+
       const started = dependencies.now();
       const reviewID = randomUUID();
       const action = safeAction(evaluation.action);
@@ -1113,6 +1149,7 @@ export async function setupPermissionReview(
 
       if (evaluation.effect === "ask" && mode === "auto" && decision.outcome === "approve-once") {
         evaluation.effect = "allow";
+        takeEvaluated(evalKey);
       }
 
       record({
