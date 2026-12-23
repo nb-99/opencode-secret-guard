@@ -522,13 +522,15 @@ export async function setupPermissionReview(
   };
   const pushAlerts = new Map<string, PushAlert>();
   const recordPushAlert = (key: string, alert: PushAlert | undefined) => {
-    if (!alert) {
-      pushAlerts.delete(key);
-      return;
-    }
+    if (!alert) return;
     pushAlerts.delete(key);
     pushAlerts.set(key, alert);
     if (pushAlerts.size > MAX_ASKED) pushAlerts.delete(pushAlerts.keys().next().value!);
+  };
+  const shellCommandOf = (entry: PendingCall | undefined): string | undefined => {
+    if (!entry || entry.event.tool.toLowerCase() !== "shell") return undefined;
+    const input = entry.event.input;
+    return isRecord(input) && typeof input.command === "string" ? input.command : undefined;
   };
   const pauses = new Map<string, number>();
   let overflowSince: number | undefined;
@@ -647,6 +649,7 @@ export async function setupPermissionReview(
 
     try {
       const before = snapshot(call.event);
+      info.commandHazard = commandHazardFor(shellCommandOf(call));
       const { action, redacted } = extractActionEvidence({
         action: evaluation.action,
         resources: evaluation.resources,
@@ -659,9 +662,6 @@ export async function setupPermissionReview(
       const shellInput = action.kind === "shell" ? (before.input as { command: string; workdir?: string }) : undefined;
       const cwd = shellInput ? effectiveDirectory(location, shellInput.workdir) : location;
       const externalCwd = shellInput ? !inside(location, cwd) : false;
-      if (action.kind === "shell" && shellInput && !redacted) {
-        info.commandHazard = commandHazardFor(shellInput.command);
-      }
 
       const queuedAt = dependencies.now();
       let waited = !signal.aborted;
@@ -749,12 +749,19 @@ export async function setupPermissionReview(
           credentials,
         });
 
-      const [initialGit, initialTargetContext, initialRootContext] = await Promise.all([
-        unwrap(eagerGit),
-        unwrap(eagerTargetContext),
-        chain.rootID === undefined ? Promise.resolve(undefined) : within(sessions.context({ sessionID: chain.rootID }), signal),
+      const eagerRootContext =
+        chain.rootID === undefined
+          ? Promise.resolve({ ok: true as const, value: undefined })
+          : settle(within(sessions.context({ sessionID: chain.rootID }), signal));
+      const [gitSettled, targetSettled, rootSettled] = await Promise.all([
+        eagerGit,
+        eagerTargetContext,
+        eagerRootContext,
       ]);
-      info.pushWarning = pushWarningFor(initialGit);
+      if (gitSettled.ok) info.pushWarning = pushWarningFor(gitSettled.value);
+      const initialGit = await unwrap(Promise.resolve(gitSettled));
+      const initialTargetContext = await unwrap(Promise.resolve(targetSettled));
+      const initialRootContext = await unwrap(Promise.resolve(rootSettled));
 
       let contexts = parseWindow(initialTargetContext, initialRootContext);
       const pausedSince = liveFor(sessionID).pausedSince;
@@ -946,16 +953,15 @@ export async function setupPermissionReview(
         if (preSync.stale) return staleResult(preSync.targetChanged);
 
         const needsFreshFacts = Boolean(facts.outsideProject || facts.git || facts.scratchDirectory);
-        const [freshChainSettled, freshFactsSettled, freshWindowSettled] = await Promise.all([
-          settle(resolveSession(sessions, sessionID, location, signal)),
-          needsFreshFacts ? settle(collect(contexts)) : Promise.resolve({ ok: true as const, value: facts }),
-          settle(read()),
-        ]);
+        const freshChainEager = settle(resolveSession(sessions, sessionID, location, signal));
+        const freshFactsEager = needsFreshFacts
+          ? settle(collect(contexts))
+          : Promise.resolve({ ok: true as const, value: facts });
 
-        const freshChain = await unwrap(Promise.resolve(freshChainSettled));
+        const freshChain = await unwrap(freshChainEager);
         if (freshChain.identity !== chain.identity) return staleResult(false);
 
-        const freshFacts = await unwrap(Promise.resolve(freshFactsSettled));
+        const freshFacts = await unwrap(freshFactsEager);
         const scratchLost = !facts.outsideProject && directories.length > 0 && externalTargets(currentScratch()).length > 0;
         const targetChanged =
           JSON.stringify(freshFacts) !== JSON.stringify(facts) ||
@@ -967,7 +973,7 @@ export async function setupPermissionReview(
           scratchLost;
         if (targetChanged) return staleResult(true);
 
-        const fresh = await unwrap(Promise.resolve(freshWindowSettled));
+        const fresh = await read();
         const freshGate = gateFor(fresh);
 
         if (freshGate.skip || freshGate.prior.some((item) => item.same_as_pending)) {
@@ -1220,12 +1226,15 @@ export async function setupPermissionReview(
       const reviewID = randomUUID();
       const action = safeAction(evaluation.action);
 
-      const pendingForExternal =
-        evaluation.action === "external_directory" && evaluation.source?.type === "tool"
-          ? pending.get(pendingKey(evaluation.sessionID, evaluation.source.messageID, evaluation.source.id) ?? "")
+      const sourceKey =
+        evaluation.source?.type === "tool"
+          ? pendingKey(evaluation.sessionID, evaluation.source.messageID, evaluation.source.id)
           : undefined;
+      const pendingCall = sourceKey && !isUnsafe(sourceKey) ? pending.get(sourceKey) : undefined;
       const nonShellExternal =
-        pendingForExternal !== undefined && pendingForExternal.event.tool.toLowerCase() !== "shell";
+        evaluation.action === "external_directory" &&
+        pendingCall !== undefined &&
+        pendingCall.event.tool.toLowerCase() !== "shell";
 
       if (isHumanOnly(evaluation.action, evaluation.metadata) || nonShellExternal) {
         const decision = decidePermission({
@@ -1233,6 +1242,8 @@ export async function setupPermissionReview(
           humanOnly: true,
           effect: humanOnlyEffect(evaluation.action),
         });
+        const commandHazard = commandHazardFor(shellCommandOf(pendingCall));
+        recordPushAlert(evalKey, pushAlertFor({ decision, commandHazard }));
         record({
           event: "review",
           action,
@@ -1249,7 +1260,10 @@ export async function setupPermissionReview(
           messageID: safeID(evaluation.source?.messageID),
           callID: safeID(evaluation.source?.id),
         });
-        evaluation.message = formatPermissionMessage({ mode, decision, logUnavailable: !logWritable }, evaluation.message);
+        evaluation.message = formatPermissionMessage(
+          { mode, decision, commandHazard, logUnavailable: !logWritable },
+          evaluation.message,
+        );
         return;
       }
 
@@ -1339,11 +1353,22 @@ export async function setupPermissionReview(
             const alert = pushAlerts.get(key);
             if (!alert) return;
             event.attention = alert.attention;
-            if (typeof event.title === "string" && !event.title.startsWith(alert.badge)) {
-              event.title = event.title ? `${alert.badge} ${event.title}` : alert.badge;
-            }
+            event.title = `${alert.badge} Secret Guard`;
             event.body = alert.summary;
-            event.data = { ...(data ?? {}), message: alert.summary };
+            const safeData: Record<string, unknown> = {
+              message: alert.summary,
+              truncated: true,
+            };
+            if (data) {
+              if (typeof data.requestID === "string") safeData.requestID = data.requestID;
+              if (typeof data.replySessionID === "string") safeData.replySessionID = data.replySessionID;
+              if (typeof data.action === "string") safeData.action = data.action;
+              if (Array.isArray(data.decisions)) safeData.decisions = data.decisions;
+              if (source?.type === "tool" && messageID !== undefined && callID !== undefined) {
+                safeData.source = { type: "tool", messageID, id: callID };
+              }
+            }
+            event.data = safeData;
           } catch {
             // Never throw from a push send hook: OpenCode drops notifications when a hook throws.
           }
