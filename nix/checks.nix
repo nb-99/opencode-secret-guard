@@ -409,6 +409,7 @@ in
     ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "test -x ${package}/bin/secret-guard-launch"}
     test -f ${package}/lib/lookup.ts
     test -f ${package}/lib/index.ts
+    test -f ${package}/lib/agent-guidance.ts
     test -f ${package}/lib/cli.ts
     test -f ${package}/lib/cleanup.ts
     test -f ${package}/lib/sandbox.ts
