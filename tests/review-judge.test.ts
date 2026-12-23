@@ -474,6 +474,36 @@ describe("endpoint backend", () => {
     );
   });
 
+  test("cancels the response body reader when the abort signal fires", async () => {
+    let cancelled = false;
+    const stalledFetch: ReviewFetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      body: {
+        getReader: () => ({
+          read: () => new Promise(() => {}),
+          cancel: async () => {
+            cancelled = true;
+          },
+        }),
+        cancel: async () => {
+          cancelled = true;
+        },
+      },
+    });
+    const channel = await createJudgeBackend(endpointSettings(), { fetch: stalledFetch }).prepare(
+      new AbortController().signal,
+    );
+    const ac = new AbortController();
+    setTimeout(() => ac.abort("deadline"), 10);
+    await expectIneligible(
+      channel.assess({ state: {} }, { signal: ac.signal, onRequest: () => {} }),
+      "deadline",
+    );
+    expect(cancelled).toBe(true);
+  });
+
   test("throws when backend is not configured", () => {
     expect(() => createJudgeBackend({ mode: "off" }, { fetch: noopFetch })).toThrow(
       'secret-guard: permission review backend "none" is not configured',

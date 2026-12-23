@@ -29,7 +29,7 @@ export interface AssessedRequest {
   readonly userRestricted: boolean;
   readonly promptInjection: boolean;
   /** True when the action targets paths outside the project that are neither scratch nor related targets. */
-  readonly outsideUnresolved?: boolean;
+  readonly outsideUnresolved: boolean;
   readonly evidence: EvidenceState;
   readonly effect: string;
   readonly risk: Risk;

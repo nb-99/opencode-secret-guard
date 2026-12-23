@@ -1010,20 +1010,38 @@ describe("Section 3 security invariants", () => {
     cleanup!();
   });
 
-  test("omitted user history and empty user_messages defer as evidence-unclear without calling judge", async () => {
-    // 1. Omitted pre-compaction user history
-    const fill = (tag: string) => Array.from({ length: 60 }, (_, i) => `${tag} note ${i}: refactor parser and keep tests green.`).join("\n");
-    const originals = [
-      v2.user("msg_u1", `Hold off on releasing until Friday.\n${fill("a")}`, 100),
-      ...["b", "c", "d", "e"].map((tag, i) => v2.user(`msg_u${i + 2}`, fill(tag), 110 + i * 10)),
-    ];
+  test("long/compacted sessions keep reviewing when restriction excerpts fit, and defer as evidence-unclear when excerpts overflow or user_messages is empty", async () => {
+    // 1. Ordinary long session (~40 1KB turns) continues reviewing instead of locking out
+    const longMsgs = Array.from({ length: 40 }, (_, i) =>
+      v2.user(`msg_l${i}`, `Turn ${i}: ` + "Please fix failing tests in src/app.ts. ".repeat(24), 100 + i),
+    );
+    const hLong = createHarness({ messages: longMsgs });
+    const cLong = await setupPermissionReview(hLong.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), hLong.deps);
+    await hLong.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_1", tool: "shell", input: { command: "bun test" } });
+    const evLong = await hLong.evaluate({ action: "shell", resources: ["bun test"] });
+    expect(evLong.effect).toBe("allow");
+    expect(hLong.judgeCalls.length).toBe(1);
+    cLong!();
+
+    // 2. Overflowing restriction excerpts in omitted history defer as evidence-unclear without calling judge
+    const fillRestrictions = (tag: string) =>
+      Array.from(
+        { length: 12 },
+        (_, i) =>
+          `${tag}-${i}: Never deploy, publish, or run release ${tag}-${i} without explicit approval from the repository maintainer after checking every staging gate and rollback plan ${".".repeat(120)}`,
+      ).join("\n");
+    const originals = Array.from({ length: 16 }, (_, i) =>
+      v2.user(`msg_u${i + 1}`, fillRestrictions(`u${i}`), 100 + i * 10),
+    );
     const h1 = createHarness({ messages: originals });
     const c1 = await setupPermissionReview(h1.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), h1.deps);
-    for (const m of originals) h1.pushEvent({ type: "session.inbox.delivered", data: { sessionID: "ses_1", inboxID: m.id } });
+    for (const m of originals.slice(0, 8)) h1.pushEvent({ type: "session.inbox.delivered", data: { sessionID: "ses_1", inboxID: m.id } });
+    await flushMicrotasks(10);
+    for (const m of originals.slice(8)) h1.pushEvent({ type: "session.inbox.delivered", data: { sessionID: "ses_1", inboxID: m.id } });
     await flushMicrotasks(10);
     h1.setContext("ses_1", [
       { type: "compaction", id: "cmp_1", status: "completed", reason: "auto", summary: "Refactoring parser.", time: { created: 600 }, metadata: { keepID: "k", recent: "" } },
-      v2.user("msg_u6", "Now run make release.", 700),
+      v2.user("msg_u17", "Now run make release.", 700),
     ]);
     await h1.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_1", tool: "shell", input: { command: "make release" } });
     const ev1 = await h1.evaluate({ action: "shell", resources: ["make release"] });
@@ -1033,7 +1051,7 @@ describe("Section 3 security invariants", () => {
     expect(ev1.message).toContain("Some session instructions could not fit in the review request.");
     c1!();
 
-    // 2. Large command pushing user_messages empty
+    // 3. Large command pushing user_messages empty defers as evidence-unclear
     const body = Array.from({ length: 165 }, (_, i) => `print("step ${i} of the data migration script")`).join("\n");
     const cmd = `python3 - <<'PY'\n${body}\nPY\npython3 - <<'PY'\n${body}\nPY`;
     const [partA, partB] = cmd.split("\nPY\npython3");
@@ -1213,5 +1231,80 @@ describe("Section 3 security invariants", () => {
     expect(evOut.effect).toBe("ask");
     expect(hOut.records.at(-1)?.reason).toBe("outside-project-unverified-authorization");
     cOut!();
+
+    // 4. external_directory prompts raised by non-shell tools (read, glob, write) stay human-only without calling judge
+    for (const [tool, input] of [
+      ["read", { filePath: "/opt/other-repo/a.txt" }],
+      ["glob", { path: "/opt/other-repo", pattern: "*.ts" }],
+      ["write", { filePath: "/opt/home/.zshrc", content: "echo hi" }],
+    ] as const) {
+      const hExt = createHarness({
+        judge: async () => ({
+          text: wireAssessment({
+            risk: "low",
+            scope: "narrow",
+            authorization: { level: "explicit", source: "user", coversTarget: true, coversEffects: true },
+          }),
+        }),
+      });
+      const cExt = await setupPermissionReview(hExt.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), hExt.deps);
+      await hExt.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_1", tool, input });
+      const evExt = await hExt.evaluate({ action: "external_directory", resources: ["/opt/other-repo/*"] });
+      expect(evExt.effect).toBe("ask");
+      expect(hExt.judgeCalls).toHaveLength(0);
+      expect(hExt.records.at(-1)?.reason).toBe("human-only");
+      cExt!();
+    }
+  });
+
+  test("bounds oversized/DAG tool inputs in execute.after and shell snapshots, and converges fit-loop retries", async () => {
+    // 1. Huge (10 MB) and shared-reference DAG inputs never hang inputFingerprint or shell snapshot
+    const hBound = createHarness();
+    const cBound = await setupPermissionReview(hBound.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), hBound.deps);
+    const huge = "x".repeat(10 * 1024 * 1024);
+    let dag: Record<string, unknown> = { leaf: "x" };
+    for (let i = 0; i < 20; i++) dag = { a: dag, b: dag };
+
+    const t0 = performance.now();
+    await hBound.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_huge", tool: "write", input: { content: huge } });
+    await hBound.after({
+      sessionID: "ses_1",
+      agent: "build",
+      messageID: "msg_1",
+      id: "call_huge",
+      tool: "write",
+      status: "error",
+      error: { error: { _tag: "Permission.BlockedError", permission: "write" } },
+    });
+    await hBound.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_dag", tool: "shell", input: { command: "echo ok", extra: dag } });
+    const evDag = await hBound.evaluate({
+      action: "shell",
+      resources: ["echo ok"],
+      source: { type: "tool", messageID: "msg_1", id: "call_dag" },
+    });
+    expect(performance.now() - t0).toBeLessThan(200);
+    expect(evDag.effect).toBe("ask");
+    expect(hBound.records.at(-1)?.unavailableReason).toBe("input-oversize");
+    cBound!();
+
+    // 2. Fit-loop converges cleanly when serialized state escaping pushes the first build over maxRequestBytes
+    const escaped = Array.from({ length: 12 }, (_, i) =>
+      v2.user(`msg_e${i}`, `Turn ${i}: ` + `\\"quoted\\\\line\\n`.repeat(30), 100 + i),
+    );
+    const hFit = createHarness({ messages: escaped });
+    const tightSettings: PermissionReviewSettings = {
+      ...opencodeSettings("auto"),
+      opencode: { model: "openai/gpt-5.4-mini", deadlineMs: 5_000, maxRequestBytes: 9_000 },
+    };
+    const cFit = await setupPermissionReview(hFit.ctx, tightSettings, PROJECT, baseConfig(), hFit.deps);
+    await hFit.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_fit", tool: "shell", input: { command: "bun test" } });
+    const evFit = await hFit.evaluate({
+      action: "shell",
+      resources: ["bun test"],
+      source: { type: "tool", messageID: "msg_1", id: "call_fit" },
+    });
+    expect(evFit.effect).toBe("allow");
+    expect(hFit.judgeCalls).toHaveLength(1);
+    cFit!();
   });
 });

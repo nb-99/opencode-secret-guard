@@ -11,13 +11,13 @@ The reviewer has firm limits:
 
 ## What it reviews
 
-The reviewer considers OpenCode `ask` prompts for these actions:
+The reviewer considers eligible OpenCode `ask` prompts for tool calls, including:
 
 - `shell`, including its `external_directory` requests
 - `edit`, `write`, and `patch`
-- web and MCP tools
+- `task`, `skill`, web, and MCP tools
 
-It skips human-only actions before any model call. These are `question`, `doom_loop`, `plan_enter`, `plan_exit`, `read` (OpenCode allows routine reads by default, so `read` prompts protect sensitive files such as `*.env`), and any request whose metadata sets `humanOnly: true`. They always stay with you.
+It skips human-only actions before any model call and leaves them with you (with a short note in the prompt). These are `question`, `doom_loop`, `plan_enter`, `plan_exit`, `read` (OpenCode allows routine reads by default, so `read` prompts protect sensitive files such as `*.env`), `external_directory` prompts raised by non-`shell` tools, and any request whose metadata sets `humanOnly: true`.
 
 A request is also skipped when its input cannot be shown completely and safely. Examples are a real token format in the command or input, a command or non-shell tool input above 16,000 bytes, nesting deeper than 16 levels, or more than 16 resources. Generic `name=value` secrets are redacted only when the value is one plain word. Any other match or oversize input keeps the prompt.
 
@@ -85,7 +85,7 @@ Uses OpenCode's stateless `generate.text` with any model OpenCode can reach. Nam
 - `deadlineMs` defaults to `10000`.
 - `maxRequestBytes` defaults to `48000` when unset.
 
-The OpenCode version must support `generate.text`. If it does not, the prompt says so.
+The OpenCode version must support `generate.text` (OpenCode 2.2.6+). If it does not, the prompt says so. The `opencode` backend sends the same sanitized request state (pending action, user messages, prior refusals, skills, text attachments, related target paths, and local Git push facts) to whichever provider OpenCode routes that model to.
 
 ### `endpoint`
 
@@ -112,7 +112,7 @@ When the reviewer defers, or in `observe` mode, the message contains these lines
 3. A short deferral reason, for example "High-risk action without verified user authorization."
 4. The model's direct question.
 
-When review is unavailable, the message names the cause and the fix, for example "Reviewer API key file is empty; check apiKeyFile." or "OpenCode event stream is unavailable; restart OpenCode to resume review."
+When review is unavailable, configuration and runtime failures name the cause and fix (for example, "Reviewer API key file is empty; check apiKeyFile." or "OpenCode event stream is unavailable; restart OpenCode to resume review."). Other eligibility or binding checks show "Review unavailable." and record the specific `unavailableReason` code in the [diagnostic log](#diagnostic-log).
 
 In `observe` mode an approval reads "Secret Guard (observe): would approve once." In `auto` mode an approval adds no text.
 
@@ -218,3 +218,9 @@ The reviewer appends one JSON object per line to `${XDG_STATE_HOME:-~/.local/sta
 - A record never holds a command, path, user message, credential, or model request or response.
 
 The log is a best-effort diagnostic aid, not an audit trail. Anything that runs as your user can write to it. A write failure never changes a decision. The prompt then shows "Secret Guard: diagnostic log unavailable."
+
+Common `unavailableReason` codes in the log:
+
+- **Binding and eligibility:** `call-unknown`, `call-unsafe`, `call-shape`, `call-unserialisable`, `no-tool-source`, `agent-mismatch`, `action-repeated`, `resources-bounds`, `input-shape`, `input-oversize`, `command-oversize`, `command-credential`, `input-credential`.
+- **Session and stream:** `session-location`, `session-subpath`, `session-ancestry`, `session-event`, `events-ended`, `busy`, `deadline`.
+- **Backend and response:** `opencode-unsupported`, `opencode-provider-*`, `key-unreadable`, `key-empty`, `auth-rejected`, `http-*`, `request-oversize`, `response-oversize`, `response-shape`, `response-json`, `error`.

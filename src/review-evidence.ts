@@ -43,10 +43,11 @@ const TOKEN = new RegExp(
 );
 /** A generic credential name, including prefixed and suffixed forms such as AWS_SECRET_ACCESS_KEY or x-api-key. */
 const GENERIC_NAME = /(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\w*$/i;
-/** At each identifier start: a name (optionally quoted, e.g. JSON keys), `=` or `:`, and the rest of that word, unless already redacted. Zero-width so nested assignments are found too; leading `-*` handles CLI flags like `--password=...` without quadratic backtracking on hyphenated runs. */
-const ASSIGNMENT = /(?=(?<![A-Za-z0-9_-])-*([A-Za-z0-9_][A-Za-z0-9_-]*)["']?\s*[=:]\s*(?!\[value removed\])(\S*))/g;
+/** At each identifier start: a name (optionally quoted, e.g. JSON keys) followed by `=` or `:`. Stops before the value so non-secret keys never scan the rest of the line. */
+const ASSIGNMENT = /(?<![A-Za-z0-9_-])-*([A-Za-z0-9_][A-Za-z0-9_-]*)["']?\s*[=:]\s*/g;
 /** A name (with optional leading CLI dashes), `=` or `:` with no space, and the rest of that word. */
 const ASSIGNED_WORD = /(?<![A-Za-z0-9_-])(-*)([A-Za-z_][A-Za-z0-9_-]*)([=:])(\S*)/g;
+const NON_SPACE = /\S*/y;
 /**
  * One word without quoting, expansion or shell operators, optionally in
  * matching quotes. Replacing it cannot hide shell syntax or leave part of
@@ -63,8 +64,8 @@ const VAR_REFERENCE = /^("?)\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*
 const VAR_TOKEN = /\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})/g;
 /** Empty policy-fixture lists (`secretEnvironment: []`, `secretEnvironmentPatterns: []`) carry no values. */
 const EMPTY_SECRET_LIST = /^(?:secretEnvironment|secretEnvironmentPatterns)["']?\s*:\s*\[\s*\](?=\s*(?:$|[,});\]]|['"](?=$|[\s,});\]])))/;
-/** At each identifier start: a name (optionally quoted), then `=` or `:`, then a word, with optional spaces. Zero-width, so nested names are found too. */
-const NAMED_WORD = /(?=(?<![A-Za-z0-9_-])-*([A-Za-z_][A-Za-z0-9_-]*)["']?\s*[=:]\s*(\S+))/g;
+/** At each identifier start: a name (optionally quoted), then `=` or `:`, with optional spaces. Value is read only when `secretName` matches. */
+const NAMED_WORD = /(?<![A-Za-z0-9_-])-*([A-Za-z_][A-Za-z0-9_-]*)["']?\s*[=:]\s*/g;
 /** A word that looks like a secret rather than prose: quoted, or a digit and at least 6 characters, or at least 20. */
 const SECRET_WORD = /^(?:(?=.*\d).{6,}|.{20,})$/;
 const PEM_BEGIN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
@@ -122,11 +123,19 @@ export function credentialCheck(secrets: SecretNames): CredentialCheck {
   const isEmptySecretList = (name: string, text: string, index: number) =>
     (name === "secretEnvironment" || name === "secretEnvironmentPatterns") &&
     EMPTY_SECRET_LIST.test(text.slice(index));
+  const nextToken = (text: string, start: number) => {
+    NON_SPACE.lastIndex = start;
+    return NON_SPACE.exec(text)![0];
+  };
   const any = (text: string) => {
     if (TOKEN.test(text)) return true;
     for (const match of text.matchAll(ASSIGNMENT)) {
-      const [, name, value] = match;
-      if (secretName(name!) && !isNonSecretVarRef(value!) && !isEmptySecretList(name!, text, match.index!)) return true;
+      const name = match[1]!;
+      if (!secretName(name)) continue;
+      const start = match.index! + match[0].length;
+      if (text.startsWith(REMOVED_VALUE, start)) continue;
+      const value = nextToken(text, start);
+      if (!isNonSecretVarRef(value) && !isEmptySecretList(name, text, match.index!)) return true;
     }
     return false;
   };
@@ -136,10 +145,12 @@ export function credentialCheck(secrets: SecretNames): CredentialCheck {
   const secretLine = (line: string) => {
     if (TOKEN.test(line)) return true;
     for (const match of line.matchAll(NAMED_WORD)) {
-      const [, name, value] = match;
-      if (!secretName(name!) || isNonSecretVarRef(value!) || isEmptySecretList(name!, line, match.index!)) continue;
+      const name = match[1]!;
+      if (!secretName(name)) continue;
+      const value = nextToken(line, match.index! + match[0].length);
+      if (!value || isNonSecretVarRef(value) || isEmptySecretList(name, line, match.index!)) continue;
       // Prose rarely quotes a value after a credential name.
-      if (/^["']/.test(value!) || SECRET_WORD.test(value!.replace(/["'`,;.)]+$/, ""))) return true;
+      if (/^["']/.test(value) || SECRET_WORD.test(value.replace(/["'`,;.)]+$/, ""))) return true;
     }
     return false;
   };
@@ -202,6 +213,8 @@ export function humanOnlyEffect(action: string): string {
       return "The agent requested a planning mode change.";
     case "read":
       return "Reading this file requires your confirmation.";
+    case "external_directory":
+      return "Accessing a directory outside the project requires your confirmation.";
     default:
       return "This action requires your direct confirmation.";
   }
@@ -245,9 +258,9 @@ const MAX_FIELD_CHARS = 1_000;
 export const MAX_TOOL_INPUT_BYTES = MAX_COMMAND_CHARS;
 const MAX_TOOL_INPUT_DEPTH = 16;
 
-/** Fast pre-check before JSON serialization so oversized non-shell inputs fail without cloning megabytes. */
-export function withinToolInputBound(value: unknown): boolean {
-  let budget = MAX_TOOL_INPUT_BYTES;
+/** Fast pre-check before JSON serialization so oversized or DAG inputs fail without cloning megabytes. */
+export function withinToolInputBound(value: unknown, maxBytes = MAX_TOOL_INPUT_BYTES): boolean {
+  let budget = maxBytes;
   const seen = new Set<object>();
   const walk = (v: unknown, depth: number): boolean => {
     if (v === null || typeof v === "boolean") return (budget -= 5) >= 0;
@@ -262,13 +275,13 @@ export function withinToolInputBound(value: unknown): boolean {
       return true;
     }
     if (isRecord(v)) {
-      if (seen.has(v) || depth >= MAX_TOOL_INPUT_DEPTH) return false;
-      const entries = Object.entries(v);
-      if ((budget -= 2 + entries.length * 2) < 0) return false;
+      if (seen.has(v) || depth >= MAX_TOOL_INPUT_DEPTH || (budget -= 2) < 0) return false;
       seen.add(v);
-      for (const [k, val] of entries) {
+      for (const k in v) {
+        if (!Object.hasOwn(v, k)) continue;
+        const val = v[k];
         if (val === undefined) continue;
-        if ((budget -= k.length + 2) < 0 || !walk(val, depth + 1)) return false;
+        if ((budget -= k.length + 4) < 0 || !walk(val, depth + 1)) return false;
       }
       seen.delete(v);
       return true;
@@ -1187,6 +1200,18 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     coverage: [] as CoverageEntry[],
   });
   // Room for excerpts and the coverage list.
+  const codePoints = (text: string): number => {
+    let count = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) i++;
+      }
+      count++;
+    }
+    return count;
+  };
   const reserve = Math.min(16_000, Math.max(2_000, Math.floor(input.budget * 0.2)));
   let remaining = input.budget - jsonBytes(state()) - reserve;
   // Keep only a contiguous suffix. Old turns must not crowd out the summary or current restrictions.
@@ -1201,29 +1226,31 @@ export function buildEvidence(input: EvidenceInput): Evidence {
       if (item.target === "compaction_recent_user" && restored.has(item.text)) continue;
       if (item.source === "compaction_recent_user") tags.add("compaction-recent");
       const label = item.source === "skill" || item.source === "attachment" ? `${item.source}:${item.id}` : item.source;
-      const cut = cutText(item.text);
-      const entry = item.entry(cut.text);
-      const size = jsonBytes(entry) + 1;
       const original = item.target === "user_messages" && item.order < 0;
-      if (!blocked && size <= remaining && (!original || size <= historyRoom)) {
-        remaining -= size;
-        if (original) {
-          historyRoom -= size;
-          restored.add(item.text);
+      if (!blocked && (!original || historyRoom > 0)) {
+        const cut = cutText(item.text);
+        const entry = item.entry(cut.text);
+        const size = jsonBytes(entry) + 1;
+        if (size <= remaining && (!original || size <= historyRoom)) {
+          remaining -= size;
+          if (original) {
+            historyRoom -= size;
+            restored.add(item.text);
+          }
+          lists[item.target].push({ order: item.order, entry });
+          if (cut.omitted !== undefined) {
+            coverage.push({ source: item.source, id: safeLabel(item.id), status: "cut", characters: codePoints(cut.omitted) });
+            leftovers.push({ source: label, order: item.order, text: cut.omitted });
+          }
+          continue;
         }
-        lists[item.target].push({ order: item.order, entry });
-        if (cut.omitted !== undefined) {
-          coverage.push({ source: item.source, id: safeLabel(item.id), status: "cut", characters: Array.from(cut.omitted).length });
-          leftovers.push({ source: label, order: item.order, text: cut.omitted });
-        }
-        continue;
       }
       if (original) historyRoom = 0;
       else blocked = true;
-      if (item.target === "user_messages" || item.target === "prior_refusals" || item.target === "delegated_task") {
+      if (item.target === "prior_refusals" || item.target === "delegated_task") {
         incompleteHistory = true;
       }
-      coverage.push({ source: item.source, id: safeLabel(item.id), status: "omitted", characters: Array.from(item.text).length });
+      coverage.push({ source: item.source, id: safeLabel(item.id), status: "omitted", characters: codePoints(item.text) });
       leftovers.push({ source: label, order: item.order, text: item.text });
     }
   }
@@ -1246,8 +1273,9 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   for (const leftover of leftovers) {
     let taken = 0;
     for (const raw of leftover.text.split("\n")) {
+      if (taken === MAX_EXCERPTS_PER_ITEM) break;
       const line = raw.trim();
-      if (!line || taken === MAX_EXCERPTS_PER_ITEM) continue;
+      if (!line) continue;
       const named = names(line);
       if (!named && !RESTRICTION.test(line)) continue;
       const text = line.length > MAX_EXCERPT_CHARS ? `${Array.from(line).slice(0, MAX_EXCERPT_CHARS).join("")}…` : line;
@@ -1266,13 +1294,16 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     const excerpt = { source, text };
     const added = jsonBytes(excerpt) + 1;
     if (size + added > input.budget) {
-      dropped += Array.from(text).length;
+      dropped += codePoints(text);
       continue;
     }
     built.restriction_excerpts.push(excerpt);
     size += added;
   }
-  if (dropped) built.coverage.push({ source: "restriction_excerpts", id: null, status: "omitted", characters: dropped });
+  if (dropped) {
+    incompleteHistory = true;
+    built.coverage.push({ source: "restriction_excerpts", id: null, status: "omitted", characters: dropped });
+  }
   const hash = createHash("sha256")
     .update(JSON.stringify({ ids: target.ids, rootIDs: root?.ids ?? null, previous: previous.map((entry) => entry.id), state: built }));
   return {
