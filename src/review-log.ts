@@ -32,6 +32,25 @@ function stateDirectory(): string {
 
 export const reviewLogPath = (): string => path.join(stateDirectory(), "permission-review.jsonl");
 
+/**
+ * Formats an epoch timestamp in milliseconds as an RFC 3339 timestamp in the
+ * host's local timezone (e.g. `2026-12-23T16:52:06.395+01:00`, or `Z` in UTC).
+ */
+export function formatLocalTimestamp(ms: number): string {
+  const date = new Date(ms);
+  const pad = (value: number, width = 2) => String(value).padStart(width, "0");
+  const offsetMin = -date.getTimezoneOffset();
+  const absOffset = Math.abs(offsetMin);
+  const tz =
+    offsetMin === 0
+      ? "Z"
+      : `${offsetMin > 0 ? "+" : "-"}${pad(Math.floor(absOffset / 60))}:${pad(absOffset % 60)}`;
+  return (
+    `${pad(date.getFullYear(), 4)}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}${tz}`
+  );
+}
+
 /** Fixed codes, numbers and identifiers only in the decision log; see above. */
 export type ReviewRecordValue =
   | string | number | boolean | null | readonly string[]

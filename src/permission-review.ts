@@ -50,7 +50,7 @@ import {
   type ReviewFetch,
   type ReviewUsage,
 } from "./review-judge.ts";
-import { fileReviewLog, reviewLogPath, type ReviewLogWriter, type ReviewRecord } from "./review-log.ts";
+import { fileReviewLog, formatLocalTimestamp, reviewLogPath, type ReviewLogWriter, type ReviewRecord } from "./review-log.ts";
 import {
   formatPermissionMessage,
   MAX_EFFECT_CHARS,
@@ -396,7 +396,7 @@ export async function setupPermissionReview(
   let logFailureReported = false;
   const record = (fields: ReviewRecord) => {
     try {
-      dependencies.record({ time: new Date(dependencies.now()).toISOString(), pid: process.pid, mode, ...fields });
+      dependencies.record({ time: formatLocalTimestamp(dependencies.now()), pid: process.pid, mode, ...fields });
       logWritable = true;
     } catch {
       logWritable = false;
@@ -406,8 +406,19 @@ export async function setupPermissionReview(
     }
   };
 
+  const locationID =
+    location !== undefined
+      ? createHash("sha256").update(path.resolve(location)).digest("hex").slice(0, 12)
+      : null;
+  const projectID = safeID(ctx.location?.project?.id);
+  const workspaceID = safeID(ctx.location?.workspaceID);
+
   const unavailable = (line: string) => {
-    record({ event: "unavailable", notice: line });
+    record({
+      event: "unavailable",
+      ...(locationID ? { locationID } : {}),
+      notice: line,
+    });
     say(line);
   };
 
@@ -1004,6 +1015,7 @@ export async function setupPermissionReview(
                 event: "reply",
                 reply: data!.reply as string,
                 action: safeAction(request.action),
+                locationID,
                 sessionID: safeID(request.sessionID),
                 messageID: safeID(request.messageID),
                 callID: safeID(request.callID),
@@ -1125,6 +1137,7 @@ export async function setupPermissionReview(
           promptVersion: PROMPT_VERSION,
           reviewID,
           elapsedMs: dependencies.now() - started,
+          locationID,
           sessionID: safeID(evaluation.sessionID),
           messageID: safeID(evaluation.source?.messageID),
           callID: safeID(evaluation.source?.id),
@@ -1180,6 +1193,7 @@ export async function setupPermissionReview(
         promptVersion: PROMPT_VERSION,
         reviewID,
         elapsedMs: dependencies.now() - started,
+        locationID,
         sessionID: safeID(evaluation.sessionID),
         messageID: safeID(evaluation.source?.messageID),
         callID: safeID(evaluation.source?.id),
@@ -1205,9 +1219,12 @@ export async function setupPermissionReview(
 
   if (!live) return () => stop("unloaded");
   record({
-    event: "start",
+    event: "plugin.start",
     backend: settings.backend ?? null,
     model: backend.model,
+    ...(projectID ? { projectID } : {}),
+    ...(workspaceID ? { workspaceID } : {}),
+    locationID,
     guardVersion: GUARD_REVISION,
     hostVersion: safeVersion(ctx.app?.version),
     promptVersion: PROMPT_VERSION,
