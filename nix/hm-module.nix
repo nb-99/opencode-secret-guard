@@ -260,63 +260,25 @@ in
         ];
         default = "off";
         description = ''
-          Optional review of OpenCode V2 shell `ask` prompts by a model.
+          Optional review of OpenCode V2 `ask` permission prompts by a model.
           `observe` reports a judgment and still asks you; `auto` may allow one
           request once. Review never denies. See `docs/permission-review.md`.
         '';
       };
 
-      logPayloads = mkOption {
-        type = types.bool;
-        default = false;
-        description = "Log review requests, responses and delivered root user messages locally, even when no review follows.";
-      };
-
-      confidenceThreshold = mkOption {
-        type = types.number;
-        default = 0.9;
-        description = ''
-          Above 0.5 and at most 1. Authorization and scope answers must reach
-          it; confirmation and impact answers must stay at or below one minus it.
-        '';
-      };
-
       backend = mkOption {
-        type = types.enum [
-          "jev"
-          "opencode"
-          "endpoint"
-        ];
-        default = "jev";
+        type = types.nullOr (
+          types.enum [
+            "opencode"
+            "endpoint"
+          ]
+        );
+        default = null;
         description = ''
-          `jev` uses Jev through OpenCode Zen and your saved OpenCode key.
-          `opencode` uses a model OpenCode can reach (OpenCode 2.2.5 or later)
-          and needs `opencode.model`. `endpoint` uses an OpenAI-compatible
-          server and needs the `endpoint` block. Both blocks select an `api`.
-        '';
-      };
-
-      toasts = mkOption {
-        type = types.enum [
-          "all"
-          "attention"
-        ];
-        default = "attention";
-        description = ''
-          `attention` shows only completed reviews that need you, such as a
-          manual approval or a failure; progress and automatic approvals stay
-          in the sidebar. `all` shows a toast for every review phase.
-        '';
-      };
-
-      restrictionScreen = mkOption {
-        type = types.bool;
-        default = true;
-        description = ''
-          When evidence does not fit the review request, ask the same review
-          backend which left-out chunks state rules for the agent, and send
-          those chunks unchanged. A failure only loses the extra excerpts,
-          except when restored pre-compaction history was omitted (`history-incomplete`).
+          Required when `mode` is not `off`. `opencode` uses a model OpenCode
+          can reach and needs the `opencode` block. `endpoint` uses an
+          OpenAI-compatible `/chat/completions` server and needs the `endpoint`
+          block.
         '';
       };
 
@@ -326,32 +288,10 @@ in
             options = {
               model = mkOption {
                 type = types.str;
-                example = "opencode/jev-1.13-free";
+                example = "github-copilot/gpt-6-luna#low";
                 description = ''
-                  A model OpenCode can reach, as `provider/model`, with an optional
-                  `#variant`. A decision model, such as `opencode/jev-1.13-free`,
-                  for `api = "decisions"`; a chat model, such as
-                  `github-copilot/gpt-6-luna#low`, for `api = "text"`.
-                '';
-              };
-              complexModel = mkOption {
-                type = types.nullOr types.str;
-                default = null;
-                example = "github-copilot/claude-haiku-5.5#low";
-                description = ''
-                  Optional model for complex reviews. It must support the same API as
-                  `model`. The reviewer selects one model before screening or judging.
-                '';
-              };
-              api = mkOption {
-                type = types.enum [
-                  "decisions"
-                  "text"
-                ];
-                default = "decisions";
-                description = ''
-                  `decisions` asks a decision model for probabilities. `text` asks
-                  a chat model to write the scores itself; they are less reliable.
+                  A model OpenCode can reach, as `provider/model`, with an
+                  optional `#variant`.
                 '';
               };
               deadlineMs = mkOption {
@@ -362,7 +302,7 @@ in
               maxRequestBytes = mkOption {
                 type = types.nullOr (types.ints.between 32000 360000);
                 default = null;
-                description = "The largest review request in bytes; null keeps the default of 48000.";
+                description = "The largest review request in bytes; null keeps the backend default.";
               };
             };
           }
@@ -378,7 +318,7 @@ in
               baseURL = mkOption {
                 type = types.str;
                 example = "http://127.0.0.1:11434/v1";
-                description = "HTTPS, or HTTP on `localhost`, `127.0.0.1` or `[::1]`, without credentials.";
+                description = "Base URL ending before `/chat/completions`: HTTPS, or HTTP on `localhost`, `127.0.0.1` or `[::1]`, without credentials.";
               };
               model = mkOption {
                 type = types.str;
@@ -399,27 +339,10 @@ in
                 default = 20000;
                 description = "Review deadline in milliseconds.";
               };
-              api = mkOption {
-                type = types.enum [
-                  "systemone"
-                  "decisions"
-                  "text"
-                ];
-                default = "text";
-                description = ''
-                  `text` posts to `{baseURL}/chat/completions`. `decisions` posts to
-                  `{baseURL}/decisions`, the OpenAI Decisions API. `systemone` posts
-                  to `{baseURL}/systemone`, the System One API that Jev and local
-                  decision-model servers use.
-                '';
-              };
               maxRequestBytes = mkOption {
                 type = types.nullOr (types.ints.between 32000 360000);
                 default = null;
-                description = ''
-                  The largest review request in bytes; null keeps the default:
-                  160000 for `systemone`, 48000 otherwise.
-                '';
+                description = "The largest review request in bytes; null keeps the backend default.";
               };
             };
           }
@@ -477,7 +400,16 @@ in
   };
 
   config = mkIf cfg.enable {
-    assertions =
+    assertions = [
+      {
+        assertion = cfg.permissionReview.mode == "off" || cfg.permissionReview.backend != null;
+        message = ''
+          programs.opencode-secret-guard.permissionReview.backend must be set
+          when permissionReview.mode is not "off".
+        '';
+      }
+    ]
+    ++
       map
         (block: {
           assertion = (cfg.permissionReview.backend == block) == (cfg.permissionReview.${block} != null);

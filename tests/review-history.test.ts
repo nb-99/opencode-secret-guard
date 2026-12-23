@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createReviewHistory, MAX_ENTRIES, MAX_ENTRY_CHARS, MAX_PENDING, MAX_SESSIONS } from "../src/review-history.ts";
-import { credentialCheck, parseContext, type UserEntry } from "../src/review-evidence.ts";
+import { credentialCheck, parseContext } from "../src/review-evidence.ts";
 
 const credentials = credentialCheck({ secretEnvironment: [], secretEnvironmentPatterns: [] });
 const ROOT = { id: "ses_root", location: { directory: "/repo" } };
@@ -10,20 +10,24 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function setup(session: Record<string, unknown> = ROOT) {
   let window: unknown[] = [];
-  const persisted: Array<[string, UserEntry]> = [];
   const gates: Array<() => void> = [];
   let hold = false;
+  let gets = 0;
   const sessions = {
-    get: async ({ sessionID }: { sessionID: string }) => session === ROOT ? { ...ROOT, id: sessionID } : session,
+    get: async ({ sessionID }: { sessionID: string }) => {
+      gets++;
+      return session === ROOT ? { ...ROOT, id: sessionID } : session;
+    },
     context: async () => {
       const seen = window;
       if (hold) await new Promise<void>((resolve) => gates.push(resolve));
       return seen;
     },
   };
-  const history = createReviewHistory(sessions, "/repo", credentials, (id, entry) => persisted.push([id, entry]));
+  const history = createReviewHistory(sessions, "/repo", credentials);
   return {
-    history, persisted,
+    history,
+    gets: () => gets,
     set: (next: unknown[]) => { window = next; },
     hold: (value: boolean) => { hold = value; },
     release: async () => {
@@ -73,7 +77,6 @@ describe("review history", () => {
     h.set([compaction("c1", "[User]: push it"), user("m0", "earlier"), user("m2", "ok")]);
     await h.deliver("m2");
     expect(h.prior([compaction("c2"), user("m3", "next")])).toEqual([]);
-    expect(h.persisted.map(([, entry]) => entry.text)).toEqual(["ok"]);
   });
 
   test("a lost delivery prevents replaying a suffix", async () => {
@@ -114,7 +117,6 @@ describe("review history", () => {
       const h = setup(session);
       h.set([user("m1", "push it")]);
       await h.deliver("m1");
-      expect(h.persisted).toEqual([]);
       expect(h.prior([compaction("c1")])).toEqual([]);
     }
   });
@@ -148,7 +150,6 @@ describe("review history", () => {
     await h.deliver("m1");
     h.history.event("session.revert.staged", { sessionID: "ses_root" });
     await h.release();
-    expect(h.persisted).toEqual([]);
     expect(h.prior([compaction("c1"), user("m2", "x")])).toEqual([]);
   });
 
@@ -204,7 +205,6 @@ describe("review history", () => {
       if (i === MAX_ENTRIES - 1) expect(h.prior([compaction("c1")])).toHaveLength(MAX_ENTRIES);
       if (i >= MAX_ENTRIES) expect(h.prior([compaction("c1")])).toEqual([]);
     }
-    expect(h.persisted.map(([, entry]) => entry.id)).toEqual(all.map((message) => message.id));
     h.history.event("session.revert.committed", { sessionID: "ses_root" });
     h.set([user("new", "run tests")]);
     await h.deliver("new");
@@ -221,7 +221,6 @@ describe("review history", () => {
       await h.deliver("m1");
       h.set([user("m1", "be careful"), { ...user("m2", "push this branch"), ...extra }]);
       await h.deliver("m2");
-      expect(h.persisted.map(([, entry]) => entry.id)).toEqual(["m1", "m2"]);
       expect(h.prior([compaction("c1")])).toEqual([]);
       h.set([user("m3", "Push the changes.")]);
       await h.deliver("m3");
@@ -243,8 +242,6 @@ describe("review history", () => {
     await h.deliver("m1");
     h.set([user("m2", "wait for ghp_abcdefghijklmnopqrstuvwxyz0123456789 now")]);
     await h.deliver("m2");
-    expect(h.persisted).toHaveLength(2);
-    expect(h.persisted[1]![1].text).not.toContain("ghp_");
     expect(h.prior([compaction("c1")])).toEqual([]);
   });
 
@@ -253,10 +250,11 @@ describe("review history", () => {
     h.history.dispose();
     h.set([user("m1", "a")]);
     await h.deliver("m1");
-    expect(h.persisted).toEqual([]);
+    expect(h.gets()).toBe(0);
+    expect(h.prior([compaction("c1")])).toEqual([]);
   });
 
-  test("stops reading invalidated sessions when payload persistence is disabled", async () => {
+  test("stops reading invalidated sessions", async () => {
     let gets = 0;
     let contexts = 0;
     const window: unknown[] = [user("m1", "check parser")];
@@ -304,42 +302,46 @@ describe("review history", () => {
 
   test("stale sessions.get resolving after session.moved does not poison the ignored cache", async () => {
     let releaseFirstGet!: () => void;
-    let gets = 0;
+    let moveGets = 0;
     let directory = "/other";
-    const persisted: string[] = [];
     const history = createReviewHistory(
       {
         get: async ({ sessionID }) => {
-          gets++;
-          if (gets === 1) {
-            const loc = directory;
-            await new Promise<void>((resolve) => { releaseFirstGet = resolve; });
-            return { id: sessionID, location: { directory: loc } };
+          if (sessionID === "ses_move") {
+            moveGets++;
+            if (moveGets === 1) {
+              const loc = directory;
+              await new Promise<void>((resolve) => { releaseFirstGet = resolve; });
+              return { id: sessionID, location: { directory: loc } };
+            }
+            return { id: sessionID, location: { directory } };
           }
-          return { id: sessionID, location: { directory } };
+          return { id: sessionID, location: { directory: "/repo" } };
         },
         context: async () => [user("m2", "deploy")],
       },
       "/repo",
       credentials,
-      (_sessionID, entry) => persisted.push(entry.text),
     );
     history.event("session.inbox.delivered", { sessionID: "ses_move", inboxID: "m1" });
     directory = "/repo";
     history.event("session.moved", { sessionID: "ses_move" });
     releaseFirstGet();
     await flush();
+    // Evict the invalidated ses_move entry so a later delivery would only be skipped if ignored was poisoned.
+    for (let i = 0; i < MAX_SESSIONS; i++) {
+      history.event("session.inbox.delivered", { sessionID: `ses_${i}`, inboxID: "m2" });
+    }
+    await flush();
     history.event("session.inbox.delivered", { sessionID: "ses_move", inboxID: "m2" });
     await flush();
     history.dispose();
-    expect(gets).toBe(2);
-    expect(persisted).toEqual(["deploy"]);
+    expect(moveGets).toBe(2);
   });
 
-  test("persists readable messages from a partially compacted batch while still failing closed", async () => {
+  test("fails closed on a partially compacted batch", async () => {
     let releaseFirst!: () => void;
     let reads = 0;
-    const persisted: Array<string | null> = [];
     const history = createReviewHistory(
       {
         get: async ({ sessionID }) => ({ ...ROOT, id: sessionID }),
@@ -354,7 +356,6 @@ describe("review history", () => {
       },
       "/repo",
       credentials,
-      (_sessionID, entry) => persisted.push(entry.id),
     );
     history.event("session.inbox.delivered", { sessionID: "ses_root", inboxID: "m1" });
     await flush();
@@ -362,8 +363,7 @@ describe("review history", () => {
     history.event("session.inbox.delivered", { sessionID: "ses_root", inboxID: "m3" });
     releaseFirst();
     await flush();
-    expect(persisted).toEqual(["m1", "m3"]);
-    expect(history.prior("ses_root", parseContext([compaction("c1"), user("m3", "Summarize the results.")], credentials))).toEqual([]);
+    expect(history.prior("ses_root", parseContext([compaction("c1"), user("m3", "Summarize the results.")]))).toEqual([]);
     history.dispose();
   });
 

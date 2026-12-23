@@ -13,15 +13,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@opentui/core": "0.9.13",
-    "@opentui/solid": "0.9.17",
     "@types/node": "26.6.11",
-    "solid-js": "1.9.20",
     "typescript": "7.0.2"
-  },
-  "peerDependencies": {
-    "@opentui/core": ">=0.6.8",
-    "@opentui/solid": ">=0.6.8",
-    "solid-js": ">=1.9.12"
   }
 }

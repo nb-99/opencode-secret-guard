@@ -1,7 +1,6 @@
 { pkgs, package }:
 
 let
-  tuiTypes = pkgs.callPackage ./tui-types.nix { };
   testSource = pkgs.runCommand "secret-guard-integration-source" { } ''
     mkdir -p "$out/node_modules"
     cp -r ${../src} "$out/src"
@@ -15,7 +14,6 @@ let
     ''}
     cp ${../bin/opencode-secret-guard} "$out/bin/opencode-secret-guard"
     ln -s ${package}/lib/node_modules/zod "$out/node_modules/zod"
-    ln -s ${tuiTypes.solidJs} "$out/node_modules/solid-js"
   '';
   testPolicy = import ./test-policy.nix { inherit pkgs; };
 in

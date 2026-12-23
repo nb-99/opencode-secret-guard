@@ -77,80 +77,19 @@ contracts that were checked against the [v2.0.20][v2.0.20-tag] and
   [Context loading][v2-session-store] starts at the
   [latest completed compaction][v2-session-history]. A session's `parentID`
   and `fork` identify subagent sessions and forks. See the
-  [review evidence](permission-review.md#evidence) for what the reviewer reads.
-- `integration.connection.active` and `resolve` return the saved credential
-  for an integration ([source][v2-integration]).
+  [context and safeguards](permission-review.md#context-and-safeguards) for what the reviewer reads.
+- `generate.text` runs stateless structured-JSON review assessments for the
+  `opencode` backend.
 - `event.subscribe` streams host events ([source][v2-plugin-event]). The
   reviewer cancels reviews on `session.execution.interrupted`,
-  `session.deleted`, `session.moved` and `session.inbox.*` events, also in the
-  subagent sessions of that session ([source][v2-session-event]). It maps a
-  `permission.replied` rejection to its call through `permission.asked`, and
-  pauses review in that session until the user writes again
-  ([source][v2-schema-permission]).
+  `session.deleted`, `session.moved`, `session.inbox.*`, and
+  `session.revert.*` events, also in the subagent sessions of that session
+  ([source][v2-session-event]). It maps a `permission.replied` rejection to
+  its call through `permission.asked`, and pauses review in that session
+  until the user writes again ([source][v2-schema-permission]).
 - A plugin's `setup` may return a cleanup function
   ([source][v2-plugin-cleanup]); the guard returns the reviewer's, which
-  closes its event subscription and disposes its review RPC registration and
-  in-memory status store.
-
-### TUI review dependencies
-
-The review sidebar and notifications use supported plugin contracts checked
-against the [V2.1.4][v2.1.4-tag] source. No custom OpenCode build is required.
-
-- `Host.resolve` loads `lib/tui.ts` beside the server entry
-  ([source][v2-tui-host]). The TUI appends a `sidebar.content` section through
-  `ctx.ui.slot` ([contract][v2-tui-context], [slot mount][v2-tui-sidebar]).
-  The section mounts with the visible sidebar and may require scrolling.
-  On V2.5.1, `session.composer.top` also shows the [pending review](permission-review.md#permission-warnings)
-  independently of the sidebar.
-- The selectable `session.panel` slot opens explicitly in side or fullscreen mode
-  ([contract][v2-tui-context]). This plugin uses the sidebar instead.
-- The server registers `JevRpc` with ID `opencode-secret-guard.jev`.
-  Its only method, `snapshot`, reads status without changing permission decisions.
-  Its `review` events carry the same validated status fields
-  ([RPC documentation][v2-review-rpc]). Registration does not block reviewer setup.
-  Cleanup unregisters the RPC and clears the bounded 128-entry store.
-  A client disconnect does not clear server state; a server restart or unload does.
-- `ctx.data.listen` follows the host's reconnecting event bus for
-  `rpc.opencode-secret-guard.jev.review` and `server.connected`
-  ([data contract][v2-tui-context], [reconnection][v2-tui-connection]).
-  The generic RPC event is typed for `data.on`; `data.listen` can receive all event types.
-  The plugin does not create a direct `client.rpc(JevRpc).events.on` loop,
-  because that stream does not reconnect.
-- Public event locations expose `directory` only
-  ([`PublicRef`][v2-public-location]). The required nullable status field
-  `workspaceID` comes from the server's `ctx.location.workspaceID`.
-  The TUI checks the public directory and validated payload workspace ID.
-  Snapshot calls route through `client.rpc(JevRpc).snapshot` with the full
-  project location, including workspace routing, and the selected session ID.
-  Each call has a four-second abort deadline.
-- The mounted section reads a snapshot on mounting, session changes and
-  `server.connected`, without polling. Reconnection aborts pending reads and
-  clears the display cache before refresh. Snapshot reconciliation prunes
-  absent session review IDs and preserves newer live updates received during the read.
-  A separate live-only phase history deduplicates toasts.
-  Snapshots neither replay old toasts nor consume a later live completion toast.
-- The sidebar shows session totals and the latest review, with active reviews first.
-  Every incoming `ask` produces checking and completion status, including
-  skipped file, MCP and delegated-session requests. Only eligible shell-tool
-  `shell` and `external_directory` checks call Jev.
-  An off reviewer registers no RPC; the section remains empty until a snapshot
-  succeeds or a live status arrives. The mounting probe does not start polling.
-- Plain TypeScript calls Solid's `createComponent` and OpenTUI's `Dynamic`,
-  without JSX compilation or a bundled UI runtime. OpenCode supplies the shared
-  Solid/OpenTUI modules through OpenTUI's
-  [runtime plugin configuration][opentui-runtime-configure].
-  Development and typecheck dependencies pin the UI declarations separately.
-- `ctx.ui.toast.show` reports live phases according to `toasts` and includes fixed `Next:` remedy text.
-  A visible matching prompt replaces the completion toast.
-  The separate `permission.asked` listener still deduplicates decision-log and
-  payload-log warnings for 10 minutes. An automatic approval has no prompt,
-  so a failed log write can still lack a TUI log warning.
-
-The source retains a permission-note fallback for missing RPC, slots or `data.listen`.
-This is defensive, not a verified older-version requirement: the inspected
-[V2.0.20 TUI context][v2-old-tui-context] also has these APIs. See
-[sidebar behavior and limits](permission-review.md#tui-sidebar-and-notifications).
+  closes its event subscription and clears in-memory session state.
 
 ### Startup and shell checks
 
@@ -256,10 +195,6 @@ typecheck, unit, policy, package-layout and shell checks. Run
 `nix run .#integration` from a plain terminal for the macOS kernel suite;
 `sandbox-exec` cannot nest inside the agent's sandbox.
 
-Headless native review-panel rendering, reactive updates and cleanup have been verified.
-That evidence does not verify live OpenCode RPC or reconnection.
-Question-contract tests check request shape and wording, not live Jev interpretation.
-
 ### Remaining live checks
 
 V1 1.18.29 still needs directory loading and tool checks, including cleanup
@@ -283,18 +218,15 @@ because the submitted path became a plain space; unit tests cover it. A captured
 real glob/grep fixture would provide a regression check for rebuilt formatting.
 
 The [permission reviewer](permission-review.md) has unit tests with stubbed
-host APIs and System One. These tests do not validate every live combination
-of host APIs, credentials, review decisions or errors.
-The sidebar and notification implementation has not been deployed or checked
-in a live OpenCode TUI. Live RPC routing, disconnect recovery and sidebar
-presentation remain unverified. The confirmation wording has not been validated
-against live Jev responses, including summary-only ask-first restrictions.
+host APIs and judge responses. These tests do not validate every live
+combination of host APIs, credentials, model assessments, or errors.
 
 Reviewer stderr is not shown by default: the inspected V2.0.20 managed service
 discards it after startup (`packages/client/src/service-contender.ts`).
 A standalone server passes it through only with `--print-logs`
 (`packages/cli/src/services/standalone.ts`). Unlike the V2.0.20 desktop app,
-the V2.5.1 desktop approval dock displays permission request `message` notes.
+the V2.5.1 desktop approval dock displays permission request `message` notes
+([native permission prompts](permission-review.md#native-permission-prompts)).
 
 ## Source versions
 
@@ -304,29 +236,12 @@ Plugin path loading was also checked at the `v2` branch head with
 `@opencode/plugin` 2.0.19. The [V2 plugin docs][plugins] and
 [migration guide][migrate] describe the public API. The original live migration
 checks above used V2 2.0.20.
-Review UI, event routing and reconnect contracts were checked against the
-tagged V2.1.4 source. Shared UI runtime mappings were checked against OpenTUI
-0.6.8. The [permission warning](permission-review.md#permission-warnings) uses the
-TUI composer slot, desktop GUI bundle and phone push hook checked against
-[V2.5.1](https://github.com/anomalyco/opencode/tree/v2.5.1). On macOS, the 2.5.1
-TUI and desktop dock showed the same 55% warning for a simulated review. The
-desktop pill appeared above the dock. Rejecting the request on desktop cleared
-the TUI warning.
 
 [migrate]: https://opencode.ai/v2/docs/build/plugins/migrate-v1
 [plugins]: https://opencode.ai/v2/docs/build/plugins
 [v2-tag]: https://github.com/anomalyco/opencode/tree/v2.0.16
 [v2.0.20-tag]: https://github.com/anomalyco/opencode/tree/v2.0.20
 [v2.0.23-tag]: https://github.com/anomalyco/opencode/tree/v2.0.23
-[v2.1.4-tag]: https://github.com/anomalyco/opencode/tree/v2.1.4
-[v2-tui-host]: https://github.com/anomalyco/opencode/blob/v2.1.4/packages/plugin/src/host.ts
-[v2-tui-context]: https://github.com/anomalyco/opencode/blob/v2.1.4/packages/plugin/src/tui/context.ts
-[v2-old-tui-context]: https://github.com/anomalyco/opencode/blob/v2.0.20/packages/plugin/src/tui/context.ts
-[v2-tui-sidebar]: https://github.com/anomalyco/opencode/blob/v2.1.4/packages/tui/src/routes/session/sidebar.tsx#L69-L75
-[v2-tui-connection]: https://github.com/anomalyco/opencode/blob/v2.1.4/packages/client/src/solid/connection.ts
-[v2-public-location]: https://github.com/anomalyco/opencode/blob/v2.1.4/packages/schema/src/location.ts
-[v2-review-rpc]: https://opencode.ai/v2/docs/build/plugins/rpc
-[opentui-runtime-configure]: https://github.com/anomalyco/opentui/blob/v0.6.8/packages/solid/scripts/runtime-plugin-support-configure.ts
 [v1-tag]: https://github.com/anomalyco/opencode/tree/v1.18.33
 [v2-source]: https://github.com/anomalyco/opencode/blob/v2.0.16/packages/core/src/config/plugin/source.ts
 [v2-host]: https://github.com/anomalyco/opencode/blob/v2.0.16/packages/plugin/src/host.ts
@@ -341,7 +256,6 @@ the TUI warning.
 [v2-plugin-tool]: https://github.com/anomalyco/opencode/blob/v2.0.20/packages/plugin/src/promise/tool.ts
 [v2-plugin-shell]: https://github.com/anomalyco/opencode/blob/v2.0.20/packages/core/src/tool/plugin/shell.ts
 [v2-file-access]: https://github.com/anomalyco/opencode/blob/v2.0.20/packages/core/src/file-access.ts
-[v2-integration]: https://github.com/anomalyco/opencode/blob/v2.0.20/packages/plugin/src/promise/integration.ts
 [v2-session-message]: https://github.com/anomalyco/opencode/blob/v2.0.20/packages/schema/src/session-message.ts
 [v2-session-store]: https://github.com/anomalyco/opencode/blob/v2.0.20/packages/core/src/session/store.ts
 [v2-session-history]: https://github.com/anomalyco/opencode/blob/v2.0.20/packages/core/src/session/history.ts

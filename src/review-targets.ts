@@ -2,7 +2,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isInside } from "./paths.ts";
-import { Ineligible, within } from "./review-backends.ts";
+import { Ineligible, within } from "./review-judge.ts";
 import type { CredentialCheck } from "./review-evidence.ts";
 
 export interface TargetHost {

@@ -60,14 +60,6 @@ runCommand "opencode-secret-guard"
     + ''
       cp ${../src}/*.ts "$out/lib/"
       install -m644 ${buildInfo} "$out/lib/build-info.ts"
-      # Prebuilt CJS bundle for OpenCode 2.5.1+ desktop GUI (./gui-experimental).
-      ${bun}/bin/bun build "$out/lib/gui.ts" \
-        --target=browser \
-        --format=cjs \
-        --outfile="$out/lib/gui-experimental.cjs" \
-        --external=@opencode/plugin/gui \
-        --external=solid-js \
-        --external=solid-js/web
       mkdir -p "$out/lib/node_modules"
       ln -s ${zod} "$out/lib/node_modules/zod"
       cp ${../policy/default.json} "$out/share/opencode-secret-guard/default-policy.json"

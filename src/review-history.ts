@@ -11,9 +11,9 @@
  * Only observed deliveries are kept. Lost deliveries, refusals, reverts and
  * messages that cannot be retained intact invalidate the record. A suffix
  * could omit a restriction on later consent. Nothing is read from or written
- * to disk here; `persist` only feeds the diagnostic log.
+ * to disk here.
  */
-import { within } from "./review-backends.ts";
+import { within } from "./review-judge.ts";
 import type { ReviewContext } from "./permission-review.ts";
 import type { CredentialCheck, ParsedContext, UserEntry } from "./review-evidence.ts";
 
@@ -41,7 +41,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 interface Stored { readonly id: string; readonly text: string; readonly at?: number }
 
 interface SessionHistory {
-  /** Oldest first. Undefined after a gap: later deliveries are diagnostic only. */
+  /** Oldest first. Undefined after a gap or invalidation. */
   entries: Stored[] | undefined;
   /** Delivered ids not yet captured. */
   pending: Set<string>;
@@ -61,7 +61,6 @@ export function createReviewHistory(
   sessions: NonNullable<ReviewContext["session"]>,
   location: string,
   credentials: CredentialCheck,
-  persist?: (sessionID: string, entry: UserEntry) => void,
 ): ReviewHistory {
   const histories = new Map<string, SessionHistory>();
   const ignored = new Set<string>();
@@ -114,7 +113,7 @@ export function createReviewHistory(
     (session.parentID === undefined || session.parentID === null) &&
     (session.fork === undefined || session.fork === null);
 
-  const apply = (sessionID: string, history: SessionHistory, window: unknown[], wanted: Set<string>) => {
+  const apply = (history: SessionHistory, window: unknown[], wanted: Set<string>) => {
     const found = new Map<string, Record<string, unknown>>();
     const known = new Set(history.entries?.map((entry) => entry.id));
     // A new cache entry can be a returning session after eviction or a restart.
@@ -130,28 +129,26 @@ export function createReviewHistory(
     // Delivered, then compacted or removed before this read: its place in the order is unknown.
     if (found.size !== wanted.size) {
       history.entries = undefined;
-      if (!persist) return;
+      return;
     }
+    if (!history.entries) return;
     for (const [id, message] of found) {
       // Synthetic deliveries, such as a subagent's result, are not user messages.
       if (known.has(id) || message.type !== "user") continue;
       if (typeof message.text !== "string") {
         history.entries = undefined;
-        continue;
+        return;
       }
       const { text, removed } = credentials.removeLines(message.text);
       const created = isRecord(message.time) ? message.time.created : undefined;
       const entry: Stored = { id, text, ...(typeof created === "number" ? { at: created } : {}) };
-      if (persist && text.length <= MAX_ENTRY_CHARS) persist(sessionID, { index: history.entries?.length ?? 0, ...entry });
-      if (!history.entries) {
-        if (!persist) break;
-        continue;
-      }
       // Text alone can omit conditions in files or prompt skills.
       const extras = [message.files, message.skills].some((value) => value !== undefined && (!Array.isArray(value) || value.length > 0));
       if (removed || extras || text.length > MAX_ENTRY_CHARS || history.entries.length === MAX_ENTRIES) {
         history.entries = undefined;
-      } else history.entries.push(entry);
+        return;
+      }
+      history.entries.push(entry);
     }
   };
 
@@ -162,7 +159,7 @@ export function createReviewHistory(
       if (inFlight.get(sessionID) !== done) return;
       inFlight.delete(sessionID);
       const current = histories.get(sessionID);
-      if (!disposed && current && !current.reading && current.pending.size > 0 && (current.entries || persist)) {
+      if (!disposed && current && !current.reading && current.pending.size > 0 && current.entries) {
         void read(sessionID, current).catch(() => reset(current));
       }
     });
@@ -177,7 +174,7 @@ export function createReviewHistory(
     history.reading = true;
     try {
       while (history.pending.size > 0 && !inFlight.has(sessionID)) {
-        if (!history.entries && !persist) {
+        if (!history.entries) {
           history.pending.clear();
           return;
         }
@@ -201,7 +198,7 @@ export function createReviewHistory(
         // A reset during the read: its ids were cleared, and only later deliveries remain.
         if (generation !== history.generation) continue;
         for (const id of wanted) history.pending.delete(id);
-        if (Array.isArray(window)) apply(sessionID, history, window, wanted);
+        if (Array.isArray(window)) apply(history, window, wanted);
         else history.entries = undefined;
       }
     } finally {
@@ -229,10 +226,10 @@ export function createReviewHistory(
           return;
         }
         const history = track(sessionID);
-        if (!history.entries && !persist) return;
+        if (!history.entries) return;
         if (history.pending.size >= MAX_PENDING) {
           reset(history);
-          if (!persist) return;
+          return;
         }
         history.pending.add(data.inboxID);
         if (!history.reading && !inFlight.has(sessionID)) void read(sessionID, history).catch(() => reset(history));
