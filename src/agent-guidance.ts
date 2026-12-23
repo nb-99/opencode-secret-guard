@@ -46,9 +46,9 @@ const SHELL_GROUPS_GUIDANCE =
 
 const SIGNED_GIT_GUIDANCE =
   "Signed Git commits, tags, and merges read `~/.gnupg`, so they need Git's group. Run them as a call of their own, " +
-  "and write the message file in an earlier call. `gpg: signing failed: No secret key` means the call lost its group, " +
-  "not that the key is missing. A call whose last segment succeeds exits with 0, so the wrapper prints no note for " +
-  "an earlier failure.";
+  "and write the message file in an earlier call. `gpg: signing failed: No secret key` can mean the call lost its " +
+  "group rather than that the key is missing; check the wrapper's failure note before assuming a missing key. " +
+  "A call whose last segment succeeds exits with 0, so the wrapper prints no note for an earlier failure.";
 
 function failureHintGuidance(blocksSetuid: boolean): string {
   const setuid = blocksSetuid
@@ -98,8 +98,12 @@ function bubblewrapSection(config: GuardConfig, wslDrives: readonly string[]): s
     "- `sudo` fails, and `ps` and `pgrep` see only the command's own processes. Ask the user for host process information.",
   );
 
-  const allBinaries = new Set(Object.values(config.relaxationGroups).flatMap((group) => group.binaries));
-  const socketGroups = ["rex", "docker"].filter((binary) => allBinaries.has(binary));
+  const socketBinaries = new Set(
+    Object.values(config.relaxationGroups)
+      .filter((group) => Boolean(group) && group.allowSockets.length > 0)
+      .flatMap((group) => group.binaries),
+  );
+  const socketGroups = ["rex", "docker"].filter((binary) => socketBinaries.has(binary));
   if (socketGroups.length > 0) {
     const names = socketGroups.map((name) => `\`${name}\``).join(" and ");
     const errors: string[] = [];
@@ -111,7 +115,8 @@ function bubblewrapSection(config: GuardConfig, wslDrives: readonly string[]): s
     }
     bullets.push(
       `- ${names} commands reach their sockets only through their guard groups. Run ${names} as a call of their own ` +
-        `or with only inert filters. ${errors.join(" or ")} means the call lost its group, not that the service is down.`,
+        `or with only inert filters. ${errors.join(" or ")} can indicate that the call lost its group (as well as host ` +
+        "permission or service issues); check the wrapper's failure note before retrying.",
     );
   }
 

@@ -71,7 +71,11 @@ describe("buildAgentGuidance", () => {
         ...baseConfig,
         mode: "shell+files",
         cleanupRoot: null,
-        relaxationGroups: { git: baseConfig.relaxationGroups.git! },
+        relaxationGroups: {
+          vcs: baseConfig.relaxationGroups.vcs!,
+          // Empty allowSockets must not claim socket access for docker.
+          docker: { binaries: ["docker"], allowPaths: [], allowEnvironment: [], allowSockets: [] },
+        },
       },
       backend: { name: "bubblewrap", blocksSetuid: false },
       cleanupRegistered: false,
@@ -93,8 +97,8 @@ describe("buildAgentGuidance", () => {
         cleanupRoot: null,
         relaxationGroups: {
           ...baseConfig.relaxationGroups,
-          terminal: { binaries: ["rex"], allowPaths: [], allowEnvironment: [], allowSockets: [] },
-          oci: { binaries: ["docker"], allowPaths: [], allowEnvironment: [], allowSockets: [] },
+          terminal: { binaries: ["rex"], allowPaths: [], allowEnvironment: [], allowSockets: ["$XDG_RUNTIME_DIR/rex"] },
+          oci: { binaries: ["docker"], allowPaths: [], allowEnvironment: [], allowSockets: ["/var/run/docker.sock"] },
         },
       },
       backend: { name: "bubblewrap", blocksSetuid: false },
