@@ -1307,4 +1307,37 @@ describe("Section 3 security invariants", () => {
     expect(hFit.judgeCalls).toHaveLength(1);
     cFit!();
   });
+
+  test("records reply events only on the plugin instance that evaluated the prompt", async () => {
+    const owner = createHarness({
+      judge: async () => ({ text: wireAssessment({ risk: "critical", authorization: { level: "none" } }) }),
+    });
+    const bystander = createHarness();
+    const cleanOwner = await setupPermissionReview(owner.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), owner.deps);
+    const cleanBystander = await setupPermissionReview(bystander.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), bystander.deps);
+
+    await owner.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_1", tool: "shell", input: { command: "rm -rf build" } });
+    const ev = await owner.evaluate({ action: "shell", resources: ["rm -rf build"] });
+    expect(ev.effect).toBe("ask");
+
+    const askedEvent = {
+      type: "permission.asked",
+      data: { id: "req_1", sessionID: "ses_1", action: "shell", resources: ["rm -rf build"], source: { messageID: "msg_1", id: "call_1" } },
+    };
+    const repliedEvent = {
+      type: "permission.replied",
+      data: { sessionID: "ses_1", requestID: "req_1", reply: "once" },
+    };
+    owner.pushEvent(askedEvent);
+    bystander.pushEvent(askedEvent);
+    owner.pushEvent(repliedEvent);
+    bystander.pushEvent(repliedEvent);
+    await flushMicrotasks(10);
+
+    expect(owner.records.filter((r) => r.event === "reply")).toHaveLength(1);
+    expect(bystander.records.filter((r) => r.event === "reply")).toHaveLength(0);
+
+    cleanOwner!();
+    cleanBystander!();
+  });
 });
