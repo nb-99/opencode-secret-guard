@@ -5,15 +5,21 @@ useDefault = true
 
 [[allowlists]]
 description = "Synthetic password redaction fixtures in unit tests"
+condition = "AND"
+targetRules = [
+  "generic-password",
+]
 paths = [
   '''(^|/)tests/review-evidence\.test\.ts$''',
-]
-rules = [
-  "generic-password",
 ]
 
 [[allowlists]]
 description = "Historical synthetic redaction fixtures in unit test commits"
+condition = "AND"
+targetRules = [
+  "generic-api-key",
+  "private-key",
+]
 commits = [
   "1d7c33024cb219491a7c6c9b038be18b3998d188",
   "247a95545c7f13a2c026a73bd1508b81d6980d50",
