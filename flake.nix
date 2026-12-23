@@ -35,12 +35,13 @@
 
       # The kernel suite cannot apply a sandbox inside the Nix build sandbox, so
       # it is an app rather than a check.
-      apps = lib.genAttrs systems (system: {
-        integration =
-          let
-            pkgs = nixpkgs.legacyPackages.${system};
-          in
-          {
+      apps = lib.genAttrs systems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          integration = {
             type = "app";
             meta.description = "Kernel-level sandbox tests; must run outside a sandbox";
             program = "${
@@ -50,6 +51,43 @@
               }
             }/bin/test-secret-guard";
           };
+          scan = {
+            type = "app";
+            meta.description = "Scan the repository history and working tree for secrets with Betterleaks";
+            program = toString (
+              pkgs.writeShellScript "secret-guard-scan" ''
+                set -euo pipefail
+                config="''${1:-.betterleaks.toml}"
+                exec ${pkgs.betterleaks}/bin/betterleaks git --no-banner --redact --exit-code=1 -c "$config" .
+              ''
+            );
+          };
+          scan-staged = {
+            type = "app";
+            meta.description = "Scan staged git changes for secrets with Betterleaks";
+            program = toString (
+              pkgs.writeShellScript "secret-guard-scan-staged" ''
+                set -euo pipefail
+                config="''${1:-.betterleaks.toml}"
+                exec ${pkgs.betterleaks}/bin/betterleaks git --staged --no-banner --redact --exit-code=1 -c "$config" .
+              ''
+            );
+          };
+        }
+      );
+
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          packages = [
+            pkgs.actionlint
+            pkgs.betterleaks
+            pkgs.bun
+            pkgs.lefthook
+            pkgs.nixfmt
+            pkgs.shellcheck
+            pkgs.typescript
+          ];
+        };
       });
 
       homeManagerModules = rec {

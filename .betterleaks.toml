@@ -1,0 +1,24 @@
+title = "opencode-secret-guard"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic password redaction fixtures in unit tests"
+paths = [
+  '''(^|/)tests/review-evidence\.test\.ts$''',
+]
+rules = [
+  "generic-password",
+]
+
+[[allowlists]]
+description = "Historical synthetic redaction fixtures in unit test commits"
+commits = [
+  "1d7c33024cb219491a7c6c9b038be18b3998d188",
+  "247a95545c7f13a2c026a73bd1508b81d6980d50",
+  "f2974488a4b7faa2bc6b1c5163429ed4098f5744",
+]
+paths = [
+  '''(^|/)tests/permission-review\.test\.ts$''',
+]

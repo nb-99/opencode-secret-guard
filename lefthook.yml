@@ -1,0 +1,29 @@
+min_version: 1.10.10
+
+# pre-commit runs fast staged-file checks; pre-push mirrors CI's `nix flake check`.
+pre-commit:
+  parallel: true
+  commands:
+    betterleaks:
+      run: betterleaks git --staged --redact --no-banner --exit-code=1 -c .betterleaks.toml .
+      fail_text: "A possible staged secret was found."
+    nixfmt:
+      glob:
+        - "*.nix"
+        - "**/*.nix"
+      run: nixfmt --check {staged_files}
+    shellcheck:
+      glob:
+        - "bin/opencode-secret-guard"
+        - "*.sh"
+        - "**/*.sh"
+      run: shellcheck --severity=warning {staged_files}
+    actionlint:
+      glob: ".github/workflows/*.{yml,yaml}"
+      run: actionlint {staged_files}
+
+pre-push:
+  parallel: false
+  jobs:
+    - name: flake-check
+      run: nix flake check -L
