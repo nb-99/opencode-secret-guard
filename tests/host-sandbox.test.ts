@@ -10,26 +10,29 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { loadConfig } from "../src/policy.ts";
 import { hostSandbox } from "../src/sandbox.ts";
-import { createV1Hooks } from "../src/v1.ts";
+import { setupV2 } from "../src/v2.ts";
+import { host as fakeHost } from "./support.ts";
 
 const policyPath = process.env.OPENCODE_SECRET_GUARD_CONFIG;
 if (!policyPath) throw new Error("OPENCODE_SECRET_GUARD_CONFIG must be set");
 const config = loadConfig(policyPath);
 const host = hostSandbox();
 const start = (mode: "files-only" | "shell+files") =>
-  createV1Hooks({ ...config, mode }, path.join(os.tmpdir(), "package", "lib"), os.tmpdir());
+  setupV2(fakeHost(os.tmpdir()).ctx, { ...config, mode }, path.join(os.tmpdir(), "package", "lib"));
 
 describe(`this host's sandbox (${host.backend?.name ?? "none"})`, () => {
-  test("files-only starts", () => {
-    expect(() => start("files-only")).not.toThrow();
+  test("files-only starts", async () => {
+    await expect(start("files-only")).resolves.toBeUndefined();
   });
 
-  test.if(host.backend === null)("shell+files refuses to start, naming why", () => {
+  test.if(host.backend === null)("shell+files refuses to start, naming why", async () => {
     const reason = host.backend === null ? host.reason : "";
-    expect(() => start("shell+files")).toThrow(`needs a shell sandbox, but this ${process.platform} host has none: ${reason}`);
+    await expect(start("shell+files")).rejects.toThrow(
+      `needs a shell sandbox, but this ${process.platform} host has none: ${reason}`,
+    );
   });
 
-  test.if(host.backend !== null)("shell+files starts", () => {
-    expect(() => start("shell+files")).not.toThrow();
+  test.if(host.backend !== null)("shell+files starts", async () => {
+    await expect(start("shell+files")).resolves.toBeUndefined();
   });
 });

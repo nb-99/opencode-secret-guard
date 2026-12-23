@@ -1,14 +1,12 @@
 /**
- * Directory entry point: V2 calls `setup`, V1 >=1.18.29 calls `server`.
+ * OpenCode V2 plugin entry point (`setup`).
  * Local structural types avoid vendoring the host SDK dependencies for the
- * hermetic typecheck. Adapters validate tool payloads at runtime instead.
- * See docs/v2-migration.md for versioned contracts and verification evidence.
+ * hermetic typecheck. The V2 adapter validates tool payloads at runtime instead.
  */
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { hostDirectory, startupFailure } from "./guard.ts";
+import { startupFailure } from "./guard.ts";
 import { aliasPatternDiagnostics, configPath, loadConfig } from "./policy.ts";
-import { createRefusingV1Hooks, createV1Hooks } from "./v1.ts";
 import { setupRefusingV2, setupV2 } from "./v2.ts";
 import type { V2Context } from "./v2.ts";
 
@@ -33,14 +31,6 @@ export default {
       return await setupV2(ctx, loadPluginPolicy(), MODULE_DIRECTORY);
     } catch (error) {
       await setupRefusingV2(ctx, startupFailure(error));
-    }
-  },
-
-  server: async (input: { directory?: unknown }) => {
-    try {
-      return createV1Hooks(loadPluginPolicy(), MODULE_DIRECTORY, hostDirectory(input?.directory));
-    } catch (error) {
-      return createRefusingV1Hooks(startupFailure(error));
     }
   },
 };

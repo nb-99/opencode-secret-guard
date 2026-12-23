@@ -309,12 +309,12 @@ export async function setupV2(
 }
 
 /**
- * Registers `cleanup_temp`. Like V1's `context.ask`, `ctx.permission.assert`
- * requests `edit` for every path the call would delete, so the session's
- * permission rules decide: an allow runs it without a prompt, and a deny or a
- * rejection fails the call before anything is deleted. A host without the
- * API, or one that rejects the registration, leaves the guard running without
- * it. V2 logs a definition it skips as invalid itself; that does not reach here.
+ * Registers `cleanup_temp`. `ctx.permission.assert` requests `edit` for every
+ * path the call would delete, so the session's permission rules decide: an
+ * allow runs it without a prompt, and a deny or a rejection fails the call
+ * before anything is deleted. A host without the API, or one that rejects the
+ * registration, leaves the guard running without it. V2 logs a definition it
+ * skips as invalid itself; that does not reach here.
  */
 async function registerCleanup(ctx: V2Context, guardConfig: GuardConfig): Promise<void> {
   const permission = ctx.permission;
@@ -326,8 +326,7 @@ async function registerCleanup(ctx: V2Context, guardConfig: GuardConfig): Promis
     );
     return;
   }
-  // V1's shell gate has no V2 counterpart: this runs only after the guard's hooks are registered.
-  const tool = createCleanupTool(guardConfig, () => true);
+  const tool = createCleanupTool(guardConfig);
   try {
     await transform((editor) =>
       editor.add({

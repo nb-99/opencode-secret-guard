@@ -106,22 +106,15 @@ describe("cleanup targets", () => {
 
 describe("cleanup tool and profile", () => {
   test("rejects malformed arguments inside execute", async () => {
-    const tool = createCleanupTool({ ...base, cleanupRoot: root }, () => true);
+    const tool = createCleanupTool({ ...base, cleanupRoot: root });
     const context = { abort: new AbortController().signal, ask: async () => { throw new Error("must not ask"); } };
     for (const input of [{ paths: [] }, { paths: ["job"], command: "anything" }, { paths: [3] }]) {
       await expect(tool.execute(input, context)).rejects.toThrow();
     }
   });
-  test("refuses execution before shell configuration is validated", async () => {
-    const tool = createCleanupTool({ ...base, cleanupRoot: root }, () => false);
-    await expect(tool.execute({ paths: ["job"] }, {
-      abort: new AbortController().signal,
-      ask: async () => { throw new Error("must not ask"); },
-    })).rejects.toThrow("has not been validated");
-  });
   test("asks for approval only after the backend has confined the planned entries", async () => {
     const backend = fakeBackend();
-    const tool = createCleanupTool({ ...base, cleanupRoot: root }, () => true);
+    const tool = createCleanupTool({ ...base, cleanupRoot: root });
     const asked = host.during({ backend }, () => tool.execute({ paths: ["job"] }, {
       abort: new AbortController().signal,
       ask: async () => { throw new Error("denied"); },

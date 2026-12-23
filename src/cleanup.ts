@@ -175,15 +175,13 @@ function runCleanup(sandbox: string[], plan: CleanupPlan, config: GuardConfig, s
   });
 }
 
-export function createCleanupTool(config: GuardConfig, shellValidated: () => boolean) {
+export function createCleanupTool(config: GuardConfig) {
   return {
     description: "Delete specific temporary files or task subdirectories beneath the configured cleanup root. " +
       "Paths are relative to that root; no shell syntax, root deletion, traversal, or operand symlinks. " +
       "Requires edit permission and kernel confinement. Secret files stay protected; failures may be partial.",
-    args: argsSchema.shape,
     async execute(input: unknown, context: CleanupContext): Promise<string> {
       const { paths } = argsSchema.parse(input);
-      if (!shellValidated()) fail("the configured guard shell has not been validated");
       if (config.mode !== "shell+files" || !config.cleanupRoot) fail("guarded cleanup is disabled");
       const backend = selectBackend(config)!;
       context.abort.throwIfAborted();

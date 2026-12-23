@@ -3,13 +3,13 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createV1Hooks } from "../src/v1.ts";
+import { setupV2 } from "../src/v2.ts";
 import { loadConfig } from "../src/policy.ts";
 import type { GuardConfig } from "../src/policy.ts";
 import { classifyPath } from "../src/predicate.ts";
 import { profilePath } from "../src/sandbox-exec.ts";
 import { PACKAGE_DIRECTORY, isTamperProtected, protectedNodes, tamperTargets, writablePathDirectories } from "../src/tamper.ts";
-import { stubHostSandbox } from "./support.ts";
+import { host, stubHostSandbox } from "./support.ts";
 
 const policyPath = process.env.OPENCODE_SECRET_GUARD_CONFIG;
 if (!policyPath) throw new Error("OPENCODE_SECRET_GUARD_CONFIG must be set");
@@ -19,9 +19,6 @@ let repo: string;
 let config: GuardConfig;
 let previousXdg: string | undefined;
 stubHostSandbox();
-
-/** The V1 hooks for a project at `repo`, installed under the fixture. */
-const v1 = (guardConfig: GuardConfig, moduleDirectory: string) => createV1Hooks(guardConfig, moduleDirectory, repo);
 
 beforeAll(() => {
   fixture = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "secret-guard-tamper-")));
@@ -293,14 +290,15 @@ describe("the file-tool predicate distinguishes reads from writes", () => {
   });
 
   test("every write tool is refused on a protected path and the error says why", async () => {
-    const hooks = v1(config, path.join(fixture, "package", "lib"));
+    const fake = host(repo);
+    await setupV2(fake.ctx, config, path.join(fixture, "package", "lib"));
     for (const tool of ["edit", "write", "patch"]) {
       await expect(
-        hooks["tool.execute.before"]({ tool }, { args: { filePath: path.join(repo, "opencode.json") } }),
+        fake.call({ tool, input: { path: path.join(repo, "opencode.json") } }),
       ).rejects.toThrow(/write access .* part of the guard/);
     }
     await expect(
-      hooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: path.join(repo, "opencode.json") } }),
-    ).resolves.toBeUndefined();
+      fake.call({ tool: "read", input: { path: path.join(repo, "opencode.json") } }),
+    ).resolves.toBeDefined();
   });
 });

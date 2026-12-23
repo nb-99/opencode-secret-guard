@@ -29,7 +29,7 @@ beforeAll(() => {
   for (const file of [".env", "id_rsa", "README.md", "opencode.json", "src/index.ts", "private.txt", "my secret.txt", "don't.txt", "plain name.txt"]) {
     fs.writeFileSync(path.join(repo, file), "x\n");
   }
-  // A directory literally named "~": V1 opens it for a path like ~/notes.txt,
+  // A directory literally named "~": checked defensively alongside ~ expansion.
   // where V2 opens the home directory's file.
   fs.mkdirSync(path.join(repo, "~"));
   fs.writeFileSync(path.join(repo, "~", "notes.txt"), "x\n");
@@ -192,7 +192,7 @@ describe("file tools", () => {
     expect(() => checkToolCall("read", { path: "private.txt" }, config, os.tmpdir())).not.toThrow();
   });
 
-  test("expands ~ the way V2's own tools do", () => {
+  test("expands ~ the way OpenCode's own tools do", () => {
     // A deny root under the home directory is denied at ~/x and nowhere else.
     // The base directory has no ~ folder, so only expansion can deny the path.
     const guarded = { ...config, denyRoots: [path.join(os.homedir(), ".secret-guard-test-deny")] };
@@ -202,7 +202,7 @@ describe("file tools", () => {
     expect(() => checkToolCall("read", target, config, fixture)).not.toThrow();
   });
 
-  test("also checks the literal ~ directory, because V1 opens that one", () => {
+  test("also checks the literal ~ directory defensively", () => {
     // <repo>/~/ is ignored; the home-directory reading of ~/notes.txt is not.
     expect(() => check("read", { path: "~/notes.txt" })).toThrow("blocked");
     expect(() => check("apply_patch", { patchText: "*** Update File: ~/notes.txt" })).toThrow("blocked");
@@ -212,7 +212,7 @@ describe("file tools", () => {
     expect(() => check("read", { path: "link-to-env" })).toThrow("blocked");
   });
 
-  test("guards V1's lsp tool, which may name no file", () => {
+  test("guards lsp tool calls, which may name no file", () => {
     expect(() => check("lsp", { filePath: ".env" })).toThrow("blocked");
     expect(() => check("lsp", { operation: "workspaceSymbol" })).not.toThrow();
   });
