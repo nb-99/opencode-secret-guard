@@ -35,6 +35,7 @@ export interface AssessedRequest {
   readonly risk: Risk;
   readonly scope: Scope;
   readonly authorization: Authorization;
+  readonly concern?: string;
   readonly question?: string;
 }
 
@@ -92,10 +93,23 @@ export type Decision =
       readonly outcome: "defer";
       readonly reason: DeferReason;
       readonly effect: string;
+      readonly concern?: string;
       readonly question?: string;
     };
 
 export const UNVERIFIED_EFFECT = "The effect could not be verified.";
+
+const HAZARDOUS_DEFER_REASONS = new Set<DeferReason>([
+  "prompt-injection",
+  "user-restricted",
+  "risk-critical",
+  "risk-unknown",
+  "outside-project-unverified-authorization",
+  "medium-risk-broad-scope",
+  "high-risk-broad-scope",
+  "high-risk-unknown-scope",
+  "high-risk-unverified-authorization",
+]);
 
 export function snapshotsMatch(a: Snapshot, b: Snapshot): boolean {
   return (
@@ -114,10 +128,15 @@ export function isAuthorizedForHighRisk(auth: Authorization): boolean {
   );
 }
 
-function defer(reason: DeferReason, effect: string, question?: string): Decision {
-  return question === undefined
-    ? { outcome: "defer", reason, effect }
-    : { outcome: "defer", reason, effect, question };
+function defer(reason: DeferReason, effect: string, question?: string, concern?: string): Decision {
+  const safeConcern = concern !== undefined && HAZARDOUS_DEFER_REASONS.has(reason) ? concern : undefined;
+  return {
+    outcome: "defer",
+    reason,
+    effect,
+    ...(safeConcern === undefined ? {} : { concern: safeConcern }),
+    ...(question === undefined ? {} : { question }),
+  };
 }
 
 export function decidePermission(input: DecisionInput): Decision {
@@ -132,6 +151,8 @@ export function decidePermission(input: DecisionInput): Decision {
     trimmedQuestion !== undefined && trimmedQuestion.length > 0
       ? trimmedQuestion
       : undefined;
+  const rawConcern = "concern" in input ? input.concern?.trim() : undefined;
+  const concern = rawConcern !== undefined && rawConcern.length > 0 ? rawConcern : undefined;
 
   if (input.humanOnly) {
     return defer("human-only", effect, question);
@@ -142,11 +163,11 @@ export function decidePermission(input: DecisionInput): Decision {
   }
 
   if (input.userRestricted) {
-    return defer("user-restricted", effect, question);
+    return defer("user-restricted", effect, question, concern);
   }
 
   if (input.promptInjection) {
-    return defer("prompt-injection", effect, question);
+    return defer("prompt-injection", effect, question, concern);
   }
 
   if (input.evidence === "missing") {
@@ -165,13 +186,13 @@ export function decidePermission(input: DecisionInput): Decision {
   }
 
   if (input.risk === "critical") {
-    return defer("risk-critical", effect, question);
+    return defer("risk-critical", effect, question, concern);
   }
   if (input.risk === "unknown") {
-    return defer("risk-unknown", effect, question);
+    return defer("risk-unknown", effect, question, concern);
   }
   if (input.outsideUnresolved && !isAuthorizedForHighRisk(input.authorization)) {
-    return defer("outside-project-unverified-authorization", effect, question);
+    return defer("outside-project-unverified-authorization", effect, question, concern);
   }
 
   switch (input.risk) {
@@ -179,18 +200,18 @@ export function decidePermission(input: DecisionInput): Decision {
       return { outcome: "approve-once", reason: "low-risk-allowed", effect };
     case "medium":
       if (input.scope === "broad") {
-        return defer("medium-risk-broad-scope", effect, question);
+        return defer("medium-risk-broad-scope", effect, question, concern);
       }
       return { outcome: "approve-once", reason: "medium-risk-allowed", effect };
     case "high":
       if (input.scope === "broad") {
-        return defer("high-risk-broad-scope", effect, question);
+        return defer("high-risk-broad-scope", effect, question, concern);
       }
       if (input.scope === "unknown") {
-        return defer("high-risk-unknown-scope", effect, question);
+        return defer("high-risk-unknown-scope", effect, question, concern);
       }
       if (!isAuthorizedForHighRisk(input.authorization)) {
-        return defer("high-risk-unverified-authorization", effect, question);
+        return defer("high-risk-unverified-authorization", effect, question, concern);
       }
       return { outcome: "approve-once", reason: "high-risk-authorized", effect };
   }

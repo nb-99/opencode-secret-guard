@@ -52,11 +52,16 @@ import {
 } from "./review-judge.ts";
 import { fileReviewLog, formatLocalTimestamp, reviewLogPath, type ReviewLogWriter, type ReviewRecord } from "./review-log.ts";
 import {
+  commandHazardFor,
   formatPermissionMessage,
+  MAX_CONCERN_CHARS,
   MAX_EFFECT_CHARS,
   MAX_QUESTION_CHARS,
+  pushAlertFor,
   pushWarningFor,
   sanitizePromptText,
+  type CommandHazard,
+  type PushAlert,
   type PushWarning,
 } from "./review-message.ts";
 import { relatedTargets, scratchAvailable, targetInventory, type TargetHost } from "./review-targets.ts";
@@ -102,6 +107,19 @@ export interface ToolCallBefore extends ToolCallIdentity {
   input: unknown;
 }
 
+export interface PushSendEvent {
+  readonly id: string;
+  readonly type: "turn" | "form" | "permission" | "plugin";
+  readonly sessionID: string;
+  readonly directory: string;
+  readonly time: number;
+  attention: boolean;
+  data: Record<string, unknown>;
+  title: string;
+  body: string;
+  skip: boolean;
+}
+
 export interface ReviewContext {
   readonly location?: TargetHost["location"];
   readonly reference?: TargetHost["reference"];
@@ -129,6 +147,9 @@ export interface ReviewContext {
   readonly experimental?: {
     readonly generate?: {
       text?(input: unknown): Promise<unknown>;
+    };
+    readonly push?: {
+      hook?(name: "send", callback: (event: PushSendEvent) => MaybePromise): Promise<unknown>;
     };
   };
   readonly app?: { readonly version?: unknown };
@@ -316,6 +337,7 @@ interface ActiveReview {
 interface ReviewInfo {
   eligible: boolean;
   pushWarning?: PushWarning;
+  commandHazard?: CommandHazard;
   changes?: ChangeCategory[];
   retried?: boolean;
   related?: boolean;
@@ -498,6 +520,16 @@ export async function setupPermissionReview(
     else evaluated.set(key, count - 1);
     return true;
   };
+  const pushAlerts = new Map<string, PushAlert>();
+  const recordPushAlert = (key: string, alert: PushAlert | undefined) => {
+    if (!alert) {
+      pushAlerts.delete(key);
+      return;
+    }
+    pushAlerts.delete(key);
+    pushAlerts.set(key, alert);
+    if (pushAlerts.size > MAX_ASKED) pushAlerts.delete(pushAlerts.keys().next().value!);
+  };
   const pauses = new Map<string, number>();
   let overflowSince: number | undefined;
   let everySession = false;
@@ -552,6 +584,9 @@ export async function setupPermissionReview(
     for (const key of evaluated.keys()) {
       if (key.startsWith(`[${prefix}`)) evaluated.delete(key);
     }
+    for (const key of pushAlerts.keys()) {
+      if (key.startsWith(`[${prefix}`)) pushAlerts.delete(key);
+    }
     for (const key of policyDenials.keys()) {
       if (key.startsWith(`[${prefix}`)) policyDenials.delete(key);
     }
@@ -566,6 +601,7 @@ export async function setupPermissionReview(
     pauses.clear();
     asked.clear();
     evaluated.clear();
+    pushAlerts.clear();
     policyDenials.clear();
     unsafe.clear();
   };
@@ -620,6 +656,13 @@ export async function setupPermissionReview(
         credentials,
       });
 
+      const shellInput = action.kind === "shell" ? (before.input as { command: string; workdir?: string }) : undefined;
+      const cwd = shellInput ? effectiveDirectory(location, shellInput.workdir) : location;
+      const externalCwd = shellInput ? !inside(location, cwd) : false;
+      if (action.kind === "shell" && shellInput && !redacted) {
+        info.commandHazard = commandHazardFor(shellInput.command);
+      }
+
       const queuedAt = dependencies.now();
       let waited = !signal.aborted;
       try {
@@ -630,25 +673,45 @@ export async function setupPermissionReview(
       holding = true;
       info.eligible = true;
 
-      const chain = await resolveSession(sessions, sessionID, location, signal);
-      if (chain.rootID !== undefined) active.rootSessionID = chain.rootID;
+      type Settled<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown };
+      const settle = <T>(promise: Promise<T>): Promise<Settled<T>> =>
+        promise.then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
+      const unwrap = async <T>(promise: Promise<Settled<T>>): Promise<T> => {
+        const outcome = await promise;
+        if (!outcome.ok) throw outcome.error;
+        return outcome.value;
+      };
 
-      const shellInput = action.kind === "shell" ? (before.input as { command: string; workdir?: string }) : undefined;
-      const cwd = shellInput ? effectiveDirectory(location, shellInput.workdir) : location;
-      const externalCwd = shellInput ? !inside(location, cwd) : false;
       const probeGit = () =>
         action.kind === "shell" && shellInput && secrets.tools && !redacted
           ? gitEvidence({ command: shellInput.command, cwd, git: secrets.tools.git, credentials, signal })
           : Promise.resolve(undefined);
 
-      const initialGit = action.kind === "shell" ? await probeGit() : undefined;
-      info.pushWarning = pushWarningFor(initialGit);
+      const external = call.externalResources;
+      const resourcesJson = JSON.stringify(evaluation.resources);
+      const directories = (external ?? []).map((item) => (item.endsWith("/*") ? item.slice(0, -2) : item));
+      if (externalCwd) directories.push(cwd);
+      const dotdotCwd = externalCwd && Boolean(shellInput?.workdir?.split(path.sep).includes(".."));
+      const externalTargets = (scratch: typeof scratchPin) =>
+        directories.filter((dir) => (dotdotCwd && dir === cwd) || !inScratch(scratch, dir));
 
-      const read = async (): Promise<ReviewWindow> => {
-        const [target, root] = await Promise.all([
-          within(sessions.context({ sessionID }), signal),
-          chain.rootID === undefined ? undefined : within(sessions.context({ sessionID: chain.rootID }), signal),
-        ]);
+      // Overlap independent pre-inference RPCs and I/O while preserving exact
+      // error and short-circuit precedence by settling eager work until needed.
+      const eagerChain = settle(resolveSession(sessions, sessionID, location, signal));
+      const eagerGit = settle(action.kind === "shell" ? probeGit() : Promise.resolve(undefined));
+      const eagerTargetContext = settle(within(sessions.context({ sessionID }), signal));
+      const eagerChannel = settle(backend.prepare(signal));
+      const initialScratch = currentScratch();
+      const eagerInventory =
+        initialScratch !== undefined || directories.length > 0 ? settle(targetInventory(ctx, signal)) : undefined;
+
+      const chain = await unwrap(eagerChain);
+      if (chain.rootID !== undefined) active.rootSessionID = chain.rootID;
+
+      const parseWindow = (target: unknown, root: unknown): ReviewWindow => {
         let policyDenial = false;
         const parse = (id: string, context: unknown) => {
           const parsed = parseContext(context);
@@ -668,6 +731,14 @@ export async function setupPermissionReview(
         return { target: parsed, root: parent, previousUsers, policyDenial };
       };
 
+      const read = async (): Promise<ReviewWindow> => {
+        const [target, root] = await Promise.all([
+          within(sessions.context({ sessionID }), signal),
+          chain.rootID === undefined ? undefined : within(sessions.context({ sessionID: chain.rootID }), signal),
+        ]);
+        return parseWindow(target, root);
+      };
+
       const gateFor = (contexts: ReviewWindow) =>
         refusalGate({
           ...contexts,
@@ -678,7 +749,14 @@ export async function setupPermissionReview(
           credentials,
         });
 
-      let contexts = await read();
+      const [initialGit, initialTargetContext, initialRootContext] = await Promise.all([
+        unwrap(eagerGit),
+        unwrap(eagerTargetContext),
+        chain.rootID === undefined ? Promise.resolve(undefined) : within(sessions.context({ sessionID: chain.rootID }), signal),
+      ]);
+      info.pushWarning = pushWarningFor(initialGit);
+
+      let contexts = parseWindow(initialTargetContext, initialRootContext);
       const pausedSince = liveFor(sessionID).pausedSince;
       let gate = gateFor(contexts);
       if (gate.skip || gate.prior.some((item) => item.same_as_pending)) {
@@ -694,17 +772,17 @@ export async function setupPermissionReview(
       }
       if (gate.lifted) lift(sessionID, pausedSince);
 
-      const external = call.externalResources;
-      const resourcesJson = JSON.stringify(evaluation.resources);
-      const directories = (external ?? []).map((item) => (item.endsWith("/*") ? item.slice(0, -2) : item));
-      if (externalCwd) directories.push(cwd);
-      const dotdotCwd = externalCwd && Boolean(shellInput?.workdir?.split(path.sep).includes(".."));
-      const externalTargets = (scratch: typeof scratchPin) =>
-        directories.filter((dir) => (dotdotCwd && dir === cwd) || !inScratch(scratch, dir));
-
-      const collect = async (window: ReviewWindow, cachedGit?: { value: GitEvidence | undefined }) => {
+      const collect = async (
+        window: ReviewWindow,
+        cachedGit?: { value: GitEvidence | undefined },
+        cachedInventory?: Promise<Settled<Awaited<ReturnType<typeof targetInventory>>>>,
+      ) => {
         const current = currentScratch();
-        const inventory = current && (await targetInventory(ctx, signal));
+        const inventory = current
+          ? cachedInventory
+            ? await unwrap(cachedInventory)
+            : await targetInventory(ctx, signal)
+          : undefined;
         const authority = window.root ?? window.target;
         const users = [...window.previousUsers, ...authority.users].map((user) => user.text);
         const scratch =
@@ -713,7 +791,14 @@ export async function setupPermissionReview(
         const outsideProject = external === null || targets.length > 0;
         const [related, git] = await Promise.all([
           outsideProject && external !== null && !redacted
-            ? relatedTargets(ctx, targets, users, credentials, signal, inventory)
+            ? relatedTargets(
+                ctx,
+                targets,
+                users,
+                credentials,
+                signal,
+                inventory ?? (cachedInventory ? await unwrap(cachedInventory) : undefined),
+              )
             : undefined,
           cachedGit ? cachedGit.value : probeGit(),
         ]);
@@ -730,13 +815,13 @@ export async function setupPermissionReview(
         };
       };
 
-      const facts = await collect(contexts, { value: initialGit });
+      const facts = await collect(contexts, { value: initialGit }, eagerInventory);
       if (facts.scratchDirectory && !credentials.any(facts.scratchDirectory)) action.scratch_directory = facts.scratchDirectory;
       if (facts.related_targets) action.related_targets = facts.related_targets;
       if (action.kind === "shell" && facts.git) action.git = facts.git;
       if (facts.allRelated) info.related = true;
 
-      const channel = await backend.prepare(signal);
+      const channel = await unwrap(eagerChannel);
       const build = (parsed: ReviewWindow, ready: EvidenceInput["gate"], budget: number) =>
         buildEvidence({
           action,
@@ -823,6 +908,7 @@ export async function setupPermissionReview(
 
         const { assessment } = judgment;
         const sanitizedEffect = sanitizePromptText(assessment.effect, MAX_EFFECT_CHARS, credentials);
+        const sanitizedConcern = sanitizePromptText(assessment.concern, MAX_CONCERN_CHARS, credentials);
         const sanitizedQuestion = sanitizePromptText(assessment.question, MAX_QUESTION_CHARS, credentials);
 
         const staleResult = (targetChanged = false): ReviewResult => ({
@@ -859,10 +945,17 @@ export async function setupPermissionReview(
         const preSync = checkSync();
         if (preSync.stale) return staleResult(preSync.targetChanged);
 
-        const freshChain = await resolveSession(sessions, sessionID, location, signal);
+        const needsFreshFacts = Boolean(facts.outsideProject || facts.git || facts.scratchDirectory);
+        const [freshChainSettled, freshFactsSettled, freshWindowSettled] = await Promise.all([
+          settle(resolveSession(sessions, sessionID, location, signal)),
+          needsFreshFacts ? settle(collect(contexts)) : Promise.resolve({ ok: true as const, value: facts }),
+          settle(read()),
+        ]);
+
+        const freshChain = await unwrap(Promise.resolve(freshChainSettled));
         if (freshChain.identity !== chain.identity) return staleResult(false);
 
-        const freshFacts = facts.outsideProject || facts.git || facts.scratchDirectory ? await collect(contexts) : facts;
+        const freshFacts = await unwrap(Promise.resolve(freshFactsSettled));
         const scratchLost = !facts.outsideProject && directories.length > 0 && externalTargets(currentScratch()).length > 0;
         const targetChanged =
           JSON.stringify(freshFacts) !== JSON.stringify(facts) ||
@@ -874,7 +967,7 @@ export async function setupPermissionReview(
           scratchLost;
         if (targetChanged) return staleResult(true);
 
-        const fresh = await read();
+        const fresh = await unwrap(Promise.resolve(freshWindowSettled));
         const freshGate = gateFor(fresh);
 
         if (freshGate.skip || freshGate.prior.some((item) => item.same_as_pending)) {
@@ -927,6 +1020,7 @@ export async function setupPermissionReview(
           risk: assessment.risk,
           scope: assessment.scope,
           authorization: assessment.authorization,
+          ...(sanitizedConcern ? { concern: sanitizedConcern } : {}),
           ...(sanitizedQuestion ? { question: sanitizedQuestion } : {}),
         });
         return { decision, assessment, contextWarnings };
@@ -1016,6 +1110,9 @@ export async function setupPermissionReview(
           if (event.type === "permission.replied") {
             const requestID = typeof data?.requestID === "string" ? data.requestID : undefined;
             const request = requestID === undefined ? undefined : asked.get(requestID);
+            if (request) {
+              pushAlerts.delete(evaluatedKey(request.sessionID, request.action, request.messageID, request.callID));
+            }
             if (
               request &&
               REPLIES.has(data?.reply as string) &&
@@ -1210,17 +1307,51 @@ export async function setupPermissionReview(
       });
 
       if (evaluation.effect !== "ask") return;
+      const pushWarning = !targetChanged ? info.pushWarning : undefined;
+      const commandHazard = !targetChanged ? info.commandHazard : undefined;
+      recordPushAlert(evalKey, pushAlertFor({ decision, pushWarning, commandHazard }));
       evaluation.message = formatPermissionMessage(
         {
           mode,
           decision,
-          pushWarning: !targetChanged ? info.pushWarning : undefined,
+          pushWarning,
+          commandHazard,
           unavailableReason,
           logUnavailable: !logWritable,
         },
         evaluation.message,
       );
     });
+
+    const pushHook = ctx.experimental?.push?.hook?.bind(ctx.experimental.push);
+    if (pushHook) {
+      try {
+        await pushHook("send", (event) => {
+          try {
+            if (!event || event.type !== "permission") return;
+            const data = isRecord(event.data) ? event.data : undefined;
+            const targetSession = typeof data?.replySessionID === "string" ? data.replySessionID : event.sessionID;
+            const actionName = typeof data?.action === "string" ? data.action : undefined;
+            const source = isRecord(data?.source) ? data.source : undefined;
+            const messageID = typeof source?.messageID === "string" ? source.messageID : undefined;
+            const callID = typeof source?.id === "string" ? source.id : undefined;
+            const key = evaluatedKey(targetSession, actionName, messageID, callID);
+            const alert = pushAlerts.get(key);
+            if (!alert) return;
+            event.attention = alert.attention;
+            if (typeof event.title === "string" && !event.title.startsWith(alert.badge)) {
+              event.title = event.title ? `${alert.badge} ${event.title}` : alert.badge;
+            }
+            event.body = alert.summary;
+            event.data = { ...(data ?? {}), message: alert.summary };
+          } catch {
+            // Never throw from a push send hook: OpenCode drops notifications when a hook throws.
+          }
+        });
+      } catch {
+        // Optional experimental hook: leave permission review active when unsupported or rejected.
+      }
+    }
   } catch {
     stop("unavailable");
     unavailable("unavailable: OpenCode refused a reviewer hook or event subscription; prompts are unchanged.");
