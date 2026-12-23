@@ -41,7 +41,7 @@ test("policy loading stays silent for the per-command shell resolver", () => {
   }
 });
 
-test.each(["V1", "V2"])("%s reports unsupported expressions once at plugin startup, not per call", async (version) => {
+test("plugin reports unsupported expressions once at startup, not per call", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "guard-startup-diagnostic-"));
   const source = path.join(root, "policy.json");
   fs.writeFileSync(source, JSON.stringify({ ...template, mode: "files-only", secretPatterns: ["/secret\\d+$"], denyRoots: [], exemptRoots: [] }));
@@ -50,16 +50,10 @@ test.each(["V1", "V2"])("%s reports unsupported expressions once at plugin start
   const warnings: string[] = [];
   const stderr = spyOn(process.stderr, "write").mockImplementation((message: any) => { warnings.push(String(message)); return true; });
   try {
-    if (version === "V1") {
-      const hooks = await plugin.server({ directory: root });
-      await hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "true" } });
-      await hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "true" } });
-    } else {
-      const fake = host(root);
-      await plugin.setup(fake.ctx);
-      await fake.call({ tool: "shell", input: { command: "true" } });
-      await fake.call({ tool: "shell", input: { command: "true" } });
-    }
+    const fake = host(root);
+    await plugin.setup(fake.ctx);
+    await fake.call({ tool: "shell", input: { command: "true" } });
+    await fake.call({ tool: "shell", input: { command: "true" } });
     const diagnostics = warnings.filter((message) => message.includes("unsupported by the bounded alias matcher"));
     expect(diagnostics).toHaveLength(1);
     expect(diagnostics[0]).toContain(source);

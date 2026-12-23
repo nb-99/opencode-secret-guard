@@ -98,9 +98,9 @@ The wrapper and the plugin ship as one package:
 ```text
 opencode-secret-guard/
 ├── bin/opencode-secret-guard             # the configured shell
-├── lib/index.ts                          # plugin entry point: { id, setup, server }
-├── lib/v1.ts, lib/v2.ts                  # host adapters
-├── lib/guard.ts                          # version-independent tool-call policy
+├── lib/index.ts                          # OpenCode V2 plugin entry point: { id, setup }
+├── lib/v2.ts                             # OpenCode V2 host adapter
+├── lib/guard.ts                          # shared tool-call policy
 ├── lib/cli.ts                            # resolver the shell calls
 ├── lib/sandbox.ts, lib/access-plan.ts    # backend boundary, backend-neutral rules
 ├── lib/sandbox-exec.ts                   # macOS backend
@@ -204,7 +204,7 @@ resolver or `bun`, a malformed sandbox command, or a profile or mount layout
 that cannot be generated or applied aborts the command. The Linux launcher
 names the step that failed.
 
-This is safe only because OpenCode's shell tool (`bash` on V1, `shell` on V2) is not a persistent shell — `cd`
+This is safe only because OpenCode's `shell` tool is not a persistent shell — `cd`
 and exported variables never survived between calls anyway.
 
 ## Profile structure
@@ -848,8 +848,8 @@ one exception is `$_`, the previous segment's last word, which an inert
 is denied and the variable scrubbed, so the refusal scan is a courtesy on top
 of a boundary rather than the boundary itself.
 
-Both the configured shell and the plugin's before-call hook (`tool.execute.before`
-on V1, `execute.before` on V2) refuse, with one message naming the invocation.
+Both the configured shell and the plugin's `tool` `execute.before` hook refuse,
+with one message naming the invocation.
 The hook covers `files-only` mode, where no wrapper backs the plugin, and gives
 a clear error before anything runs.
 
@@ -1025,10 +1025,9 @@ command carrying `2>&1` silently ran strict.
 ## Layer 2: file tools
 
 `read`, `write`, `edit`, `patch`, `list`, `glob`, and `grep` run the same
-predicate. V1's `lsp` and V2's browser file upload, drop and preview tools also
-use it for reads. V1 filters search text; V2 filters structured entries and
-rebuilds the text. The adapters are described below.
-A patch tool (`apply_patch` on V1, `patch` on V2) is classified against
+predicate. Browser file upload, drop and preview tools also use it for reads.
+The V2 adapter filters structured search entries and rebuilds the text.
+A `patch` call is classified against
 every path named by an `Add File`, `Update File`, `Delete File` or `Move to`
 header, so a patch cannot write a file its own path argument would refuse. The
 predicate mirrors the
@@ -1055,75 +1054,52 @@ roots are found by walking up for a `.git` entry rather than spawning
 `git rev-parse`. A unit test asserts the batch and single-path predicates return
 identical verdicts, so the fast path cannot drift from the audited one.
 
-### Two hosts, one policy
+### OpenCode V2 adapter
 
-`src/guard.ts` checks tool calls for both hosts. `src/v1.ts` and `src/v2.ts`
-translate host events and filter their different search formats.
+`src/guard.ts` checks tool calls and `src/v2.ts` wires OpenCode V2 hooks:
 
-| Concern        | V1 (`src/v1.ts`)                         | V2 (`src/v2.ts`)                               |
-| -------------- | ---------------------------------------- | ---------------------------------------------- |
-| Entry          | `server(input)`                          | `setup(ctx)`                                   |
-| Shell check    | `config` validation, then a `bash` gate  | `shell` `create.before`, on every shell        |
-| Before a call  | `tool.execute.before(input, output)`     | `tool` `execute.before(event)`                 |
-| Filter results | parse and rebuild the `output` string    | filter structured `output`, rebuild text       |
-| Base directory | `directory` passed to `server`           | `ctx.location.directory`                       |
-| `cleanup_temp` | registered when configured              | registered when configured, from V2 2.0.29     |
+- **Entry:** `setup(ctx)` default-exported as `{ id, setup }` from `lib/index.ts`.
+- **Shell check:** `shell` `create.before` validates the resolved shell on every launch before a fallback shell can run.
+- **Before a call:** `tool` `execute.before` classifies file paths and refuses secret-printing commands.
+- **Filter results:** `tool` `execute.after` filters structured `glob`/`grep` entries and rebuilds text and counts.
+- **Base directory:** `ctx.location.directory`.
+- **`cleanup_temp`:** registered via `ctx.tool.transform` and `ctx.permission.assert` when `cleanupRoot` is configured (OpenCode V2 2.0.29+).
 
-Relative tool paths resolve against the host's directory, never the process's.
-The shared call check classifies a leading `~` both literally and expanded,
-because V1 leaves it literal and V2 expands it. Without an absolute host
-directory, the adapters still start but refuse relative paths and all search
-results. Absolute paths can still be checked.
+Relative tool paths resolve against `ctx.location.directory`, never `process.cwd()`.
+Without an absolute host directory, the adapter still starts but refuses relative
+paths and all search results; absolute paths can still be checked.
 
 The guard refuses file calls with unreadable arguments and withholds search
 results it cannot check. Classification failures deny the affected paths.
-V2's `read` may substitute a canonically equal sibling for a missing name,
+OpenCode's `read` may substitute a canonically equal sibling for a missing name,
 normalizing NFC, no-break spaces and curly quotes. The guard checks those
 siblings too.
 
-V1's text parser lives in `src/v1.ts`. It reads the actual after-hook arguments
-rather than retaining before-hook arguments in a map. Supported V1 hosts emit
-absolute search paths; the relative-path fallback resolves against the search
-root with literal `~` semantics. Grep parsing keeps the current file across
-blank lines because ripgrep match text retains its trailing newline. It checks
-file groups and match counts, withholds malformed or uncheckable output, and
-rebuilds summaries and counts from the surviving results.
+`src/v2.ts` filters structured entries, then rebuilds text and counts from the
+survivors. It does not parse paths out of text, so a newline in a directory name
+cannot hide a file group. Its `execute.after` hook has no failure channel; it
+replaces unrecognized or uncheckable results with a notice, regardless of status.
 
-V2 filters structured entries, then rebuilds text and counts from the survivors.
-It does not parse paths out of text, so a newline in a directory name cannot
-hide a file group. Its `execute.after` hook has no failure channel; it replaces
-unrecognized or uncheckable results with a notice, regardless of status.
-
-Both hosts log plugin startup failures and continue. The entry point therefore
+OpenCode logs plugin startup failures and continues. The entry point therefore
 catches its own startup errors and installs refusing hooks. A plugin path that
 does not load still leaves file tools unguarded; only the configured shell
 wrapper remains in effect.
 
-In `shell+files` mode, V1 refuses `bash` until the `config` hook successfully
-validates the shell. A failed revalidation clears that state. The before-hook
-also requires the wrapper file to remain present as defense in depth. V1
-resolves its shell during `Tool.init`, not on every command. V2 validates the
-resolved shell on every `create.before` event, before a fallback shell can run.
-
-Neither host gives plugins control over hook order. V2 pins `event.tool`,
-`event.input` and the shell event's `shell` with accessors that recheck later
-assignments. Guarded inputs are frozen copies, so in-place changes throw and
-getters cannot change the checked value. Unguarded inputs remain mutable.
-V2's built-in input hooks and rtk run before user plugins and assign new inputs
-rather than mutating checked inputs in place.
-The shell environment stays writable because V2 sets it after the hooks.
-V1 does not pin calls; later hooks can change their arguments.
+OpenCode does not give plugins control over hook order. The V2 adapter pins
+`event.tool`, `event.input` and the shell event's `shell` with accessors that
+recheck later assignments. Guarded inputs are frozen copies, so in-place changes
+throw and getters cannot change the checked value. Unguarded inputs remain
+mutable. OpenCode's built-in input hooks and rtk run before user plugins and
+assign new inputs rather than mutating checked inputs in place. The shell
+environment stays writable because OpenCode sets it after the hooks.
 
 Wrapping executors with `tool.transform` would also catch request-shaping
-aliases, but V2's Promise adapter runs wrapped executors through `Effect.promise`.
+aliases, but OpenCode's Promise adapter runs wrapped executors through `Effect.promise`.
 That turns ordinary tool failures into defects, breaking `execute.after` error
 events and the Plan agent's rewrite of refused edits. The guard therefore uses
 hooks. Plugins that rename tools through request shaping, replace executors or
 read files themselves remain outside this protection. Plugins run unsandboxed
 and can also redirect wrapper inputs through its environment.
-
-See [V2 migration](v2-migration.md) for source versions, compatibility details
-and live verification evidence.
 
 ## Roots
 
@@ -1144,17 +1120,16 @@ usual failure mode of string matching. The kernel rule has no such gap.
 not a model argument. A leading `$TMPDIR` expands to `os.tmpdir()` of the
 plugin process, which runs inside OpenCode, so it names the same directory
 OpenCode derives its own `…/opencode` scratch path from; the randomized macOS
-per-user path never has to appear in the policy. V1 validates the public Zod
-schema and V2 the same schema converted to JSON Schema. The tool validates it
-again inside `execute` because preceding hooks can rewrite arguments. The
-package vendors only Zod, not the OpenCode SDK.
+per-user path never has to appear in the policy. The plugin exports the Zod
+schema as JSON Schema and validates arguments again inside `execute` because
+preceding hooks can rewrite them. The package vendors only Zod, not the
+OpenCode SDK.
 
-Both hosts register the tool, and both request `edit` through the host's
-permission engine: V1 through the tool context's `ask`, V2 through
+The V2 adapter registers the tool and requests `edit` through
 `ctx.permission.assert`, which V2 added in 2.0.29. A deny or a rejection fails
 the call before the worker starts. Older V2 releases have no way for a plugin
 tool to request permission, and the tool must not delete anything without that
-check, so the V2 adapter registers it only when `assert` exists and otherwise
+check, so the adapter registers it only when `assert` exists and otherwise
 says so at startup.
 
 The tool resolves every target beneath an existing root, rejects symlink

@@ -430,10 +430,10 @@ in
     # The wrapper's interpreter must be a store path, not resolved via PATH.
     head -1 ${package}/bin/.opencode-secret-guard-wrapped | grep -q '^#!/nix/store/'
     bun -e '
-      // Both hosts read the default export: V2 needs an id and setup, V1 server.
+      // OpenCode V2 reads the default export: { id, setup }.
       const { default: plugin } = await import("${package}/lib/index.ts");
-      if (typeof plugin.id !== "string" || typeof plugin.setup !== "function" || typeof plugin.server !== "function") {
-        throw new Error("lib/index.ts must default-export { id, setup, server }");
+      if (typeof plugin.id !== "string" || typeof plugin.setup !== "function" || "server" in plugin) {
+        throw new Error("lib/index.ts must default-export { id, setup } for OpenCode V2");
       }
       const { expectedShell } = await import("${package}/lib/shell.ts");
       const expected = expectedShell("${package}/lib");

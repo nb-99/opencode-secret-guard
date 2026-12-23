@@ -10,8 +10,8 @@ import { host, stubHostSandbox } from "./support.ts";
 const policyPath = process.env.OPENCODE_SECRET_GUARD_CONFIG;
 if (!policyPath) throw new Error("OPENCODE_SECRET_GUARD_CONFIG must be set");
 
-// `server` and `setup` load the shipped policy, which is shell+files and so
-// needs a shell sandbox; a fake one stands in for the host's.
+// `setup` loads the shipped policy, which is shell+files and so needs a shell
+// sandbox; a fake one stands in for the host's.
 stubHostSandbox();
 
 let fixture: string;
@@ -29,28 +29,10 @@ afterAll(() => {
 });
 
 describe("the default export", () => {
-  test("carries what each host reads", () => {
+  test("carries the V2 plugin contract", () => {
     expect(plugin.id).toBe("opencode-secret-guard");
     expect(typeof plugin.setup).toBe("function");
-    expect(typeof plugin.server).toBe("function");
-  });
-
-  test("server guards relative paths against the directory V1 passes", async () => {
-    const hooks = await plugin.server({ directory: fixture });
-
-    await expect(hooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "private.txt" } })).rejects.toThrow(
-      /blocked/,
-    );
-  });
-
-  test("server starts without a directory and refuses relative paths rather than guessing", async () => {
-    for (const input of [{}, { directory: "relative" }, { directory: 3 }, undefined]) {
-      const hooks = await plugin.server(input as { directory?: unknown });
-
-      await expect(hooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "private.txt" } })).rejects.toThrow(
-        /no project directory/,
-      );
-    }
+    expect("server" in plugin).toBe(false);
   });
 
   test("setup registers the shell check and both tool hooks on V2", async () => {
@@ -94,20 +76,6 @@ describe("a policy that cannot be loaded", () => {
       await plugin.setup(fake.ctx);
 
       await expect(fake.call({ tool: "read", input: { path: "README.md" } })).rejects.toThrow(/could not start/);
-    });
-  });
-
-  test("makes V1 refuse every guarded tool instead of failing to load", async () => {
-    await withBrokenPolicy(async () => {
-      const hooks = await plugin.server({ directory: fixture });
-
-      await expect(hooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "README.md" } })).rejects.toThrow(
-        /could not start/,
-      );
-      await expect(hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "true" } })).rejects.toThrow(
-        /could not start/,
-      );
-      await expect(hooks["tool.execute.before"]({ tool: "webfetch" }, { args: {} })).resolves.toBeUndefined();
     });
   });
 });

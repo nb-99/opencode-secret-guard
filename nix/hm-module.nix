@@ -384,9 +384,9 @@ in
       default = if cfg.enable then "file://${cfg.package}/lib" else null;
       defaultText = literalExpression ''"file://''${package}/lib", or null'';
       description = ''
-        Add this to `programs.opencode.settings.plugin`. It names a directory:
-        OpenCode V1 (1.18.29 or newer) and V2 both load the `index.ts` in it,
-        and V2 accepts the `plugin` key and rewrites it to `plugins`.
+        Add this to `programs.opencode.settings.plugins` (or `plugin`, which
+        OpenCode V2 rewrites to `plugins`). It names a directory containing the
+        OpenCode V2 `index.ts` entry point.
       '';
     };
 

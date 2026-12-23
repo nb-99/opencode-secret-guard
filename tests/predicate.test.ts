@@ -4,12 +4,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { findRepoRoot, gitignoreRules, ignoreCache } from "../src/gitignore.ts";
-import { createV1Hooks, filterSearchOutput as filterSearchResult } from "../src/v1.ts";
+import { checkToolCall } from "../src/guard.ts";
 import { configPath, loadConfig, validateConfig } from "../src/policy.ts";
 import type { GuardConfig } from "../src/policy.ts";
 import { classifyPath, classifyPaths } from "../src/predicate.ts";
+import { setupV2 } from "../src/v2.ts";
 import * as lookup from "../src/lookup.ts";
-import { MODES, NO_SANDBOX, stubHostSandbox, withoutVersion9Keys } from "./support.ts";
+import { host as fakeHost, NO_SANDBOX, stubHostSandbox, withoutVersion9Keys } from "./support.ts";
 
 const policyPath = process.env.OPENCODE_SECRET_GUARD_CONFIG;
 if (!policyPath) {
@@ -125,18 +126,6 @@ test.each(["insensitive", "unknown"] as const)("%s lookup does not reuse sensiti
     setMode("sensitive");
   }
 });
-
-/** The V1 hooks, as OpenCode V1 builds them for a project at `repo`. */
-const v1 = (guardConfig: GuardConfig, moduleDirectory = path.join(repo, "package", "lib")) =>
-  createV1Hooks(guardConfig, moduleDirectory, repo);
-
-async function validatedV1() {
-  const hooks = v1(config);
-  await hooks.config({ shell: put("package/bin/opencode-secret-guard", "#!/bin/sh\n") });
-  return hooks;
-}
-
-const filterSearchOutput = (...args: Parameters<typeof filterSearchResult>) => filterSearchResult(...args).output;
 
 test("a worktree artifact is relative to its root and never overrides secret rules", () => {
   const scoped = { ...config, artifactAllowlist: ["private-notes/nested"] };
@@ -411,9 +400,9 @@ describe("guard modes", () => {
       return true;
     };
     try {
-      const hooks = v1({ ...config, mode: "files-only" }, path.join(repo, "package", "lib"));
-      // A shell that would be rejected in shell+files mode is not consulted.
-      await expect(hooks.config({ shell: "/bin/zsh" })).resolves.toBeUndefined();
+      const fake = fakeHost(repo);
+      await setupV2(fake.ctx, { ...config, mode: "files-only" }, path.join(repo, "package", "lib"));
+      expect(fake.registered.has("shell.create.before")).toBe(false);
     } finally {
       (process.stderr as any).write = original;
     }
@@ -423,19 +412,24 @@ describe("guard modes", () => {
   });
 
   test("files-only still guards the file tools", async () => {
-    const hooks = v1({ ...config, mode: "files-only" }, path.join(repo, "package", "lib"));
+    const fake = fakeHost(repo);
+    await setupV2(fake.ctx, { ...config, mode: "files-only" }, path.join(repo, "package", "lib"));
 
     await expect(
-      hooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: path.join(repo, ".env") } }),
+      fake.call({ tool: "read", input: { path: path.join(repo, ".env") } }),
     ).rejects.toThrow("blocked");
   });
 
-  test("shell+files refuses to start without a shell sandbox rather than pretending", () => {
-    expect(() => host.during(NO_SANDBOX, () => v1(config))).toThrow(/needs a shell sandbox/);
+  test("shell+files refuses to start without a shell sandbox rather than pretending", async () => {
+    await expect(
+      host.during(NO_SANDBOX, () => setupV2(fakeHost(repo).ctx, config, path.join(repo, "package", "lib"))),
+    ).rejects.toThrow(/needs a shell sandbox/);
   });
 
-  test("files-only starts without a shell sandbox", () => {
-    expect(() => host.during(NO_SANDBOX, () => v1({ ...config, mode: "files-only" }))).not.toThrow();
+  test("files-only starts without a shell sandbox", async () => {
+    await expect(
+      host.during(NO_SANDBOX, () => setupV2(fakeHost(repo).ctx, { ...config, mode: "files-only" }, path.join(repo, "package", "lib"))),
+    ).resolves.toBeUndefined();
   });
 });
 
@@ -668,7 +662,7 @@ describe("classifyPaths", () => {
 
     expect(() => classifyPath(target, broken)).toThrow(/check-ignore failed/);
     expect(classifyPaths([target], broken).get(target)).toBe("deny");
-    await expect(v1(broken)["tool.execute.before"]({ tool: "read" }, { args: { filePath: target } })).rejects.toThrow();
+    expect(() => checkToolCall("read", { path: target }, broken, repo)).toThrow();
     expect(ignoreCache.has(target)).toBe(false);
     expect(classifyPath(target, config)).toBe("deny");
   });
@@ -756,373 +750,5 @@ describe("findRepoRoot", () => {
     // /tmp itself is not a repository, so the walk must reach the root and stop.
     expect(findRepoRoot(orphan)).toBeNull();
     fs.rmSync(orphan, { recursive: true, force: true });
-  });
-});
-
-describe("filterSearchOutput", () => {
-  test("keeps every match attached to its file when ripgrep retains trailing newlines", () => {
-    // V1 1.18.33 interpolates rg --json's lines.text, including its final newline.
-    const output = [
-      "Found 3 matches",
-      `${path.join(repo, "local.conf")}:`,
-      "  Line 1: FIRST_PRIVATE\n",
-      "  Line 2: SECOND_PRIVATE\n",
-      "",
-      `${path.join(repo, "README.md")}:`,
-      "  Line 1: public\n",
-    ].join("\n");
-
-    const filtered = filterSearchOutput("grep", output, { path: repo }, config, repo);
-    expect(filtered).not.toContain("PRIVATE");
-    expect(filtered).toContain("public");
-    expect(filtered).toStartWith("Found 1 matches\n");
-  });
-
-  test("does not disclose whether denied content matched when no public match remains", () => {
-    const output = `Found 1 matches\n${path.join(repo, "local.conf")}:\n  Line 1: PRIVATE\n`;
-    expect(filterSearchOutput("grep", output, { path: repo }, config, repo)).toBe("No files found");
-  });
-
-  test("drops a relative grep result group for a secret while retaining public hits", () => {
-    const output = [
-      "Found 2 matches",
-      ".env:",
-      "  Line 1: TOKEN=live",
-      "",
-      "README.md:",
-      "  Line 1: TOKEN is documented here",
-    ].join("\n");
-
-    const filtered = filterSearchOutput("grep", output, { path: repo }, config, repo);
-    expect(filtered).not.toContain("TOKEN=live");
-    expect(filtered).toContain("README.md");
-    expect(filtered).toContain("TOKEN is documented here");
-  });
-
-  test("classifies the first group, which follows grep's summary line directly", () => {
-    // `Found N matches` has no blank line after it, so it used to be read as
-    // the first group's path and that group was never classified.
-    const output = [
-      "Found 2 matches",
-      ".env:",
-      "  Line 1: TOKEN=live",
-      "",
-      "README.md:",
-      "  Line 1: public",
-    ].join("\n");
-
-    const filtered = filterSearchOutput("grep", output, { path: repo }, config, repo);
-    expect(filtered).not.toContain("TOKEN=live");
-    expect(filtered.startsWith("Found 1 matches\nREADME.md:")).toBe(true);
-  });
-
-  test("resolves a relative search path against the tool's directory, not the process's", () => {
-    const output = ["Found 1 matches", "id_rsa:", "  Line 1: PRIVATE"].join("\n");
-
-    expect(filterSearchOutput("grep", output, { path: "." }, config, repo)).not.toContain("PRIVATE");
-    expect(filterSearchOutput("grep", output, {}, config, repo)).not.toContain("PRIVATE");
-  });
-
-  test("rejects unrecognised output rather than treating it as an allowed path", () => {
-    expect(() => filterSearchOutput("grep", "summary only", { path: repo }, config, repo)).toThrow(/format/);
-  });
-
-  test("keeps grep's truncation trailer after the last group", () => {
-    const trailer = "(Results truncated. Consider using a more specific path or pattern.)";
-    const output = ["Found 2 matches (more matches available)", ".env:", "  Line 1: TOKEN=live", "", "README.md:", "  Line 1: public", "", trailer].join("\n");
-
-    const filtered = filterSearchOutput("grep", output, { path: repo }, config, repo);
-    expect(filtered).not.toContain("TOKEN=live");
-    expect(filtered).toStartWith("Found 1 matches (more matches available)\n");
-    expect(filtered.endsWith(`public\n\n${trailer}`)).toBe(true);
-  });
-
-  test("does not reveal truncation when all matches were denied", () => {
-    const output = "Found 1 matches (more matches available)\nlocal.conf:\n  Line 1: PRIVATE\n\n" +
-      "(Results truncated. Consider using a more specific path or pattern.)";
-    expect(filterSearchResult("grep", output, {}, config, repo)).toEqual({ output: "No files found", count: 0, truncated: false });
-  });
-
-  test("rejects orphan matches, empty groups, inconsistent counts and split filenames", () => {
-    const denied = path.join(repo, "private-notes");
-    for (const output of [
-      "Found 1 matches\n  Line 1: PRIVATE\n",
-      "Found 1 matches\nREADME.md:\n",
-      "Found 2 matches\nREADME.md:\n  Line 1: public\n",
-      "Found 1 matches\nREADME.md:\n  Line 1: public\nunexpected text",
-      `Found 1 matches\n${denied}/part\n\npublic.txt:\n  Line 1: PRIVATE\n`,
-      `Found 1 matches\n${denied}/part:\n\n${repo}/README.md:\n  Line 1: PRIVATE\n`,
-      `Found 1 matches\n${denied}/part:\n  Line 1: forged\n\n${repo}/README.md:\n  Line 1: PRIVATE\n`,
-      "Found 1 matches (more matches available)\nREADME.md:\n  Line 1: public\n",
-      "Found 1 matches\nREADME.md:\n  Line 1: public\n(Results truncated. Consider using a more specific path or pattern.)",
-    ]) {
-      expect(() => filterSearchOutput("grep", output, {}, config, repo)).toThrow(/format/);
-    }
-  });
-
-  test("classifies a trailing space as part of the filename", () => {
-    const target = path.join(repo, "notes.txt ");
-    const guarded = { ...config, denyRoots: [target] };
-    const output = `Found 1 matches\n${target}:\n  Line 1: PRIVATE\n`;
-    expect(filterSearchOutput("grep", output, {}, guarded, repo)).toBe("No files found");
-  });
-
-  test("resolves relative results against V1's literal tilde directory", () => {
-    const guarded = { ...config, denyRoots: [path.join(repo, "~", "notes.txt")] };
-    const output = "Found 1 matches\nnotes.txt:\n  Line 1: PRIVATE\n";
-    expect(filterSearchOutput("grep", output, { path: "~" }, guarded, repo)).toBe("No files found");
-  });
-
-  test("recounts truncated glob results and preserves allowed paths", () => {
-    const output = [path.join(repo, "local.conf"), path.join(repo, "README.md"), "",
-      "(Results are truncated: showing first 2 results. Consider using a more specific path or pattern.)"].join("\n");
-    expect(filterSearchResult("glob", output, {}, config, repo)).toEqual({
-      output: `${path.join(repo, "README.md")}\n\n(Results are truncated: showing first 1 results. Consider using a more specific path or pattern.)`,
-      count: 1,
-      truncated: true,
-    });
-  });
-
-  test("a gitignored file is dropped only when its relative name resolves inside the repository", () => {
-    // local.conf is denied by the fixture's .gitignore alone.
-    const output = ["Found 1 matches", "local.conf:", "  Line 1: PRIVATE"].join("\n");
-
-    expect(filterSearchOutput("grep", output, { path: "." }, config, repo)).not.toContain("PRIVATE");
-    expect(filterSearchOutput("grep", output, { path: "." }, config, os.tmpdir())).toContain("PRIVATE");
-  });
-});
-
-describe("plugin hooks", () => {
-  test("refuses bash before shell validation and after a config failure", async () => {
-    const hooks = v1({ ...config, cleanupRoot: repo });
-    const run = () => hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "true" } });
-
-    await expect(run()).rejects.toThrow(/shell/);
-    await hooks.config({ shell: put("package/bin/opencode-secret-guard", "#!/bin/sh\n") });
-    await expect(run()).resolves.toBeUndefined();
-    await expect(hooks.config({ shell: "/bin/zsh" })).rejects.toThrow("must be");
-    // V1 logs and ignores that error, then continues calling the tool hooks.
-    await expect(run()).rejects.toThrow(/shell/);
-    await expect(hooks.tool!.cleanup_temp.execute({ paths: ["unused"] }, {
-      abort: new AbortController().signal,
-      ask: async () => { throw new Error("must not ask"); },
-    })).rejects.toThrow("has not been validated");
-  });
-
-  test("leave bash commands unchanged for the configured shell to enforce", async () => {
-    const args = { command: "cat .env" };
-    const hooks = await validatedV1();
-
-    await hooks["tool.execute.before"]({ tool: "bash" }, { args });
-
-    expect(args.command).toBe("cat .env");
-  });
-
-  test("reject a credential-printing command before it runs", async () => {
-    const hooks = await validatedV1();
-
-    await expect(
-      hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "gh pr list && gh auth token" } }),
-    ).rejects.toThrow(/refusing to run `gh auth token`/);
-    await expect(
-      hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "gh pr list" } }),
-    ).resolves.toBeUndefined();
-  });
-
-  test("reject it in files-only mode too, where no shell wrapper backs the plugin", async () => {
-    const hooks = v1({ ...config, mode: "files-only" }, path.join(repo, "package", "lib"));
-
-    await expect(
-      hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "aws eks get-token" } }),
-    ).rejects.toThrow(/refusing/);
-  });
-
-  test("rejects a shell that is not this package's wrapper", async () => {
-    const hooks = v1(config, path.join(repo, "package", "lib"));
-
-    await expect(hooks.config({ shell: "/bin/zsh" })).rejects.toThrow("must be");
-  });
-
-  test("rejects an unset shell rather than running unguarded", async () => {
-    const hooks = v1(config, path.join(repo, "package", "lib"));
-
-    await expect(hooks.config({})).rejects.toThrow("unset");
-  });
-
-  test("accepts this package's own wrapper", async () => {
-    const packageRoot = path.join(repo, "package");
-    const wrapper = path.join(packageRoot, "bin", "opencode-secret-guard");
-    fs.mkdirSync(path.dirname(wrapper), { recursive: true });
-    fs.writeFileSync(wrapper, "#!/bin/sh\n");
-    const hooks = v1(config, path.join(packageRoot, "lib"));
-
-    await expect(hooks.config({ shell: wrapper })).resolves.toBeUndefined();
-  });
-
-  test("rejects the right path when nothing is there, because OpenCode would run its own shell", async () => {
-    const packageRoot = path.join(repo, "absent-package");
-    const hooks = v1(config, path.join(packageRoot, "lib"));
-
-    await expect(
-      hooks.config({ shell: path.join(packageRoot, "bin", "opencode-secret-guard") }),
-    ).rejects.toThrow(/does not exist/);
-  });
-
-  test("accepts a symlink to this package's wrapper", async () => {
-    // Home Manager installs the shell through a profile symlink, and a
-    // store-path pattern would have to know about that; realpaths do not.
-    const packageRoot = path.join(repo, "package");
-    const wrapper = path.join(packageRoot, "bin", "opencode-secret-guard");
-    fs.mkdirSync(path.dirname(wrapper), { recursive: true });
-    fs.writeFileSync(wrapper, "#!/bin/sh\n");
-    const link = path.join(repo, "profile-opencode-secret-guard");
-    fs.symlinkSync(wrapper, link);
-    const hooks = v1(config, path.join(packageRoot, "lib"));
-
-    await expect(hooks.config({ shell: link })).resolves.toBeUndefined();
-  });
-
-  test("rejects an identically named wrapper from another installation", async () => {
-    const hooks = v1(config, path.join(repo, "package", "lib"));
-
-    await expect(
-      hooks.config({ shell: path.join(repo, "other", "bin", "opencode-secret-guard") }),
-    ).rejects.toThrow("must be");
-  });
-
-  test("stop a command when the wrapper has gone since the shell was validated", async () => {
-    const packageRoot = path.join(repo, "vanishing-package");
-    const wrapper = path.join(packageRoot, "bin", "opencode-secret-guard");
-    fs.mkdirSync(path.dirname(wrapper), { recursive: true });
-    fs.writeFileSync(wrapper, "#!/bin/sh\n");
-    const hooks = v1(config, path.join(packageRoot, "lib"));
-    const run = () => hooks["tool.execute.before"]({ tool: "bash" }, { args: { command: "git status" } });
-
-    await hooks.config({ shell: wrapper });
-    await expect(run()).resolves.toBeUndefined();
-
-    fs.rmSync(wrapper);
-    await expect(run()).rejects.toThrow(/does not exist/);
-  });
-});
-
-// The file-tool layer is the same in both modes; only the shell layer differs.
-describe.each(MODES)("plugin file-tool hooks in %s mode", (mode) => {
-  let modeConfig: GuardConfig;
-  beforeAll(() => {
-    modeConfig = { ...config, mode };
-  });
-
-  test("guard a patch tool against every path its headers name", async () => {
-    const hooks = v1(modeConfig);
-    const patch = (header: string) => ({ patchText: `*** Begin Patch\n${header}\n*** End Patch` });
-
-    for (const header of ["*** Update File: .env", "*** Add File: a\u2028/../.env", "*** Update File: x\n*** Move to: id_rsa"]) {
-      await expect(hooks["tool.execute.before"]({ tool: "apply_patch" }, { args: patch(header) })).rejects.toThrow(/blocked/);
-    }
-    await expect(
-      hooks["tool.execute.before"]({ tool: "apply_patch" }, { args: patch("*** Update File: README.md") }),
-    ).resolves.toBeUndefined();
-  });
-
-  test("resolve a relative file path against the project directory", async () => {
-    const hooks = v1(modeConfig);
-
-    await expect(hooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "local.conf" } })).rejects.toThrow(
-      /blocked/,
-    );
-    await expect(
-      createV1Hooks(modeConfig, path.join(repo, "package", "lib"), os.tmpdir())["tool.execute.before"](
-        { tool: "read" },
-        { args: { filePath: "local.conf" } },
-      ),
-    ).resolves.toBeUndefined();
-  });
-
-  test("filter a glob against the project directory", async () => {
-    const hooks = v1(modeConfig);
-    const output = { output: [path.join(repo, "local.conf"), path.join(repo, "README.md")].join("\n"), metadata: { count: 2 } };
-
-    await hooks["tool.execute.after"]({ tool: "glob", args: { pattern: "*" } }, output);
-
-    expect(output.output).toBe(path.join(repo, "README.md"));
-    expect(output.metadata).toEqual({ count: 1, truncated: false });
-  });
-
-  test("filter a grep whose first group follows the summary line", async () => {
-    const hooks = v1(modeConfig);
-    const output = { output: ["Found 2 matches", ".env:", "  Line 1: TOKEN=live", "", "README.md:", "  Line 1: public"].join("\n"), metadata: { matches: 2 } };
-
-    await hooks["tool.execute.after"]({ tool: "grep", args: { pattern: "T" } }, output);
-
-    expect(output.output).not.toContain("TOKEN=live");
-    expect(output.output).toContain("README.md");
-    expect(output.metadata).toEqual({ matches: 1, truncated: false });
-  });
-
-  test("uses the executed search arguments from the after hook", async () => {
-    const hooks = v1(modeConfig);
-    const first = { output: "note.md" };
-    const second = { output: "note.md" };
-
-    await hooks["tool.execute.before"]({ tool: "glob" }, { args: { pattern: "*", path: "." } });
-    await hooks["tool.execute.after"]({ tool: "glob", args: { path: "private-notes" } }, first);
-    await hooks["tool.execute.after"]({ tool: "glob", args: { path: "." } }, second);
-
-    expect(first.output).toBe("No files found");
-    expect(second.output).toBe("note.md");
-  });
-
-  test("filter a glob for a symlink to a secret", async () => {
-    const hooks = v1(modeConfig);
-    const output = { output: ["link-to-env", "README.md"].join("\n") };
-
-    await hooks["tool.execute.after"]({ tool: "glob", args: { pattern: "*" } }, output);
-
-    expect(output.output).toBe("README.md");
-  });
-
-  test("start without a project directory, refusing relative paths and searches", async () => {
-    const hooks = createV1Hooks(modeConfig, path.join(repo, "package", "lib"), undefined);
-
-    await expect(hooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: "README.md" } })).rejects.toThrow(
-      /no project directory/,
-    );
-    await expect(
-      hooks["tool.execute.before"]({ tool: "read" }, { args: { filePath: path.join(repo, "README.md") } }),
-    ).resolves.toBeUndefined();
-    const output = { output: "README.md" };
-    await hooks["tool.execute.after"]({ tool: "glob", args: {} }, output);
-    expect(output.output).toMatch(/withheld.*no project directory/);
-  });
-
-  test("withholds malformed search results and arguments", async () => {
-    const hooks = v1(modeConfig);
-    for (const [tool, args, text] of [
-      ["glob", undefined, "PRIVATE"],
-      ["glob", [], "PRIVATE"],
-      ["grep", {}, { text: "PRIVATE" }],
-      ["grep", {}, "Found 1 matches\n  Line 1: PRIVATE\n"],
-    ] as const) {
-      const output = { output: text, metadata: { matches: 1 } };
-      await hooks["tool.execute.after"]({ tool, args }, output);
-      expect(output.output).toMatch(/search results withheld/);
-      expect(output.output).not.toContain("PRIVATE");
-      expect(output.metadata).toEqual({});
-    }
-  });
-
-  test("filters search output against the requested path", async () => {
-    const hooks = v1(modeConfig);
-    const output = {
-      output: ["Found 2 matches", ".env:", "  Line 1: TOKEN=live", "", "README.md:", "  Line 1: public"].join(
-        "\n",
-      ),
-    };
-
-    await hooks["tool.execute.after"]({ tool: "grep", args: { path: repo } }, output);
-
-    expect(output.output).not.toContain("TOKEN=live");
-    expect(output.output).toContain("README.md");
   });
 });

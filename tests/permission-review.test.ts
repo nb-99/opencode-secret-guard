@@ -18,7 +18,6 @@ import { UNVERIFIED_EFFECT } from "../src/review-decision.ts";
 import type { JudgeAssessment } from "../src/review-judge.ts";
 import { fileReviewLog, formatLocalTimestamp, type ReviewRecord } from "../src/review-log.ts";
 import { LOG_UNAVAILABLE_NOTICE } from "../src/review-message.ts";
-import { createV1Hooks } from "../src/v1.ts";
 import { DECLINED, denied, rejected, v2 } from "./v2-fixtures.ts";
 
 const PROJECT = "/tmp/opencode-test-project";
@@ -278,7 +277,7 @@ async function flushMicrotasks(turns = 5): Promise<void> {
   }
 }
 
-describe("startup and V1 notice", () => {
+describe("startup", () => {
   test("returns undefined and logs unavailable when host APIs are missing", async () => {
     const records: ReviewRecord[] = [];
     const logs: string[] = [];
@@ -366,22 +365,6 @@ describe("startup and V1 notice", () => {
     expect(experimentalCalls).toHaveLength(1);
     expect(legacyCalls).toHaveLength(0);
     cleanup!();
-  });
-
-  test("createV1Hooks writes stderr notice when permissionReview mode is not off", () => {
-    const writes: string[] = [];
-    const orig = process.stderr.write.bind(process.stderr);
-    process.stderr.write = ((chunk: string | Uint8Array) => {
-      writes.push(String(chunk));
-      return true;
-    }) as typeof process.stderr.write;
-    try {
-      const cfg = baseConfig({ mode: "files-only", permissionReview: opencodeSettings("auto") });
-      createV1Hooks(cfg, process.cwd(), PROJECT);
-    } finally {
-      process.stderr.write = orig;
-    }
-    expect(writes.some((line) => line.includes("permission review is only available on OpenCode V2"))).toBe(true);
   });
 });
 

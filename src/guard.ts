@@ -1,7 +1,5 @@
 /**
- * The version-independent verdict on a tool call. The V1 and V2 adapters only
- * translate their host's event shape into `checkToolCall`'s arguments, so the
- * policy has one implementation and a new host cannot drift from it.
+ * The shared tool-call policy verdict used by the OpenCode V2 adapter.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -11,7 +9,7 @@ import { fileChecks, resolveTarget } from "./predicate.ts";
 import type { FileOperation } from "./predicate.ts";
 import { refusalMessage } from "./shell.ts";
 
-/** Written to stderr by each adapter that starts in `files-only` mode. */
+/** Written to stderr when the guard starts in `files-only` mode. */
 export const FILES_ONLY_WARNING =
   'secret-guard: running in "files-only" mode — file tools are guarded, ' +
   "shell commands are NOT. Any command can read any secret.\n";
@@ -35,23 +33,23 @@ export function hostDirectory(value: unknown): string | undefined {
   return undefined;
 }
 
-/** Argument names under which the file tools of either version take a path. */
+/** Argument names under which file tools accept a path. */
 const FILE_PATH_ARGS = ["filePath", "path", "file"] as const;
 
-/** V1 names the patch tool `apply_patch`; V2 names it `patch`. */
+/** Patch tools (`patch`, and the `apply_patch` alias if ever invoked). */
 const PATCH_TOOLS = new Set(["patch", "apply_patch"]);
 
 /**
  * Tools whose path argument is optional: a search defaults to the working
- * directory, and V1's `lsp` has operations that need no file.
+ * directory, and `lsp` operations need no file.
  */
 const OPTIONAL_PATH_TOOLS = new Set(["list", "glob", "grep", "lsp"]);
 
 /**
- * V2's browser tools that open a server-local file outside the sandbox:
+ * Browser tools that open a server-local file outside the sandbox:
  * `files.upload` and `files.drop` hand the bytes of every entry in `paths` to a
  * web page, where `browser.evaluate` can read them back, and `preview` shows
- * `path` to the user. V2 names a namespaced tool with its dots replaced by `_`.
+ * `path` to the user. OpenCode V2 names a namespaced tool with its dots replaced by `_`.
  */
 const BROWSER_FILE_TOOLS = new Set(["browser_files_upload", "browser_files_drop", "browser_preview"]);
 
@@ -64,8 +62,8 @@ export function guardsTool(tool: unknown): boolean {
 }
 
 /**
- * The refusal every guarded tool gets when the plugin could not start. Both
- * hosts load past a plugin that throws during startup, so rethrowing would
+ * The refusal every guarded tool gets when the plugin could not start.
+ * OpenCode loads past a plugin that throws during startup, so rethrowing would
  * leave the file tools unguarded; refusing them instead makes a broken policy
  * visible at the first tool call.
  */
@@ -83,10 +81,10 @@ const PATCH_HEADERS = ["*** Add File:", "*** Update File:", "*** Delete File:", 
 
 /**
  * Every path a patch names, from its `Add File`, `Update File`, `Delete File`
- * and `Move to` headers. Both hosts' parsers split on `\n` and take the header
+ * and `Move to` headers. OpenCode's parser splits on `\n` and takes the header
  * text with `trim()`, so a path may hold any other character, including line
  * separators that a regex `.` would not match. Every line is tested rather than
- * only those the parsers would accept as headers, so this set can only be
+ * only those the parser would accept as headers, so this set can only be
  * larger than what a patch really touches, and never miss a path it writes.
  */
 export function patchPaths(patchText: string): string[] {
@@ -98,7 +96,7 @@ export function patchPaths(patchText: string): string[] {
   });
 }
 
-/** How V2's `read` compares names when it looks for a file the model misspelled. */
+/** How OpenCode's `read` compares names when it looks for a file the model misspelled. */
 export const canonicalName = (name: string) =>
   name
     .normalize("NFC")
@@ -106,10 +104,10 @@ export const canonicalName = (name: string) =>
     .replace(/[\u2018\u2019]/g, "'");
 
 /**
- * The files V2's `read` may open instead of `target` when `target` does not
- * exist: the siblings whose canonical name equals the requested one. V2
- * authorizes only the substitute, so the guard must classify it as well or a
- * misspelled name would reach a secret the correct one cannot.
+ * The files OpenCode's `read` may open instead of `target` when `target` does
+ * not exist: the siblings whose canonical name equals the requested one.
+ * OpenCode authorizes only the substitute, so the guard must classify it as
+ * well or a misspelled name would reach a secret the correct one cannot.
  */
 function readSubstitutes(target: string): string[] {
   if (fs.existsSync(target)) return [];
@@ -126,10 +124,10 @@ function readSubstitutes(target: string): string[] {
 }
 
 /**
- * Every file a tool might open for a path argument. V2 expands a leading `~`
- * and V1 leaves it literal, so a path starting with `~` names two files and
- * both are classified; the guard cannot tell which host it runs under. A `read`
- * of a missing name also names the sibling V2 would substitute.
+ * Every file a tool might open for a path argument. OpenCode expands a leading
+ * `~`, and we also classify the literal path defensively in case a tool leaves
+ * it unexpanded. A `read` of a missing name also names the sibling OpenCode
+ * would substitute.
  */
 function candidateTargets(name: string, value: string, base: string | undefined): string[] {
   const target = resolveTarget(value, base);
