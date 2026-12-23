@@ -93,8 +93,8 @@ describe("buildAgentGuidance", () => {
         cleanupRoot: null,
         relaxationGroups: {
           ...baseConfig.relaxationGroups,
-          rex: { binaries: ["rex"], allowPaths: [], allowEnvironment: [], allowSockets: [] },
-          docker: { binaries: ["docker"], allowPaths: [], allowEnvironment: [], allowSockets: [] },
+          terminal: { binaries: ["rex"], allowPaths: [], allowEnvironment: [], allowSockets: [] },
+          oci: { binaries: ["docker"], allowPaths: [], allowEnvironment: [], allowSockets: [] },
         },
       },
       backend: { name: "bubblewrap", blocksSetuid: false },
