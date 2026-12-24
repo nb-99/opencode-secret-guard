@@ -61,6 +61,9 @@ describe("buildAgentGuidance", () => {
     });
 
     expect(enabled).toContain("cleanup_temp");
+    expect(enabled).toContain("tools.cleanup_temp");
+    expect(enabled).toContain("agent or subagent");
+    expect(enabled).toContain("instead of shell `rm` or `rm -rf`");
     expect(enabled).toContain(root);
     expect(unregistered).not.toContain("cleanup_temp");
   });
