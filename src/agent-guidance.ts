@@ -74,8 +74,10 @@ const TAMPER_AND_SCRUB_GUIDANCE =
 function cleanupGuidance(cleanupRoot: string): string {
   return (
     `Write disposable command output to \`${cleanupRoot}\` in one shell call, then process it in a second call. ` +
-    `Keep temporary files in a task-specific subdirectory under \`${cleanupRoot}\` and remove it with the \`cleanup_temp\` ` +
-    `tool when done, passing \`paths\` relative to \`${cleanupRoot}\`, for example \`{"paths":["my-task"]}\`. ` +
+    `Keep temporary files created by an agent or subagent in a task-specific subdirectory under \`${cleanupRoot}\`. ` +
+    `Always remove temporary files and directories under \`${cleanupRoot}\` with the \`cleanup_temp\` tool ` +
+    `(in Code Mode, \`tools.cleanup_temp({ paths: ["my-task"] })\`) instead of shell \`rm\` or \`rm -rf\`, ` +
+    `passing \`paths\` relative to \`${cleanupRoot}\`. ` +
     "Recursive force deletes (`rm -rf`) ask for confirmation. A refused delete is not permission to retry through another tool."
   );
 }
