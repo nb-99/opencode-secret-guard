@@ -11,7 +11,8 @@ import { classifyPath, classifyPaths } from "../src/predicate.ts";
 import { repositoryPolicies, repositoryPolicyPath } from "../src/repository-policy.ts";
 import { profilePath } from "../src/sandbox-exec.ts";
 
-const config = loadConfig();
+const basePolicyPath = configPath();
+const config = loadConfig(basePolicyPath);
 const xdg = process.env.XDG_CONFIG_HOME;
 let parent: string, repo: string, file: string;
 const report = "module/results/report.json";
@@ -257,7 +258,7 @@ test("loadPolicyCliConfig reads mode and tools without scanning unreadable denyR
   const exempt = path.join(blocked, "agent-memory");
   fs.mkdirSync(exempt, { recursive: true });
   const policyFile = path.join(parent, "cli-policy.json");
-  const raw = JSON.parse(fs.readFileSync(configPath(), "utf8")) as Record<string, unknown>;
+  const raw = JSON.parse(fs.readFileSync(basePolicyPath, "utf8")) as Record<string, unknown>;
   fs.writeFileSync(
     policyFile,
     JSON.stringify({ ...raw, denyRoots: [blocked], exemptRoots: [exempt] }),
@@ -266,13 +267,18 @@ test("loadPolicyCliConfig reads mode and tools without scanning unreadable denyR
   // Simulate macOS APFS case-insensitive ancestor lookup with a sandbox-denied parent.
   mode = "insensitive";
   if (process.getuid?.() !== 0) {
-    fs.chmodSync(blocked, 0o000);
+    // 0o111 allows traversal into `exempt` while denying directory listing on `blocked`,
+    // matching the macOS sandbox denial that hits `diskSpelling()`'s `readdirSync()`.
+    fs.chmodSync(blocked, 0o111);
     try {
       expect(() => loadConfig(policyFile, parent)).toThrow(/EACCES|EPERM/);
       const loaded = loadPolicyCliConfig(policyFile);
       expect(loaded.mode).toBe("shell+files");
       expect(loaded.tools.git).toBe(config.tools.git);
-      if (fs.existsSync(path.resolve(import.meta.dir, "../bin/path-lookup"))) {
+      const helper = path.resolve(import.meta.dir, "../bin/path-lookup");
+      if (fs.existsSync(helper)) {
+        // Deny traversal too so the subprocess check catches root scanning on case-sensitive filesystems.
+        fs.chmodSync(blocked, 0o000);
         const cli = path.resolve(import.meta.dir, "../src/policy-cli.ts");
         const run = Bun.spawnSync([process.execPath, cli, "policy-path"], {
           cwd: repo,
@@ -280,10 +286,20 @@ test("loadPolicyCliConfig reads mode and tools without scanning unreadable denyR
           stdout: "pipe",
           stderr: "pipe",
         });
-        expect(run.exitCode).toBe(0);
-        const printed = new TextDecoder().decode(run.stdout).trim();
-        expect(path.dirname(printed)).toBe(repositoryPolicyDirectory());
-        expect(path.basename(printed)).toMatch(/^a_clone-[0-9a-f]{24}\.json$/);
+        const hasIdentity =
+          Bun.spawnSync([helper, "--identity", path.join(repo, ".git")], {
+            stdout: "pipe",
+            stderr: "ignore",
+          }).exitCode === 0;
+        if (hasIdentity) {
+          expect(run.exitCode).toBe(0);
+          const printed = new TextDecoder().decode(run.stdout).trim();
+          expect(path.dirname(printed)).toBe(repositoryPolicyDirectory());
+          expect(path.basename(printed)).toMatch(/^a_clone-[0-9a-f]{24}\.json$/);
+        } else {
+          expect(run.exitCode).toBe(1);
+          expect(new TextDecoder().decode(run.stderr)).toContain("cannot verify the creation time");
+        }
       }
     } finally {
       fs.chmodSync(blocked, 0o755);
