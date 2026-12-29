@@ -215,6 +215,23 @@ describe("unavailableMessage", () => {
     expect(unavailableMessage("session-event")).toBe("The session was interrupted.");
     expect(unavailableMessage("input-oversize")).toBe("Tool input exceeded the review size limit.");
     expect(unavailableMessage("command-oversize")).toBe("Command exceeded the review size limit.");
+    expect(unavailableMessage("resource-oversize")).toBe("Permission resource exceeded the review size limit.");
+    expect(unavailableMessage("resources-bounds")).toBe("The permission resource list is empty or exceeds the review limit.");
+    for (const code of ["resource-credential", "command-credential", "input-credential", "workdir-credential", "cwd-credential"]) {
+      expect(unavailableMessage(code)).toBe("Possible credentials could not be safely removed.");
+    }
+    for (const code of ["no-tool-source", "call-unknown", "call-shape", "call-unserialisable", "agent-mismatch"]) {
+      expect(unavailableMessage(code)).toBe("Could not verify the tool call for this permission request.");
+    }
+    for (const code of ["session-unknown", "session-location", "session-subpath", "session-ancestry"]) {
+      expect(unavailableMessage(code)).toBe("Session metadata could not be verified for review.");
+    }
+    expect(unavailableMessage("context-compacted")).toBe("Session compaction is still in progress.");
+    expect(unavailableMessage("context-shape")).toBe("Session history format could not be read for review.");
+    expect(unavailableMessage("context-no-human")).toBe("No user instructions were found in the session context.");
+    expect(unavailableMessage("reference-incomplete")).toBe("Configured project references could not be verified.");
+    expect(unavailableMessage("input-shape")).toBe("Tool input format could not be reviewed.");
+    expect(unavailableMessage("error")).toBe("An unexpected error occurred during review.");
   });
   test("prefixes", () => {
     expect(unavailableMessage("opencode-provider-rate-limit")).toBe("Model provider failed the review request.");
@@ -287,6 +304,29 @@ describe("formatPermissionMessage", () => {
         commandHazard: "recursive-delete",
       }),
     ).toBe("⚠️ Warning: recursively force-deletes files or directories.\nℹ️ Review unavailable: Review timed out.");
+  });
+  test("unavailable with credential or resource bounds explains the deferral without repeating the prefix on unknown codes", () => {
+    expect(
+      formatPermissionMessage({
+        mode: "auto",
+        decision: defer("evidence-missing", UNVERIFIED_EFFECT),
+        unavailableReason: "resource-credential",
+      }),
+    ).toBe("ℹ️ Review unavailable: Possible credentials could not be safely removed.");
+    expect(
+      formatPermissionMessage({
+        mode: "auto",
+        decision: defer("evidence-missing", UNVERIFIED_EFFECT),
+        unavailableReason: "resources-bounds",
+      }),
+    ).toBe("ℹ️ Review unavailable: The permission resource list is empty or exceeds the review limit.");
+    expect(
+      formatPermissionMessage({
+        mode: "auto",
+        decision: defer("evidence-missing", UNVERIFIED_EFFECT),
+        unavailableReason: "unmapped-code",
+      }),
+    ).toBe("ℹ️ Review unavailable.");
   });
   test("unavailable with push warning and verified effect", () => {
     expect(

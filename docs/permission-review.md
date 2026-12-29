@@ -289,6 +289,6 @@ OpenCode loads one plugin instance per open project or workspace location, not o
 
 Common `unavailableReason` codes in the log:
 
-- **Binding and eligibility:** `call-unknown`, `call-unsafe`, `call-shape`, `call-unserialisable`, `no-tool-source`, `agent-mismatch`, `action-repeated`, `resources-bounds`, `input-shape`, `input-oversize`, `command-oversize`, `command-credential`, `input-credential`.
-- **Session and stream:** `session-location`, `session-subpath`, `session-ancestry`, `session-event`, `events-ended`, `busy`, `deadline`.
-- **Backend and response:** `opencode-unsupported`, `opencode-provider-*`, `key-unreadable`, `key-empty`, `auth-rejected`, `http-*`, `request-oversize`, `response-oversize`, `response-shape`, `response-json`, `error`.
+- **Binding and eligibility:** `call-unknown`, `call-ambiguous`, `call-shape`, `call-unserialisable`, `no-tool-source`, `agent-mismatch`, `repeat`, `resources-bounds`, `resource-missing`, `resource-oversize`, `resource-credential`, `input-shape`, `input-oversize`, `input-credential`, `command-missing`, `command-oversize`, `command-credential`, `workdir-missing`, `workdir-oversize`, `workdir-credential`, `cwd-missing`, `cwd-oversize`, `cwd-credential`.
+- **Session, context, and stream:** `session-unknown`, `session-location`, `session-subpath`, `session-ancestry`, `session-event`, `session-rejected`, `context-compacted`, `context-shape`, `context-no-human`, `reference-incomplete`, `events-unavailable`, `events-ended`, `busy`, `deadline`.
+- **Backend and response:** `opencode-unsupported`, `opencode-model-unsupported`, `opencode-model-not-found`, `opencode-invalid-request`, `opencode-unavailable`, `opencode-error`, `opencode-provider-*`, `key-unreadable`, `key-empty`, `auth-rejected`, `http-*`, `request-oversize`, `response-oversize`, `response-shape`, `response-json`, `error`.
