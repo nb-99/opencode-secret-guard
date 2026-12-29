@@ -19,7 +19,7 @@ The reviewer considers eligible OpenCode `ask` prompts for tool calls, including
 
 It skips human-only actions before any model call and leaves them with you (with a short note in the prompt). These are `question`, `doom_loop`, `plan_enter`, `plan_exit`, `read` (OpenCode allows routine reads by default, so `read` prompts protect sensitive files such as `*.env`), `external_directory` prompts raised by non-`shell` tools, and any request whose metadata sets `humanOnly: true`.
 
-A request is also skipped when its input cannot be shown completely and safely. Examples are a real token format in the command or input, a command or non-shell tool input above 16,000 bytes, nesting deeper than 16 levels, or more than 16 resources. Generic `name=value` secrets are redacted only when the value is one plain word. Any other match or oversize input keeps the prompt.
+A request is also skipped when its input cannot be shown completely and safely. Examples are a real token format in the command or input, a command or non-shell tool input above 16,000 bytes, nesting deeper than 16 levels, more than 64 resources on `shell` (or more than 32,000 characters total), or more than 16 resources on non-`shell` tools or `external_directory`. Generic `name=value` secrets are redacted only when the value is one plain word. Any other match or oversize input keeps the prompt.
 
 ## Modes
 
@@ -112,7 +112,7 @@ When the reviewer defers, or in `observe` mode, the message contains these lines
 3. A short deferral reason, for example "High-risk action without verified user authorization."
 4. The model's direct question.
 
-When review is unavailable, configuration and runtime failures name the cause and fix (for example, "Reviewer API key file is empty; check apiKeyFile." or "OpenCode event stream is unavailable; restart OpenCode to resume review."). Other eligibility or binding checks show "Review unavailable." and record the specific `unavailableReason` code in the [diagnostic log](#diagnostic-log).
+When review is unavailable, configuration, runtime, eligibility, and binding checks show a short fixed explanation (for example, "Reviewer API key file is empty; check apiKeyFile.", "OpenCode event stream is unavailable; restart OpenCode to resume review.", or "Skipped review: request contains credential-shaped input.") and record the specific `unavailableReason` code in the [diagnostic log](#diagnostic-log). Any unmapped fallback code shows "Review unavailable."
 
 In `observe` mode an approval reads "Secret Guard (observe): would approve once." In `auto` mode an approval adds no text.
 
