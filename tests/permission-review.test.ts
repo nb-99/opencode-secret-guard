@@ -1678,7 +1678,7 @@ describe("Section 3 security invariants", () => {
   });
 
   test("redacted nested flag literals skip related-target resolution while non-secret var refs with semicolons stay unredacted", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "review-redact-rel-"));
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "review-redact-rel-")));
     const projectDir = path.join(dir, "project");
     const refDir = path.join(dir, "docs");
     fs.mkdirSync(projectDir, { recursive: true });
