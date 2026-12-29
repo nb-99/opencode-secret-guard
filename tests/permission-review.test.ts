@@ -1676,4 +1676,70 @@ describe("Section 3 security invariants", () => {
     expect(maxInFlight).toBeGreaterThanOrEqual(2);
     cleanup!();
   });
+
+  test("redacted nested flag literals skip related-target resolution while non-secret var refs with semicolons stay unredacted", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "review-redact-rel-"));
+    const projectDir = path.join(dir, "project");
+    const refDir = path.join(dir, "docs");
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.mkdirSync(refDir, { recursive: true });
+    try {
+      const h = createHarness({
+        location: projectDir,
+        judge: async () => ({
+          text: wireAssessment({
+            risk: "low",
+            scope: "narrow",
+            authorization: { level: "none" },
+          }),
+        }),
+        reference: {
+          async list() {
+            return [{ name: "docs", path: refDir, description: "Read-only docs" }];
+          },
+        },
+        worktree: {
+          async list() {
+            return [];
+          },
+        },
+      });
+      const cleanup = await setupPermissionReview(h.ctx, opencodeSettings("auto"), projectDir, baseConfig(), h.deps);
+
+      const redactedCmd = `kubectl create secret generic app --from-literal=API_KEY=plain123 -f ${refDir}/manifest.yaml`;
+      await h.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_1", tool: "shell", input: { command: redactedCmd } });
+      await h.evaluate({ action: "external_directory", resources: [`${refDir}/*`], effect: "allow" });
+      const evRedacted = await h.evaluate({ action: "shell", resources: [redactedCmd] });
+      expect(evRedacted.effect).toBe("ask");
+      expect(h.records.at(-1)?.reason).toBe("outside-project-unverified-authorization");
+      expect(h.judgeCalls).toHaveLength(1);
+      expect(h.judgeCalls[0]!.prompt).toContain("--from-literal=API_KEY=[value removed]");
+      expect(h.judgeCalls[0]!.prompt).not.toContain("plain123");
+      expect(h.judgeCalls[0]!.prompt).not.toContain('"related_targets":');
+      expect(h.records.at(-1)?.related).toBeUndefined();
+      expect(h.records.at(-1)?.outsideProject).toBe(true);
+
+      const varCmd = `APP_SECRET_KEY=$N2; ls ${refDir}`;
+      await h.before({ sessionID: "ses_1", agent: "build", messageID: "msg_2", id: "call_2", tool: "shell", input: { command: varCmd } });
+      await h.evaluate({
+        action: "external_directory",
+        resources: [`${refDir}/*`],
+        effect: "allow",
+        source: { type: "tool", messageID: "msg_2", id: "call_2" },
+      });
+      const evVar = await h.evaluate({
+        action: "shell",
+        resources: [varCmd],
+        source: { type: "tool", messageID: "msg_2", id: "call_2" },
+      });
+      expect(evVar.effect).toBe("allow");
+      expect(h.judgeCalls).toHaveLength(2);
+      expect(h.judgeCalls[1]!.prompt).toContain('"related_targets":');
+      expect(h.records.at(-1)?.related).toBe(true);
+
+      cleanup!();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

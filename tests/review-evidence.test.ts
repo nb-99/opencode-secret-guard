@@ -229,6 +229,100 @@ describe("credentials", () => {
     });
   });
 
+  test("handles same-line assignments, trailing semicolons on non-secret var refs, and nested bare CLI flag literals while keeping conservative deferrals", () => {
+    // 1a. Assignment recognition requires horizontal whitespace on the same line,
+    // without exempting empty right-hand sides that may precede a multiline YAML scalar.
+    expect(credentials.any("secret\n: value")).toBe(false);
+    for (const multiline of [
+      "secretRef:\n  name: backup-config",
+      "secret:\n  nextline-scalar",
+      "secret:\n$VAR",
+    ]) {
+      expect(credentials.any(multiline)).toBe(true);
+    }
+
+    // 1b. Standalone trailing semicolon on a non-secret variable reference is preserved verbatim.
+    for (const safe of [
+      "APP_SECRET_KEY=$N2; all; stop",
+      'APP_SECRET_KEY="$N2"; echo ok',
+      "APP_SECRET_KEY=${N2}/path; echo ok",
+      "APP_SECRET_KEY=$N2;",
+    ]) {
+      expect(credentials.any(safe)).toBe(false);
+      expect(credentials.redactValues(safe)).toBe(safe);
+    }
+    for (const unsafe of [
+      "TOKEN=$VAR;rm -rf ~",
+      "TOKEN=$VAR;; echo ok",
+      'TOKEN="$VAR;" echo ok',
+      "TOKEN=$VAR&&true",
+      "TOKEN=$VAR,",
+      "TOKEN=$VAR}",
+      "TOKEN=$SECRET_TOKEN; echo ok",
+    ]) {
+      expect(credentials.any(unsafe)).toBe(true);
+    }
+
+    // 1c. Bounded bare CLI option with an inner KEY=plain assignment redacts only the inner value.
+    expect(credentials.redactValues("kubectl create secret generic app --from-literal=API_KEY=plain123 --from-literal=MODE=dev"))
+      .toBe("kubectl create secret generic app --from-literal=API_KEY=[value removed] --from-literal=MODE=dev");
+    expect(credentials.redactValues('kubectl create secret generic app --from-literal=API_KEY="plain123"'))
+      .toBe("kubectl create secret generic app --from-literal=API_KEY=[value removed]");
+    expect(credentials.redactValues("kubectl create secret generic app --from-literal=API_KEY='plain123'"))
+      .toBe("kubectl create secret generic app --from-literal=API_KEY=[value removed]");
+    expect(credentials.redactValues("tool -e=MY_VAULT=plain123"))
+      .toBe("tool -e=MY_VAULT=[value removed]");
+    expect(credentials.any(credentials.redactValues("kubectl create secret generic app --from-literal=API_KEY=plain123"))).toBe(false);
+    expect(credentials.removeLines("kubectl create secret generic app --from-literal=API_KEY=plain123")).toEqual({
+      text: "kubectl create secret generic app --from-literal=API_KEY=[value removed]",
+      removed: true,
+    });
+    expect(credentials.any("kubectl create secret generic app --from-literal=API_KEY=$VAR")).toBe(false);
+    expect(credentials.redactValues("kubectl create secret generic app --from-literal=API_KEY=$VAR"))
+      .toBe("kubectl create secret generic app --from-literal=API_KEY=$VAR");
+
+    for (const unsafeNested of [
+      "foo=API_KEY=plain123",
+      "---from-literal=API_KEY=plain123",
+      'kubectl create secret generic app --from-literal="API_KEY=plain123"',
+      "kubectl create secret generic app --from-literal=API_KEY='a b'",
+      "kubectl create secret generic app --from-literal=API_KEY=plain;rm -rf ~",
+      "kubectl create secret generic app --from-literal=API_KEY=plain&&true",
+      'kubectl create secret generic app --from-literal=API_KEY="$(openssl rand -hex 32)"',
+      "kubectl create secret generic app --from-literal=LABEL=API_KEY=plain123",
+      "kubectl create secret generic app --from-literal=API_KEY=$SECRET_TOKEN",
+    ]) {
+      const shown = credentials.redactValues(unsafeNested);
+      expect(shown).toBe(unsafeNested);
+      expect(credentials.any(shown)).toBe(true);
+    }
+
+    // Real token formats in nested flags still fail closed before redaction.
+    expect(() => extractActionEvidence({
+      action: "shell",
+      resources: ["kubectl create secret generic app --from-literal=API_KEY=ghp_abcdefghijklmnopqrstuvwxyz"],
+      tool: "shell",
+      toolInput: { command: "kubectl create secret generic app --from-literal=API_KEY=ghp_abcdefghijklmnopqrstuvwxyz" },
+      location: "/repo",
+      credentials,
+    })).toThrow("resource-credential");
+
+    // 1d, 1e, 1f. Ambiguous spaced YAML/JSON/Rust assignments, secret-named var refs,
+    // parameter defaults, jq expressions, and command substitutions remain fail-closed.
+    for (const conservative of [
+      "automountServiceAccountToken: false",
+      "secretName: app-config",
+      "secret: {existingSecret: app-creds}",
+      'const DEFAULT_ACCESS_KEY: &str = "placeholder";',
+      'token: "${BACKUP_TOKEN}"',
+      'echo "${FAKE_TOKEN:-default}"',
+      "jq -n '{data:{access_key:(env.A|@base64),secret_key:(env.B|@base64)}}'",
+      "token=$(security find-generic-password -w)",
+    ]) {
+      expect(credentials.any(conservative)).toBe(true);
+    }
+  });
+
   test("allows empty secretEnvironment and secretEnvironmentPatterns fixture lists without accepting values or weakening tokens", () => {
     for (const safe of [
       "bun -e 'const c = credentialCheck({ secretEnvironment: [], secretEnvironmentPatterns: [] });'",
