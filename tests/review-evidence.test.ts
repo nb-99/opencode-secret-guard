@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   ABORT_TEXTS, buildEvidence, buildSnapshot, classifyError, commandTokens, credentialCheck, cutText,
-  extractActionEvidence, HUMAN_ONLY_ACTIONS, humanOnlyEffect, isHumanOnly, parseContext, recentParts, refusalGate,
-  REMOVED_LINE, requirementsFirst, tokenMatcher, toolInputDigest, withinToolInputBound, type ActionEvidence, type GateInput,
+  extractActionEvidence, HUMAN_ONLY_ACTIONS, humanOnlyEffect, isHumanOnly, MAX_RESOURCES, MAX_RESOURCES_CHARS,
+  MAX_SHELL_RESOURCES, parseContext, recentParts, refusalGate, REMOVED_LINE, requirementsFirst, tokenMatcher,
+  toolInputDigest, withinToolInputBound, type ActionEvidence, type GateInput,
 } from "../src/review-evidence.ts";
 import { DECLINED, rejected, SHUTDOWN, STEP_INTERRUPTED, TOOLS_INTERRUPTED, v2 } from "./v2-fixtures.ts";
 
@@ -689,6 +690,96 @@ describe("extractActionEvidence", () => {
       location: "/repo",
       credentials,
     })).toThrow("resources-bounds");
+  });
+
+  test("allows up to MAX_SHELL_RESOURCES bounded shell resources while keeping MAX_RESOURCES for other tools and external_directory", () => {
+    const makeResources = (count: number, prefix = "echo step") =>
+      Array.from({ length: count }, (_, i) => `${prefix} ${i}`);
+    const shellCall = (resources: string[], action = "shell", tool = "shell") =>
+      extractActionEvidence({
+        action,
+        resources,
+        tool,
+        toolInput: { command: resources.join("; ") },
+        location: "/repo",
+        credentials,
+      });
+
+    // Empty resources always fail closed
+    expect(() => shellCall([])).toThrow("resources-bounds");
+
+    // 16 resources work across shell, non-shell, and external_directory
+    expect(shellCall(makeResources(MAX_RESOURCES)).action.permission_resources).toHaveLength(MAX_RESOURCES);
+    expect(shellCall(makeResources(MAX_RESOURCES, "/tmp/ext"), "external_directory").action.permission_resources).toHaveLength(MAX_RESOURCES);
+    expect(
+      extractActionEvidence({
+        action: "edit",
+        resources: makeResources(MAX_RESOURCES, "/repo/file"),
+        tool: "edit",
+        toolInput: { filePath: "/repo/file 0" },
+        location: "/repo",
+        credentials,
+      }).action.permission_resources,
+    ).toHaveLength(MAX_RESOURCES);
+
+    // 17 resources work ONLY for action="shell" + tool="shell"
+    expect(shellCall(makeResources(MAX_RESOURCES + 1)).action.permission_resources).toHaveLength(MAX_RESOURCES + 1);
+    expect(() => shellCall(makeResources(MAX_RESOURCES + 1, "/tmp/ext"), "external_directory")).toThrow("resources-bounds");
+    expect(() =>
+      extractActionEvidence({
+        action: "shell",
+        resources: makeResources(MAX_RESOURCES + 1),
+        tool: "mcp_shell",
+        toolInput: { command: "echo hi" },
+        location: "/repo",
+        credentials,
+      }),
+    ).toThrow("resources-bounds");
+    expect(() =>
+      extractActionEvidence({
+        action: "edit",
+        resources: makeResources(MAX_RESOURCES + 1, "/repo/file"),
+        tool: "edit",
+        toolInput: { filePath: "/repo/file 0" },
+        location: "/repo",
+        credentials,
+      }),
+    ).toThrow("resources-bounds");
+
+    // 64 resources pass and retain the complete sanitized array; 65 fail closed
+    const sixtyFour = makeResources(MAX_SHELL_RESOURCES);
+    const extracted64 = shellCall(sixtyFour);
+    expect(extracted64.action.permission_resources).toEqual(sixtyFour);
+    expect(() => shellCall(makeResources(MAX_SHELL_RESOURCES + 1))).toThrow("resources-bounds");
+
+    // Credential in the 64th (last) resource still fails closed
+    const lastCred = [...makeResources(MAX_SHELL_RESOURCES - 1), "echo ghp_abcdefghijklmnopqrstuvwxyz"];
+    expect(() => shellCall(lastCred)).toThrow("resource-credential");
+
+    // Aggregate resource character size is bounded at MAX_RESOURCES_CHARS
+    const exactBudget = Array.from({ length: 32 }, () => "a".repeat(MAX_RESOURCES_CHARS / 32));
+    expect(
+      extractActionEvidence({
+        action: "shell",
+        resources: exactBudget,
+        tool: "shell",
+        toolInput: { command: "echo ok" },
+        location: "/repo",
+        credentials,
+      }).action.permission_resources,
+    ).toHaveLength(32);
+
+    const overBudget = [...exactBudget, "x"];
+    expect(() =>
+      extractActionEvidence({
+        action: "shell",
+        resources: overBudget,
+        tool: "shell",
+        toolInput: { command: "echo ok" },
+        location: "/repo",
+        credentials,
+      }),
+    ).toThrow("resource-oversize");
   });
 
   test("keeps complete non-shell toolInput within bounds and fails closed on oversize, deep, or circular inputs", () => {

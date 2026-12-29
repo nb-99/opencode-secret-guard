@@ -267,7 +267,9 @@ export type ToolActionEvidence = {
 export type ActionEvidence = ShellActionEvidence | ToolActionEvidence;
 
 export const MAX_RESOURCES = 16;
+export const MAX_SHELL_RESOURCES = 64;
 export const MAX_COMMAND_CHARS = 16_000;
+export const MAX_RESOURCES_CHARS = MAX_COMMAND_CHARS * 2;
 const MAX_FIELD_CHARS = 1_000;
 export const MAX_TOOL_INPUT_BYTES = MAX_COMMAND_CHARS;
 const MAX_TOOL_INPUT_DEPTH = 16;
@@ -434,10 +436,19 @@ export function extractActionEvidence(input: {
     if (shown !== value) redacted = true;
     return shown;
   };
-  if (input.resources.length === 0 || input.resources.length > MAX_RESOURCES) {
+  const isShellPermission = input.action === "shell" && input.tool.toLowerCase() === "shell";
+  const maxResources = isShellPermission ? MAX_SHELL_RESOURCES : MAX_RESOURCES;
+  if (input.resources.length === 0 || input.resources.length > maxResources) {
     throw new Ineligible("resources-bounds");
   }
-  const resources = input.resources.map((resource) => field(resource, MAX_COMMAND_CHARS, "resource"));
+  let totalResourceChars = 0;
+  const resources = input.resources.map((resource) => {
+    if (typeof resource !== "string" || resource.length === 0) throw new Ineligible("resource-missing");
+    if (resource.length > MAX_COMMAND_CHARS) throw new Ineligible("resource-oversize");
+    totalResourceChars += resource.length;
+    if (totalResourceChars > MAX_RESOURCES_CHARS) throw new Ineligible("resource-oversize");
+    return field(resource, MAX_COMMAND_CHARS, "resource");
+  });
   if (input.tool.toLowerCase() === "shell") {
     if (!isRecord(input.toolInput)) throw new Ineligible("input-shape");
     const command = field(input.toolInput.command, MAX_COMMAND_CHARS, "command");
