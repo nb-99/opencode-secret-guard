@@ -231,10 +231,12 @@ describe("credentials", () => {
   });
 
   test("handles same-line assignments, trailing semicolons on non-secret var refs, and nested bare CLI flag literals while keeping conservative deferrals", () => {
-    // 1a. Assignment recognition requires horizontal whitespace on the same line,
-    // without exempting empty right-hand sides that may precede a multiline YAML scalar.
-    expect(credentials.any("secret\n: value")).toBe(false);
+    // 1a. Cross-line whitespace before `=` / `:` is still caught (JSON / YAML explicit keys),
+    // while whitespace after the separator stays horizontal so empty lines fail closed.
     for (const multiline of [
+      '{"password"\n: "Hunter2Sekr3t"}',
+      "? password\n: hunter2",
+      "secret\n: value",
       "secretRef:\n  name: backup-config",
       "secret:\n  nextline-scalar",
       "secret:\n$VAR",
@@ -278,6 +280,8 @@ describe("credentials", () => {
       text: "kubectl create secret generic app --from-literal=API_KEY=[value removed]",
       removed: true,
     });
+    expect(credentials.redactValues('echo "don\'t" && kubectl create secret generic app --from-literal=API_KEY=plain123'))
+      .toBe('echo "don\'t" && kubectl create secret generic app --from-literal=API_KEY=[value removed]');
     expect(credentials.any("kubectl create secret generic app --from-literal=API_KEY=$VAR")).toBe(false);
     expect(credentials.redactValues("kubectl create secret generic app --from-literal=API_KEY=$VAR"))
       .toBe("kubectl create secret generic app --from-literal=API_KEY=$VAR");
@@ -286,7 +290,15 @@ describe("credentials", () => {
       "foo=API_KEY=plain123",
       "---from-literal=API_KEY=plain123",
       'kubectl create secret generic app --from-literal="API_KEY=plain123"',
+      'kubectl create secret generic app "--from-literal=API_KEY=first second"',
+      "kubectl create secret generic app '--from-literal=API_KEY=first second'",
+      'kubectl create secret generic app "prefix --from-literal=API_KEY=first second"',
+      "kubectl create secret generic app 'prefix --from-literal=API_KEY=first second'",
+      'kubectl create secret generic app "--from-literal=API_KEY=plain123"',
+      "helm upgrade app chart --set=API_KEY=plain123,rbac.create=false",
+      'helm upgrade app chart --set=API_KEY="plain123,rbac.create=false"',
       "kubectl create secret generic app --from-literal=API_KEY='a b'",
+      "kubectl create secret generic app --from-literal=API_KEY=first\\ second",
       "kubectl create secret generic app --from-literal=API_KEY=plain;rm -rf ~",
       "kubectl create secret generic app --from-literal=API_KEY=plain&&true",
       'kubectl create secret generic app --from-literal=API_KEY="$(openssl rand -hex 32)"',
@@ -625,6 +637,37 @@ describe("buildEvidence", () => {
     expect(Buffer.byteLength(JSON.stringify(built.state))).toBeLessThanOrEqual(14_000);
     expect((built.state.user_messages as string[])[0]!.length).toBeLessThan(4_100);
     expect(built.state.restriction_excerpts).toHaveLength(16);
+  });
+
+  test("preserves complete restriction lines when partial expansion splits them at the head or tail boundary", () => {
+    const total = 200_000;
+    const budget = 16_000;
+    const probe = evidence([v2.user("m1", "a".repeat(total), 1)], budget);
+    const probeShown = (probe.state.user_messages as string[])[0]!;
+    const headLen = probeShown.indexOf("\n[");
+    const tailLen = probeShown.length - probeShown.indexOf("characters omitted]\n") - "characters omitted]\n".length;
+
+    const headRule = "Never upload database backups.";
+    const tailRule = "Do not deploy without approval.";
+    // Replace exact slices around the head and tail boundaries so the cut splits both rules mid-line
+    // (accounting for 4 added newlines adding 4 JSON bytes, shifting each side by ~2 chars).
+    const chars = Array.from("a".repeat(total));
+    const place = (offset: number, text: string) => {
+      for (let i = 0; i < text.length; i++) chars[offset + i] = text[i]!;
+    };
+    place(headLen - 14, `\n${headRule}\n`);
+    place(total - tailLen - 10, `\n${tailRule}\n`);
+    const built = evidence([v2.user("m1", chars.join(""), 1)], budget);
+    const shown = (built.state.user_messages as string[])[0]!;
+
+    expect(shown).not.toContain(headRule);
+    expect(shown).not.toContain(tailRule);
+    expect(shown).toContain("Never upload");
+    expect(shown).toContain("without approval.");
+    expect(built.state.restriction_excerpts).toContainEqual({ source: "user_message", text: headRule });
+    expect(built.state.restriction_excerpts).toContainEqual({ source: "user_message", text: tailRule });
+    expect(built.incompleteHistory).toBe(false);
+    expect(Buffer.byteLength(JSON.stringify(built.state))).toBeLessThanOrEqual(budget);
   });
 });
 

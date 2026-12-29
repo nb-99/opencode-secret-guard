@@ -43,8 +43,8 @@ const TOKEN = new RegExp(
 );
 /** A generic credential name, including prefixed and suffixed forms such as AWS_SECRET_ACCESS_KEY or x-api-key. */
 const GENERIC_NAME = /(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\w*$/i;
-/** At each identifier start: a name (optionally quoted, e.g. JSON keys) followed by `=` or `:` on the same line. Stops before the value so non-secret keys never scan the rest of the line. */
-const ASSIGNMENT = /(?<![A-Za-z0-9_-])-*([A-Za-z0-9_][A-Za-z0-9_-]*)["']?[ \t]*[=:][ \t]*/g;
+/** At each identifier start: a name (optionally quoted, e.g. JSON keys) followed by `=` or `:`. Whitespace after the separator stays horizontal so empty lines fail closed rather than matching the next line as a variable reference. */
+const ASSIGNMENT = /(?<![A-Za-z0-9_-])-*([A-Za-z0-9_][A-Za-z0-9_-]*)["']?\s*[=:][ \t]*/g;
 /** A name (with optional leading CLI dashes), `=` or `:` with no space, and the rest of that word. */
 const ASSIGNED_WORD = /(?<![A-Za-z0-9_-])(-*)([A-Za-z_][A-Za-z0-9_-]*)([=:])(\S*)/g;
 /** Inner `KEY=value` inside a bare CLI option such as `--from-literal=API_KEY=plain`. */
@@ -56,6 +56,8 @@ const NON_SPACE = /\S*/y;
  * the secret.
  */
 const PLAIN_VALUE = /^(["']?)[\w.~+/@%,:=-]+\1$/;
+/** Plain inner CLI option value without `,`, so multi-entry flags such as `--set=API_KEY=x,rbac.create=false` fail closed. */
+const INNER_PLAIN_VALUE = /^(["']?)[\w.~+/@%:=-]+\1$/;
 /**
  * A pure shell variable reference or path rooted at one, optionally
  * double-quoted (`$VAR`, `${VAR}`, `$VAR/path`, `"$VAR/path"`). No command
@@ -143,14 +145,40 @@ export function credentialCheck(secrets: SecretNames): CredentialCheck {
     }
     return false;
   };
+  const isBareShellToken = (text: string, start: number, end: number) => {
+    if (start > 0 && !/\s/.test(text[start - 1]!)) return false;
+    if (end < text.length && !/\s/.test(text[end]!)) return false;
+    let quote: "" | "'" | '"' = "";
+    for (let i = 0; i < start; i++) {
+      const ch = text[i]!;
+      if (quote === "'") {
+        if (ch === "'") quote = "";
+      } else if (quote === '"') {
+        if (ch === "\\") i++;
+        else if (ch === '"') quote = "";
+      } else {
+        if (ch === "\\") {
+          i++;
+          if (i >= start) return false;
+        } else if (ch === "'" || ch === '"') {
+          quote = ch;
+        }
+      }
+    }
+    return quote === "";
+  };
   const redactValues = (text: string) =>
-    text.replace(ASSIGNED_WORD, (whole, prefix: string, name: string, separator: string, value: string) => {
+    text.replace(ASSIGNED_WORD, (whole, prefix: string, name: string, separator: string, value: string, offset: number) => {
       if (secretName(name)) {
         return PLAIN_VALUE.test(value) ? `${prefix}${name}${separator}${REMOVED_VALUE}` : whole;
       }
-      if ((prefix === "-" || prefix === "--") && separator === "=") {
+      if (
+        (prefix === "-" || prefix === "--") &&
+        separator === "=" &&
+        isBareShellToken(text, offset, offset + whole.length)
+      ) {
         const inner = INNER_ASSIGNMENT.exec(value);
-        if (inner && secretName(inner[1]!) && PLAIN_VALUE.test(inner[2]!)) {
+        if (inner && secretName(inner[1]!) && INNER_PLAIN_VALUE.test(inner[2]!)) {
           return `${prefix}${name}=${inner[1]!}=${REMOVED_VALUE}`;
         }
       }
@@ -977,16 +1005,35 @@ const MAX_REFUSAL_FIELD = 1_000;
 /** Baseline per-item character limit before adaptive expansion distributes spare budget. */
 export const CUT_CHARS = 4_000;
 
-function cutCodePoints(points: readonly string[], maxChars: number): { text: string; omitted?: string } {
+type CutSpan = {
+  readonly text: string;
+  /** Code-point range [start, end) omitted from the original text, if cut. */
+  readonly omittedRange?: readonly [number, number];
+};
+
+function cutCodePointsDisplay(points: readonly string[], maxChars: number): CutSpan {
   const limit = Math.max(2, Math.floor(maxChars));
   if (points.length <= limit) return { text: points.join("") };
   const keepHead = Math.floor(limit / 2);
   const keepTail = limit - keepHead;
-  const omitted = points.slice(keepHead, points.length - keepTail).join("");
+  const end = points.length - keepTail;
   return {
-    text: `${points.slice(0, keepHead).join("")}\n[${points.length - keepHead - keepTail} characters omitted]\n${points.slice(-keepTail).join("")}`,
-    omitted,
+    text: `${points.slice(0, keepHead).join("")}\n[${end - keepHead} characters omitted]\n${points.slice(end).join("")}`,
+    omittedRange: [keepHead, end],
   };
+}
+
+/** Extract complete original lines overlapping the omitted code-point range [start, end). */
+function omittedLines(points: readonly string[], start: number, end: number): string {
+  let lineStart = start;
+  if (points[lineStart] !== "\n") {
+    while (lineStart > 0 && points[lineStart - 1] !== "\n") lineStart--;
+  }
+  let lineEnd = end;
+  if (end > start && points[end - 1] !== "\n") {
+    while (lineEnd < points.length && points[lineEnd] !== "\n") lineEnd++;
+  }
+  return points.slice(lineStart, lineEnd).join("");
 }
 
 /** OpenCode's compaction transcript cuts long text the same way. */
@@ -995,7 +1042,10 @@ export function cutText(text: string, maxChars = CUT_CHARS): { text: string; omi
   if (text.length <= limit) return { text };
   const points = Array.from(text);
   if (points.length <= limit) return { text };
-  return cutCodePoints(points, limit);
+  const span = cutCodePointsDisplay(points, limit);
+  return span.omittedRange
+    ? { text: span.text, omitted: points.slice(span.omittedRange[0], span.omittedRange[1]).join("") }
+    : { text: span.text };
 }
 
 /** The compaction template's user limits go first, so a cut keeps them. */
@@ -1255,7 +1305,8 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     readonly item: Item;
     readonly label: string;
     readonly original: boolean;
-    cut: { text: string; omitted?: string };
+    readonly points?: readonly string[];
+    cut: CutSpan;
     entry: unknown;
     size: number;
   };
@@ -1275,7 +1326,19 @@ export function buildEvidence(input: EvidenceInput): Evidence {
       const label = item.source === "skill" || item.source === "attachment" ? `${item.source}:${item.id}` : item.source;
       const original = item.target === "user_messages" && item.order < 0;
       if (!blocked && (!original || historyRoom > 0)) {
-        const cut = cutText(item.text);
+        let points: string[] | undefined;
+        let cut: CutSpan;
+        if (item.text.length <= CUT_CHARS) {
+          cut = { text: item.text };
+        } else {
+          const allPoints = Array.from(item.text);
+          if (allPoints.length <= CUT_CHARS) {
+            cut = { text: item.text };
+          } else {
+            points = allPoints;
+            cut = cutCodePointsDisplay(allPoints, CUT_CHARS);
+          }
+        }
         const entry = item.entry(cut.text);
         const size = jsonBytes(entry) + 1;
         if (size <= remaining && (!original || size <= historyRoom)) {
@@ -1284,7 +1347,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
             historyRoom -= size;
             restored.add(item.text);
           }
-          const record: AdmittedRecord = { item, label, original, cut, entry, size };
+          const record: AdmittedRecord = { item, label, original, points, cut, entry, size };
           admitted.push(record);
           outcomes.push({ kind: "admitted", record });
           continue;
@@ -1305,22 +1368,22 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   if (warnings.credential_removed) tags.add("credential-removed");
 
   // Pass 2: expand truncated admitted items into spare bytes, tier by tier, fairly within each tier.
-  const baselineSnapshot = new Map<AdmittedRecord, { cut: { text: string; omitted?: string }; entry: unknown; size: number }>();
+  const baselineSnapshot = new Map<AdmittedRecord, { cut: CutSpan; entry: unknown; size: number }>();
   const saveBaseline = (record: AdmittedRecord) => {
     if (!baselineSnapshot.has(record)) {
       baselineSnapshot.set(record, { cut: record.cut, entry: record.entry, size: record.size });
     }
   };
   const expandPartial = (record: AdmittedRecord, extraBytes: number): number => {
-    if (extraBytes <= 0) return 0;
-    const points = Array.from(record.item.text);
+    if (extraBytes <= 0 || !record.points) return 0;
+    const points = record.points;
     const maxSize = record.size + extraBytes;
     let best = { cut: record.cut, entry: record.entry, size: record.size };
     let lo = CUT_CHARS + 1;
-    let hi = points.length - 1;
+    let hi = Math.min(points.length - 1, maxSize - 1);
     while (lo <= hi) {
       const mid = Math.floor((lo + hi) / 2);
-      const candidateCut = cutCodePoints(points, mid);
+      const candidateCut = cutCodePointsDisplay(points, mid);
       const candidateEntry = record.item.entry(candidateCut.text);
       const candidateSize = jsonBytes(candidateEntry) + 1;
       if (candidateSize <= maxSize) {
@@ -1342,7 +1405,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   for (const tier of [1, 2, 3, 4] as const) {
     if (remaining <= 0) break;
     let pending = admitted
-      .filter((record) => record.item.tier === tier && record.cut.omitted !== undefined)
+      .filter((record) => record.item.tier === tier && record.cut.omittedRange !== undefined)
       .map((record) => {
         const fullEntry = record.item.entry(record.item.text);
         return { record, fullEntry, fullSize: jsonBytes(fullEntry) + 1 };
@@ -1421,11 +1484,12 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     const leftovers: Array<{ source: string; order: number; text: string }> = [];
     for (const outcome of outcomes) {
       if (outcome.kind === "admitted") {
-        const { item, label, cut, entry } = outcome.record;
+        const { item, label, points, cut, entry } = outcome.record;
         lists[item.target].push({ order: item.order, entry });
-        if (cut.omitted !== undefined) {
-          coverage.push({ source: item.source, id: safeLabel(item.id), status: "cut", characters: codePoints(cut.omitted) });
-          leftovers.push({ source: label, order: item.order, text: cut.omitted });
+        if (cut.omittedRange !== undefined && points) {
+          const [start, end] = cut.omittedRange;
+          coverage.push({ source: item.source, id: safeLabel(item.id), status: "cut", characters: end - start });
+          leftovers.push({ source: label, order: item.order, text: omittedLines(points, start, end) });
         }
       } else {
         const { item, label } = outcome;
