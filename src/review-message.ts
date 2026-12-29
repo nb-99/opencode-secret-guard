@@ -502,6 +502,12 @@ export function sanitizePromptText(
   return cleaned;
 }
 
+const CREDENTIAL_UNAVAILABLE = "Possible credentials could not be safely removed.";
+const MISSING_INPUT_UNAVAILABLE = "Required tool input was missing for review.";
+const CALL_BINDING_UNAVAILABLE = "Could not verify the tool call for this permission request.";
+const SESSION_UNAVAILABLE = "Session metadata could not be verified for review.";
+const UNAVAILABLE_FALLBACK = "Review unavailable.";
+
 const UNAVAILABLE_MESSAGES: Readonly<Record<string, string>> = {
   deadline: "Review timed out.",
   "auth-rejected": "Reviewer API rejected the API key (HTTP 401); check apiKeyFile.",
@@ -513,8 +519,22 @@ const UNAVAILABLE_MESSAGES: Readonly<Record<string, string>> = {
   "opencode-invalid-request": "OpenCode rejected the review request.",
   "opencode-unavailable": "OpenCode cannot run the reviewer right now.",
   "opencode-error": "OpenCode failed to run the reviewer.",
+  "resource-credential": CREDENTIAL_UNAVAILABLE,
+  "command-credential": CREDENTIAL_UNAVAILABLE,
+  "input-credential": CREDENTIAL_UNAVAILABLE,
+  "workdir-credential": CREDENTIAL_UNAVAILABLE,
+  "cwd-credential": CREDENTIAL_UNAVAILABLE,
+  "resources-bounds": "The permission resource list is empty or exceeds the review limit.",
+  "resource-oversize": "Permission resource exceeded the review size limit.",
   "command-oversize": "Command exceeded the review size limit.",
   "input-oversize": "Tool input exceeded the review size limit.",
+  "workdir-oversize": "Working directory path exceeded the review size limit.",
+  "cwd-oversize": "Working directory path exceeded the review size limit.",
+  "resource-missing": MISSING_INPUT_UNAVAILABLE,
+  "command-missing": MISSING_INPUT_UNAVAILABLE,
+  "workdir-missing": MISSING_INPUT_UNAVAILABLE,
+  "cwd-missing": MISSING_INPUT_UNAVAILABLE,
+  "input-shape": "Tool input format could not be reviewed.",
   "request-oversize": "Review context exceeded the configured request size limit.",
   "response-oversize": "Reviewer returned an unusable response.",
   "response-json": "Reviewer returned an unusable response.",
@@ -524,15 +544,29 @@ const UNAVAILABLE_MESSAGES: Readonly<Record<string, string>> = {
   "events-ended": "OpenCode event stream is unavailable; restart OpenCode to resume review.",
   "session-event": "The session was interrupted.",
   "session-rejected": "Manual approval required after a recent refusal.",
+  "session-unknown": SESSION_UNAVAILABLE,
+  "session-location": SESSION_UNAVAILABLE,
+  "session-subpath": SESSION_UNAVAILABLE,
+  "session-ancestry": SESSION_UNAVAILABLE,
+  "context-compacted": "Session compaction is still in progress.",
+  "context-shape": "Session history format could not be read for review.",
+  "context-no-human": "No user instructions were found in the session context.",
+  "reference-incomplete": "Configured project references could not be verified.",
+  "no-tool-source": CALL_BINDING_UNAVAILABLE,
+  "call-unknown": CALL_BINDING_UNAVAILABLE,
+  "call-shape": CALL_BINDING_UNAVAILABLE,
+  "call-unserialisable": CALL_BINDING_UNAVAILABLE,
+  "agent-mismatch": CALL_BINDING_UNAVAILABLE,
   "call-ambiguous": "Could not uniquely identify the tool call.",
   repeat: "Repeated permission check requires manual approval.",
+  error: "An unexpected error occurred during review.",
 };
 
 export function unavailableMessage(reason: string): string {
   if (Object.hasOwn(UNAVAILABLE_MESSAGES, reason)) return UNAVAILABLE_MESSAGES[reason]!;
   if (reason.startsWith("opencode-provider-")) return "Model provider failed the review request.";
   if (reason.startsWith("http-")) return "Reviewer endpoint returned an HTTP error.";
-  return "Review unavailable.";
+  return UNAVAILABLE_FALLBACK;
 }
 
 const DEFER_RECOMMENDATIONS: Readonly<Record<DeferReason, string>> = {
@@ -578,7 +612,8 @@ export function formatPermissionMessage(input: PromptMessageInput, existingMessa
   } else if (input.unavailableReason) {
     if (input.pushWarning) add(pushWarningText(input.pushWarning));
     if (input.commandHazard) add(commandHazardText(input.commandHazard));
-    add(`ℹ️ Review unavailable: ${unavailableMessage(input.unavailableReason)}`);
+    const detail = unavailableMessage(input.unavailableReason);
+    add(detail === UNAVAILABLE_FALLBACK ? `ℹ️ ${UNAVAILABLE_FALLBACK}` : `ℹ️ Review unavailable: ${detail}`);
     add(verifiedEffect(decision.effect));
   } else {
     add(DEFER_RECOMMENDATIONS[decision.reason]);
