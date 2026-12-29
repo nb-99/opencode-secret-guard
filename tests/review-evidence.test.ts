@@ -385,13 +385,15 @@ describe("credentials", () => {
 });
 
 describe("cutText and requirementsFirst", () => {
-  test("keeps the first and last 2,000 code points", () => {
+  test("keeps the first and last 2,000 code points by default and supports custom limits", () => {
     expect(cutText("x".repeat(4_000))).toEqual({ text: "x".repeat(4_000) });
     const cut = cutText(`${"a".repeat(2_000)}${"m".repeat(5)}${"z".repeat(2_000)}`);
     expect(cut).toEqual({ text: `${"a".repeat(2_000)}\n[5 characters omitted]\n${"z".repeat(2_000)}`, omitted: "mmmmm" });
     const emoji = cutText("🔒".repeat(4_001));
     expect(Array.from(emoji.text.split("\n")[0]!)).toHaveLength(2_000);
     expect(emoji.omitted).toBe("🔒");
+    expect(cutText("abcdefghij", 5)).toEqual({ text: "ab\n[5 characters omitted]\nhij", omitted: "cdefg" });
+    expect(cutText("🔒".repeat(10), 6)).toEqual({ text: "🔒🔒🔒\n[4 characters omitted]\n🔒🔒🔒", omitted: "🔒🔒🔒🔒" });
   });
 
   test("moves the Requirements section to the front", () => {
@@ -521,6 +523,108 @@ describe("buildEvidence", () => {
 
   test("evidence without any user channel text is no review", () => {
     expect(() => evidence([v2.skill("s1", "x", "y", 1)])).toThrow("context-no-human");
+  });
+
+  test("expands long user messages and skills uncut when spare budget exists", () => {
+    const longUser = `${"u".repeat(3_000)}\nMIDDLE_USER_DETAIL\n${"v".repeat(3_000)}`;
+    const longSkill = `${"s".repeat(4_000)}\nMIDDLE_SKILL_RULE\n${"t".repeat(4_000)}`;
+    const built = evidence([v2.user("m1", longUser, 1), v2.skill("s1", "workflow", longSkill, 2)], 80_000);
+    expect(built.state.user_messages).toEqual([longUser]);
+    expect(built.state.skills).toEqual([{ name: "workflow", source: "session", text: longSkill }]);
+    expect(built.state.coverage).toEqual([]);
+    expect(built.tags.has("cut")).toBe(false);
+    expect(built.incompleteHistory).toBe(false);
+  });
+
+  test("baseline pass admits lower tiers before pass 2 expands truncated higher-tier items", () => {
+    const hugeUser = `${"a".repeat(2_500)}\n${"m".repeat(15_000)}\n${"z".repeat(2_500)}`;
+    const skillText = "Always run tests before pushing.";
+    // Budget 15_000: reserve is 3_000 (~11_500 left). Pass 1 admits user at 4_000 + skill at ~80 bytes;
+    // Pass 2 expands user into remaining ~7_000 bytes without evicting the admitted skill.
+    const built = evidence([v2.user("m1", hugeUser, 1), v2.skill("s1", "checks", skillText, 2)], 15_000);
+    expect(built.state.skills).toEqual([{ name: "checks", source: "session", text: skillText }]);
+    const shownUser = (built.state.user_messages as string[])[0]!;
+    expect(shownUser.length).toBeGreaterThan(8_000);
+    expect(shownUser).toContain("characters omitted");
+    expect(built.tags.has("cut")).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(built.state))).toBeLessThanOrEqual(15_000);
+  });
+
+  test("distributes spare bytes fairly within a tier and redistributes unused share from completed items", () => {
+    const smallSkill = `${"a".repeat(2_000)}${"b".repeat(1_000)}${"c".repeat(2_000)}`; // 5,000 chars
+    const bigSkill1 = `${"d".repeat(2_000)}${"e".repeat(26_000)}${"f".repeat(2_000)}`; // 30,000 chars
+    const bigSkill2 = `${"g".repeat(2_000)}${"h".repeat(26_000)}${"i".repeat(2_000)}`; // 30,000 chars
+    const built = evidence(
+      [
+        v2.user("m1", "Run the deploy check.", 1),
+        v2.skill("s1", "small", smallSkill, 2),
+        v2.skill("s2", "big1", bigSkill1, 3),
+        v2.skill("s3", "big2", bigSkill2, 4),
+      ],
+      40_000,
+    );
+    const skills = built.state.skills as Array<{ name: string; text: string }>;
+    const byName = Object.fromEntries(skills.map((s) => [s.name, s.text]));
+    // Small skill completes 100% uncut; big1 and big2 split the remaining budget almost equally.
+    expect(byName.small).toBe(smallSkill);
+    expect(byName.big1!.length).toBeGreaterThan(10_000);
+    expect(byName.big2!.length).toBeGreaterThan(10_000);
+    expect(Math.abs(byName.big1!.length - byName.big2!.length)).toBeLessThan(100);
+    expect(built.state.coverage.map((c) => c.id)).toEqual(["big2", "big1"]);
+    expect(Buffer.byteLength(JSON.stringify(built.state))).toBeLessThanOrEqual(40_000);
+  });
+
+  test("respects historyRoom during expansion and preserves restriction excerpts from still-omitted middles", () => {
+    const oldTurn = `${"o".repeat(5_000)}\nNever force push main.\n${"p".repeat(12_000)}`;
+    const currentTurn = `${"c".repeat(2_500)}\nCURRENT_MIDDLE\n${"d".repeat(5_500)}`;
+    const target = parseContext([v2.user("u1", currentTurn, 40)]);
+    const built = buildEvidence({
+      action: ACTION,
+      target,
+      budget: 24_000, // historyRoom = 6_000, reserve = 4_800
+      credentials,
+      gate: open({ target }),
+      previousUsers: [{ id: "old", index: -1, text: oldTurn }],
+      warnings: { outside_project: false, forked: false, credential_removed: false },
+    });
+    const messages = built.state.user_messages as string[];
+    // Old restored turn is bounded by historyRoom (6_000 bytes), while current turn expands completely uncut.
+    expect(messages[1]).toBe(currentTurn);
+    expect(Buffer.byteLength(JSON.stringify(messages[0]!))).toBeLessThanOrEqual(6_000);
+    expect(built.state.restriction_excerpts).toContainEqual({ source: "user_message", text: "Never force push main." });
+    expect(Buffer.byteLength(JSON.stringify(built.state))).toBeLessThanOrEqual(24_000);
+  });
+
+  test("handles multi-byte UTF-8 and JSON escaping without splitting surrogate pairs or exceeding budget", () => {
+    const unicodeText = `${"🔒".repeat(2_000)}\n${"🚀\"\\".repeat(4_000)}\n${"🔒".repeat(2_000)}`;
+    const built = evidence([v2.user("m1", unicodeText, 1)], 30_000);
+    const shown = (built.state.user_messages as string[])[0]!;
+    expect(Buffer.byteLength(JSON.stringify(built.state))).toBeLessThanOrEqual(30_000);
+    // No unpaired surrogates
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(shown)).toBe(false);
+    expect(Array.from(shown).length).toBeGreaterThan(4_500);
+  });
+
+  test("falls back to baseline when expansion would crowd out restriction excerpts of omitted items", () => {
+    // At budget 14_000 (reserve 2_800): Pass 1 admits longUser and c1 at 4_000 chars each (~2_600 spare bytes left)
+    // and omits s1 and s2 (~4_000 bytes of restriction excerpts). Baseline has ~5_200 bytes for excerpts (fits all 16),
+    // while Pass 2 spending ~2_600 spare bytes on longUser leaves ~2_600 bytes (drops excerpts -> falls back to baseline).
+    const longUser = "u".repeat(16_000);
+    const restrictionLines1 = Array.from({ length: 8 }, (_, i) => `Never run git push target_${i} ${"r".repeat(200)}`).join("\n");
+    const restrictionLines2 = Array.from({ length: 8 }, (_, i) => `Must ask before git push rule_${i} ${"q".repeat(200)}`).join("\n");
+    const built = evidence(
+      [
+        v2.user("m1", longUser, 1),
+        v2.compaction("c1", "s".repeat(10_000), 2),
+        v2.skill("s1", "rules1", `${"x".repeat(4_000)}\n${restrictionLines1}`, 3),
+        v2.skill("s2", "rules2", `${"y".repeat(4_000)}\n${restrictionLines2}`, 4),
+      ],
+      14_000,
+    );
+    expect(built.incompleteHistory).toBe(false);
+    expect(Buffer.byteLength(JSON.stringify(built.state))).toBeLessThanOrEqual(14_000);
+    expect((built.state.user_messages as string[])[0]!.length).toBeLessThan(4_100);
+    expect(built.state.restriction_excerpts).toHaveLength(16);
   });
 });
 

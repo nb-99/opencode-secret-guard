@@ -974,20 +974,28 @@ export function refusalGate(input: GateInput): Gate {
 
 const MAX_REFUSAL_FIELD = 1_000;
 
-/** A text item over this many code points keeps its start and end. */
+/** Baseline per-item character limit before adaptive expansion distributes spare budget. */
 export const CUT_CHARS = 4_000;
-const KEEP_CHARS = 2_000;
 
-/** OpenCode's compaction transcript cuts long text the same way. */
-export function cutText(text: string): { text: string; omitted?: string } {
-  if (text.length <= CUT_CHARS) return { text };
-  const points = Array.from(text);
-  if (points.length <= CUT_CHARS) return { text };
-  const omitted = points.slice(KEEP_CHARS, points.length - KEEP_CHARS).join("");
+function cutCodePoints(points: readonly string[], maxChars: number): { text: string; omitted?: string } {
+  const limit = Math.max(2, Math.floor(maxChars));
+  if (points.length <= limit) return { text: points.join("") };
+  const keepHead = Math.floor(limit / 2);
+  const keepTail = limit - keepHead;
+  const omitted = points.slice(keepHead, points.length - keepTail).join("");
   return {
-    text: `${points.slice(0, KEEP_CHARS).join("")}\n[${points.length - 2 * KEEP_CHARS} characters omitted]\n${points.slice(-KEEP_CHARS).join("")}`,
+    text: `${points.slice(0, keepHead).join("")}\n[${points.length - keepHead - keepTail} characters omitted]\n${points.slice(-keepTail).join("")}`,
     omitted,
   };
+}
+
+/** OpenCode's compaction transcript cuts long text the same way. */
+export function cutText(text: string, maxChars = CUT_CHARS): { text: string; omitted?: string } {
+  const limit = Math.max(2, Math.floor(maxChars));
+  if (text.length <= limit) return { text };
+  const points = Array.from(text);
+  if (points.length <= limit) return { text };
+  return cutCodePoints(points, limit);
 }
 
 /** The compaction template's user limits go first, so a cut keeps them. */
@@ -1205,12 +1213,7 @@ export function buildEvidence(input: EvidenceInput): Evidence {
   if (subagent) tags.add("subagent");
   if (input.warnings.forked) tags.add("fork");
 
-  const lists: Record<Target, Array<{ order: number; entry: unknown }>> = {
-    user_messages: [], prior_refusals: [], delegated_task: [], compaction_context: [], compaction_recent_user: [], skills: [], attachments: [],
-  };
-  const coverage: CoverageEntry[] = [];
-  const leftovers: Array<{ source: string; order: number; text: string }> = [];
-  const state = () => ({
+  const makeState = (lists: Record<Target, Array<{ order: number; entry: unknown }>>) => ({
     pending_action: action,
     context_warnings: warnings,
     user_messages: lists.user_messages.map((item) => item.entry),
@@ -1223,6 +1226,9 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     binary_attachments: binary,
     restriction_excerpts: [] as Excerpt[],
     coverage: [] as CoverageEntry[],
+  });
+  const emptyLists = (): Record<Target, Array<{ order: number; entry: unknown }>> => ({
+    user_messages: [], prior_refusals: [], delegated_task: [], compaction_context: [], compaction_recent_user: [], skills: [], attachments: [],
   });
   // Room for excerpts and the coverage list.
   const codePoints = (text: string): number => {
@@ -1238,12 +1244,28 @@ export function buildEvidence(input: EvidenceInput): Evidence {
     return count;
   };
   const reserve = Math.min(16_000, Math.max(2_000, Math.floor(input.budget * 0.2)));
-  let remaining = input.budget - jsonBytes(state()) - reserve;
+  let remaining = input.budget - jsonBytes(makeState(emptyLists())) - reserve;
   // Keep only a contiguous suffix. Old turns must not crowd out the summary or current restrictions.
   let historyRoom = Math.floor(input.budget / 4);
   const restored = new Set<string>();
   let blocked = false;
   let incompleteHistory = false;
+
+  type AdmittedRecord = {
+    readonly item: Item;
+    readonly label: string;
+    readonly original: boolean;
+    cut: { text: string; omitted?: string };
+    entry: unknown;
+    size: number;
+  };
+  type Outcome =
+    | { readonly kind: "admitted"; readonly record: AdmittedRecord }
+    | { readonly kind: "omitted"; readonly item: Item; readonly label: string };
+  const admitted: AdmittedRecord[] = [];
+  const outcomes: Outcome[] = [];
+
+  // Pass 1: admit items in tier order using CUT_CHARS as the baseline so one large item never evicts another.
   for (const tier of [1, 2, 3, 4] as const) {
     const tierItems = items.filter((item) => item.tier === tier).sort((a, b) => b.order - a.order);
     for (const item of tierItems) {
@@ -1262,11 +1284,9 @@ export function buildEvidence(input: EvidenceInput): Evidence {
             historyRoom -= size;
             restored.add(item.text);
           }
-          lists[item.target].push({ order: item.order, entry });
-          if (cut.omitted !== undefined) {
-            coverage.push({ source: item.source, id: safeLabel(item.id), status: "cut", characters: codePoints(cut.omitted) });
-            leftovers.push({ source: label, order: item.order, text: cut.omitted });
-          }
+          const record: AdmittedRecord = { item, label, original, cut, entry, size };
+          admitted.push(record);
+          outcomes.push({ kind: "admitted", record });
           continue;
         }
       }
@@ -1275,66 +1295,217 @@ export function buildEvidence(input: EvidenceInput): Evidence {
       if (item.target === "prior_refusals" || item.target === "delegated_task") {
         incompleteHistory = true;
       }
-      coverage.push({ source: item.source, id: safeLabel(item.id), status: "omitted", characters: codePoints(item.text) });
-      leftovers.push({ source: label, order: item.order, text: item.text });
+      outcomes.push({ kind: "omitted", item, label });
     }
   }
-  if (authority.users.length > 0 && lists.user_messages.length === 0) incompleteHistory = true;
-  for (const list of Object.values(lists)) list.sort((a, b) => a.order - b.order);
+  if (authority.users.length > 0 && !admitted.some((record) => record.item.target === "user_messages")) {
+    incompleteHistory = true;
+  }
   if (restored.size) tags.add("original-user");
-  if (coverage.length) tags.add("cut");
   if (warnings.credential_removed) tags.add("credential-removed");
 
-  const shownCoverage = coverage.length <= MAX_COVERAGE ? coverage : [
-    ...coverage.slice(0, MAX_COVERAGE - 1),
-    { source: "other" as const, id: null, status: "omitted" as const, characters: coverage.slice(MAX_COVERAGE - 1).reduce((sum, entry) => sum + entry.characters, 0) },
-  ];
+  // Pass 2: expand truncated admitted items into spare bytes, tier by tier, fairly within each tier.
+  const baselineSnapshot = new Map<AdmittedRecord, { cut: { text: string; omitted?: string }; entry: unknown; size: number }>();
+  const saveBaseline = (record: AdmittedRecord) => {
+    if (!baselineSnapshot.has(record)) {
+      baselineSnapshot.set(record, { cut: record.cut, entry: record.entry, size: record.size });
+    }
+  };
+  const expandPartial = (record: AdmittedRecord, extraBytes: number): number => {
+    if (extraBytes <= 0) return 0;
+    const points = Array.from(record.item.text);
+    const maxSize = record.size + extraBytes;
+    let best = { cut: record.cut, entry: record.entry, size: record.size };
+    let lo = CUT_CHARS + 1;
+    let hi = points.length - 1;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const candidateCut = cutCodePoints(points, mid);
+      const candidateEntry = record.item.entry(candidateCut.text);
+      const candidateSize = jsonBytes(candidateEntry) + 1;
+      if (candidateSize <= maxSize) {
+        best = { cut: candidateCut, entry: candidateEntry, size: candidateSize };
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best.cut === record.cut) return 0;
+    saveBaseline(record);
+    const delta = best.size - record.size;
+    record.cut = best.cut;
+    record.entry = best.entry;
+    record.size = best.size;
+    return delta;
+  };
+
+  for (const tier of [1, 2, 3, 4] as const) {
+    if (remaining <= 0) break;
+    let pending = admitted
+      .filter((record) => record.item.tier === tier && record.cut.omitted !== undefined)
+      .map((record) => {
+        const fullEntry = record.item.entry(record.item.text);
+        return { record, fullEntry, fullSize: jsonBytes(fullEntry) + 1 };
+      });
+    while (pending.length > 0 && remaining >= 0) {
+      pending = pending.filter((candidate) => !candidate.record.original || historyRoom > 0 || candidate.fullSize <= candidate.record.size);
+      if (pending.length === 0) break;
+      const share = Math.floor(remaining / pending.length);
+      if (share <= 0) {
+        let shrank = false;
+        const next: typeof pending = [];
+        for (const candidate of pending) {
+          const delta = candidate.fullSize - candidate.record.size;
+          if (delta <= 0) {
+            saveBaseline(candidate.record);
+            candidate.record.cut = { text: candidate.record.item.text };
+            candidate.record.entry = candidate.fullEntry;
+            candidate.record.size = candidate.fullSize;
+            remaining -= delta;
+            if (candidate.record.original) historyRoom -= delta;
+            shrank = true;
+          } else {
+            next.push(candidate);
+          }
+        }
+        pending = next;
+        if (!shrank) break;
+        continue;
+      }
+      let progressed = false;
+      const next: typeof pending = [];
+      for (const candidate of pending) {
+        const { record, fullEntry, fullSize } = candidate;
+        const delta = fullSize - record.size;
+        const allowed = record.original ? Math.min(share, historyRoom) : share;
+        if (delta <= allowed && delta <= remaining && (!record.original || delta <= historyRoom)) {
+          saveBaseline(record);
+          record.cut = { text: record.item.text };
+          record.entry = fullEntry;
+          record.size = fullSize;
+          remaining -= delta;
+          if (record.original) historyRoom -= delta;
+          progressed = true;
+        } else if (record.original && historyRoom < share) {
+          const used = expandPartial(record, Math.min(historyRoom, remaining));
+          remaining -= used;
+          historyRoom -= used;
+          progressed = true;
+        } else {
+          next.push(candidate);
+        }
+      }
+      pending = next;
+      if (!progressed) {
+        for (let i = 0; i < pending.length && remaining > 0; i++) {
+          const { record } = pending[i]!;
+          const perItem = Math.floor(remaining / (pending.length - i));
+          const cap = record.original ? Math.min(perItem, historyRoom) : perItem;
+          const used = expandPartial(record, cap);
+          remaining -= used;
+          if (record.original) historyRoom -= used;
+        }
+        break;
+      }
+    }
+  }
+
   const tokens = commandTokens(
     action.kind === "shell" ? action.requested_command : action.permission_resources.join(" "),
   );
   const names = tokenMatcher(tokens);
-  const candidates: Array<Excerpt & { named: boolean; order: number }> = [];
-  const seen = new Set<string>();
-  for (const leftover of leftovers) {
-    let taken = 0;
-    for (const raw of leftover.text.split("\n")) {
-      if (taken === MAX_EXCERPTS_PER_ITEM) break;
-      const line = raw.trim();
-      if (!line) continue;
-      const named = names(line);
-      if (!named && !RESTRICTION.test(line)) continue;
-      const text = line.length > MAX_EXCERPT_CHARS ? `${Array.from(line).slice(0, MAX_EXCERPT_CHARS).join("")}…` : line;
-      if (seen.has(text)) continue;
-      seen.add(text);
-      taken++;
-      candidates.push({ source: leftover.source, text, named, order: leftover.order });
+
+  const finalize = () => {
+    const lists = emptyLists();
+    const coverage: CoverageEntry[] = [];
+    const leftovers: Array<{ source: string; order: number; text: string }> = [];
+    for (const outcome of outcomes) {
+      if (outcome.kind === "admitted") {
+        const { item, label, cut, entry } = outcome.record;
+        lists[item.target].push({ order: item.order, entry });
+        if (cut.omitted !== undefined) {
+          coverage.push({ source: item.source, id: safeLabel(item.id), status: "cut", characters: codePoints(cut.omitted) });
+          leftovers.push({ source: label, order: item.order, text: cut.omitted });
+        }
+      } else {
+        const { item, label } = outcome;
+        coverage.push({ source: item.source, id: safeLabel(item.id), status: "omitted", characters: codePoints(item.text) });
+        leftovers.push({ source: label, order: item.order, text: item.text });
+      }
     }
-  }
-  candidates.sort((a, b) => Number(b.named) - Number(a.named) || b.order - a.order);
-  const built = state();
-  built.coverage = shownCoverage;
-  let size = jsonBytes(built);
-  let dropped = 0;
-  for (const { source, text } of candidates) {
-    const excerpt = { source, text };
-    const added = jsonBytes(excerpt) + 1;
-    if (size + added > input.budget) {
-      dropped += codePoints(text);
-      continue;
+    for (const list of Object.values(lists)) list.sort((a, b) => a.order - b.order);
+    const finalTags = new Set(tags);
+    if (coverage.length) finalTags.add("cut");
+
+    const shownCoverage = coverage.length <= MAX_COVERAGE ? coverage : [
+      ...coverage.slice(0, MAX_COVERAGE - 1),
+      { source: "other" as const, id: null, status: "omitted" as const, characters: coverage.slice(MAX_COVERAGE - 1).reduce((sum, entry) => sum + entry.characters, 0) },
+    ];
+    const candidates: Array<Excerpt & { named: boolean; order: number }> = [];
+    const seen = new Set<string>();
+    for (const leftover of leftovers) {
+      let taken = 0;
+      for (const raw of leftover.text.split("\n")) {
+        if (taken === MAX_EXCERPTS_PER_ITEM) break;
+        const line = raw.trim();
+        if (!line) continue;
+        const named = names(line);
+        if (!named && !RESTRICTION.test(line)) continue;
+        const text = line.length > MAX_EXCERPT_CHARS ? `${Array.from(line).slice(0, MAX_EXCERPT_CHARS).join("")}…` : line;
+        if (seen.has(text)) continue;
+        seen.add(text);
+        taken++;
+        candidates.push({ source: leftover.source, text, named, order: leftover.order });
+      }
     }
-    built.restriction_excerpts.push(excerpt);
-    size += added;
-  }
-  if (dropped) {
-    incompleteHistory = true;
-    built.coverage.push({ source: "restriction_excerpts", id: null, status: "omitted", characters: dropped });
-  }
-  const hash = createHash("sha256")
-    .update(JSON.stringify({ ids: target.ids, rootIDs: root?.ids ?? null, previous: previous.map((entry) => entry.id), state: built }));
-  return {
-    state: built,
-    identity: hash.digest("hex"),
-    tags,
-    incompleteHistory,
+    candidates.sort((a, b) => Number(b.named) - Number(a.named) || b.order - a.order);
+    const built = makeState(lists);
+    built.coverage = shownCoverage;
+    let size = jsonBytes(built);
+    let dropped = 0;
+    for (const { source, text } of candidates) {
+      const excerpt = { source, text };
+      const added = jsonBytes(excerpt) + 1;
+      if (size + added > input.budget) {
+        dropped += codePoints(text);
+        continue;
+      }
+      built.restriction_excerpts.push(excerpt);
+      size += added;
+    }
+    let finalIncompleteHistory = incompleteHistory;
+    if (dropped) {
+      finalIncompleteHistory = true;
+      built.coverage.push({ source: "restriction_excerpts", id: null, status: "omitted", characters: dropped });
+    }
+    const bytes = jsonBytes(built);
+    const hash = createHash("sha256")
+      .update(JSON.stringify({ ids: target.ids, rootIDs: root?.ids ?? null, previous: previous.map((entry) => entry.id), state: built }));
+    return {
+      result: {
+        state: built,
+        identity: hash.digest("hex"),
+        tags: finalTags,
+        incompleteHistory: finalIncompleteHistory,
+      } satisfies Evidence,
+      bytes,
+    };
   };
+
+  const expanded = finalize();
+  if (baselineSnapshot.size > 0 && (expanded.bytes > input.budget || expanded.result.incompleteHistory)) {
+    for (const [record, saved] of baselineSnapshot) {
+      record.cut = saved.cut;
+      record.entry = saved.entry;
+      record.size = saved.size;
+    }
+    const baseline = finalize();
+    if (
+      expanded.bytes > input.budget
+      || (!baseline.result.incompleteHistory && baseline.bytes <= input.budget)
+    ) {
+      return baseline.result;
+    }
+  }
+  return expanded.result;
 }

@@ -1863,4 +1863,39 @@ describe("Section 3 security invariants", () => {
     expect(hBudget.judgeCalls).toHaveLength(0);
     cBudget!();
   });
+
+  test("adaptively sends long user prompts and skills uncut when maxRequestBytes allows", async () => {
+    const longPrompt = `${"a".repeat(3_000)}\nUSER_EXPLICIT_MIDDLE_APPROVAL\n${"b".repeat(3_000)}`;
+    const longSkill = `${"c".repeat(4_000)}\nSKILL_MIDDLE_GUIDANCE\n${"d".repeat(4_000)}`;
+    const h = createHarness({
+      messages: [
+        v2.user("msg_u1", longPrompt, 100),
+        v2.skill("msg_s1", "deploy", longSkill, 110),
+      ],
+    });
+    const settings: PermissionReviewSettings = {
+      ...opencodeSettings("auto"),
+      opencode: { model: "openai/gpt-5.4-mini", deadlineMs: 5_000, maxRequestBytes: 96_000 },
+    };
+    const cleanup = await setupPermissionReview(h.ctx, settings, PROJECT, baseConfig(), h.deps);
+    await h.before({
+      sessionID: "ses_1",
+      agent: "build",
+      messageID: "msg_1",
+      id: "call_long",
+      tool: "shell",
+      input: { command: "git status" },
+    });
+    const ev = await h.evaluate({
+      action: "shell",
+      resources: ["git status"],
+      source: { type: "tool", messageID: "msg_1", id: "call_long" },
+    });
+    expect(ev.effect).toBe("allow");
+    expect(h.judgeCalls).toHaveLength(1);
+    expect(h.judgeCalls[0]!.prompt).toContain("USER_EXPLICIT_MIDDLE_APPROVAL");
+    expect(h.judgeCalls[0]!.prompt).toContain("SKILL_MIDDLE_GUIDANCE");
+    expect(h.records.at(-1)?.evidence ?? []).not.toContain("cut");
+    cleanup!();
+  });
 });
