@@ -43,10 +43,12 @@ const TOKEN = new RegExp(
 );
 /** A generic credential name, including prefixed and suffixed forms such as AWS_SECRET_ACCESS_KEY or x-api-key. */
 const GENERIC_NAME = /(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\w*$/i;
-/** At each identifier start: a name (optionally quoted, e.g. JSON keys) followed by `=` or `:`. Stops before the value so non-secret keys never scan the rest of the line. */
-const ASSIGNMENT = /(?<![A-Za-z0-9_-])-*([A-Za-z0-9_][A-Za-z0-9_-]*)["']?\s*[=:]\s*/g;
+/** At each identifier start: a name (optionally quoted, e.g. JSON keys) followed by `=` or `:` on the same line. Stops before the value so non-secret keys never scan the rest of the line. */
+const ASSIGNMENT = /(?<![A-Za-z0-9_-])-*([A-Za-z0-9_][A-Za-z0-9_-]*)["']?[ \t]*[=:][ \t]*/g;
 /** A name (with optional leading CLI dashes), `=` or `:` with no space, and the rest of that word. */
 const ASSIGNED_WORD = /(?<![A-Za-z0-9_-])(-*)([A-Za-z_][A-Za-z0-9_-]*)([=:])(\S*)/g;
+/** Inner `KEY=value` inside a bare CLI option such as `--from-literal=API_KEY=plain`. */
+const INNER_ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_-]*)=([\s\S]*)$/;
 const NON_SPACE = /\S*/y;
 /**
  * One word without quoting, expansion or shell operators, optionally in
@@ -114,8 +116,10 @@ export function credentialCheck(secrets: SecretNames): CredentialCheck {
     return false;
   };
   const isNonSecretVarRef = (value: string) => {
-    if (!VAR_REFERENCE.test(value)) return false;
-    for (const match of value.matchAll(VAR_TOKEN)) {
+    // Allow a standalone shell statement terminator (`;`) before whitespace or end of input.
+    const ref = value.endsWith(";") ? value.slice(0, -1) : value;
+    if (!VAR_REFERENCE.test(ref)) return false;
+    for (const match of ref.matchAll(VAR_TOKEN)) {
       if (secretName(match[1] ?? match[2]!)) return false;
     }
     return true;
@@ -140,8 +144,18 @@ export function credentialCheck(secrets: SecretNames): CredentialCheck {
     return false;
   };
   const redactValues = (text: string) =>
-    text.replace(ASSIGNED_WORD, (whole, prefix: string, name: string, separator: string, value: string) =>
-      secretName(name) && PLAIN_VALUE.test(value) ? `${prefix}${name}${separator}${REMOVED_VALUE}` : whole);
+    text.replace(ASSIGNED_WORD, (whole, prefix: string, name: string, separator: string, value: string) => {
+      if (secretName(name)) {
+        return PLAIN_VALUE.test(value) ? `${prefix}${name}${separator}${REMOVED_VALUE}` : whole;
+      }
+      if ((prefix === "-" || prefix === "--") && separator === "=") {
+        const inner = INNER_ASSIGNMENT.exec(value);
+        if (inner && secretName(inner[1]!) && PLAIN_VALUE.test(inner[2]!)) {
+          return `${prefix}${name}=${inner[1]!}=${REMOVED_VALUE}`;
+        }
+      }
+      return whole;
+    });
   const secretLine = (line: string) => {
     if (TOKEN.test(line)) return true;
     for (const match of line.matchAll(NAMED_WORD)) {
