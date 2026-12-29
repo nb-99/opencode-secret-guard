@@ -1742,4 +1742,125 @@ describe("Section 3 security invariants", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("handles up to 64 bounded shell resources end to end, enforces external limits, mutation staleness, refusal retries, and request budgets", async () => {
+    const makeSteps = (n: number) => Array.from({ length: n }, (_, i) => `echo step_${i}`);
+
+    // 1. 17 and 64 shell resources approve; 65 fails closed with an actionable explanation
+    const hCounts = createHarness();
+    const cCounts = await setupPermissionReview(hCounts.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), hCounts.deps);
+    const steps17 = makeSteps(17);
+    await hCounts.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_17", tool: "shell", input: { command: steps17.join("; ") } });
+    const ev17 = await hCounts.evaluate({ action: "shell", resources: steps17, source: { type: "tool", messageID: "msg_1", id: "call_17" } });
+    expect(ev17.effect).toBe("allow");
+
+    const steps64 = makeSteps(64);
+    await hCounts.before({ sessionID: "ses_1", agent: "build", messageID: "msg_2", id: "call_64", tool: "shell", input: { command: steps64.join("; ") } });
+    const ev64 = await hCounts.evaluate({ action: "shell", resources: steps64, source: { type: "tool", messageID: "msg_2", id: "call_64" } });
+    expect(ev64.effect).toBe("allow");
+    expect(hCounts.judgeCalls[1]!.prompt).toContain("echo step_63");
+
+    const steps65 = makeSteps(65);
+    await hCounts.before({ sessionID: "ses_1", agent: "build", messageID: "msg_3", id: "call_65", tool: "shell", input: { command: steps65.join("; ") } });
+    const ev65 = await hCounts.evaluate({ action: "shell", resources: steps65, source: { type: "tool", messageID: "msg_3", id: "call_65" } });
+    expect(ev65.effect).toBe("ask");
+    expect(hCounts.records.at(-1)?.unavailableReason).toBe("resources-bounds");
+    expect(ev65.message).toContain("ℹ️ Review unavailable: The permission resource list is empty or exceeds the review limit.");
+    cCounts!();
+
+    // 2. external_directory stays capped at 16 resources (17 marks externalResources unresolved)
+    const hExt = createHarness({
+      judge: async () => ({
+        text: wireAssessment({ risk: "low", scope: "narrow", authorization: { level: "none" } }),
+      }),
+    });
+    const cExt = await setupPermissionReview(hExt.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), hExt.deps);
+    const ext17 = Array.from({ length: 17 }, (_, i) => `/tmp/ext_${i}/*`);
+    await hExt.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_ext", tool: "shell", input: { command: "ls /tmp" } });
+    await hExt.evaluate({ action: "external_directory", resources: ext17, effect: "allow", source: { type: "tool", messageID: "msg_1", id: "call_ext" } });
+    const evExt = await hExt.evaluate({ action: "shell", resources: ["ls /tmp"], source: { type: "tool", messageID: "msg_1", id: "call_ext" } });
+    expect(evExt.effect).toBe("ask");
+    expect(hExt.records.at(-1)?.outsideProject).toBe(true);
+    expect(hExt.records.at(-1)?.reason).toBe("outside-project-unverified-authorization");
+    cExt!();
+
+    // 3. Mutating the 64th resource during inference marks the decision stale
+    const mutable64 = makeSteps(64);
+    const hMut = createHarness({
+      judge: async () => {
+        mutable64[63] = "rm -rf /tmp/changed";
+        return { text: wireAssessment({ risk: "low", scope: "narrow" }) };
+      },
+    });
+    const cMut = await setupPermissionReview(hMut.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), hMut.deps);
+    await hMut.before({ sessionID: "ses_1", agent: "build", messageID: "msg_1", id: "call_mut", tool: "shell", input: { command: mutable64.join("; ") } });
+    const evMut = await hMut.evaluate({ action: "shell", resources: mutable64, source: { type: "tool", messageID: "msg_1", id: "call_mut" } });
+    expect(evMut.effect).toBe("ask");
+    expect(hMut.records.at(-1)?.reason).toBe("evidence-stale");
+    cMut!();
+
+    // 4. Refusal + retry on a 20-resource compound shell command still matches same_as_pending and skips the judge,
+    // while a different 20-resource command after a new user message lifts the pause and proceeds to review
+    const steps20 = makeSteps(20);
+    const cmd20 = steps20.join("; ");
+    const hRetry = createHarness({
+      messages: [
+        v2.user("msg_u1", "Run the script.", 100),
+        v2.assistant("msg_a1", 150, [v2.failedShell("call_old", cmd20, DECLINED, PROJECT)]),
+      ],
+    });
+    const cRetry = await setupPermissionReview(hRetry.ctx, opencodeSettings("auto"), PROJECT, baseConfig(), hRetry.deps);
+    hRetry.pushEvent({
+      type: "permission.asked",
+      data: { id: "req_20", sessionID: "ses_1", action: "shell", resources: steps20, source: { messageID: "msg_a1", id: "call_old" } },
+    });
+    hRetry.pushEvent({
+      type: "permission.replied",
+      data: { sessionID: "ses_1", requestID: "req_20", reply: "reject" },
+    });
+    await flushMicrotasks(10);
+    hRetry.setContext("ses_1", [
+      v2.user("msg_u1", "Run the script.", 100),
+      v2.assistant("msg_a1", 150, [v2.failedShell("call_old", cmd20, DECLINED, PROJECT)]),
+      v2.user("msg_u2", "Continue with the next check.", Date.now() + 1_000),
+    ]);
+    await hRetry.before({ sessionID: "ses_1", agent: "build", messageID: "msg_2", id: "call_retry", tool: "shell", input: { command: cmd20 } });
+    const evRetry = await hRetry.evaluate({ action: "shell", resources: steps20, source: { type: "tool", messageID: "msg_2", id: "call_retry" } });
+    expect(evRetry.effect).toBe("ask");
+    expect(hRetry.records.at(-1)?.reason).toBe("prior-refusal");
+    expect(hRetry.judgeCalls).toHaveLength(0);
+
+    const otherSteps20 = Array.from({ length: 20 }, (_, i) => `echo other_${i}`);
+    await hRetry.before({ sessionID: "ses_1", agent: "build", messageID: "msg_3", id: "call_other", tool: "shell", input: { command: otherSteps20.join("; ") } });
+    const evOther = await hRetry.evaluate({ action: "shell", resources: otherSteps20, source: { type: "tool", messageID: "msg_3", id: "call_other" } });
+    expect(evOther.effect).toBe("allow");
+    expect(hRetry.judgeCalls).toHaveLength(1);
+    cRetry!();
+
+    // 5. Many large resources crowding out required user context under a tight request budget fail closed instead of starving context
+    const wide64 = Array.from({ length: 64 }, (_, i) => `echo ${i}_${"x".repeat(450)}`);
+    const hBudget = createHarness();
+    const tightBudget: PermissionReviewSettings = {
+      ...opencodeSettings("auto"),
+      opencode: { model: "openai/gpt-5.4-mini", deadlineMs: 5_000, maxRequestBytes: 32_000 },
+    };
+    const cBudget = await setupPermissionReview(hBudget.ctx, tightBudget, PROJECT, baseConfig(), hBudget.deps);
+    await hBudget.before({
+      sessionID: "ses_1",
+      agent: "build",
+      messageID: "msg_1",
+      id: "call_budget",
+      tool: "shell",
+      input: { command: "echo compound" },
+    });
+    const evBudget = await hBudget.evaluate({
+      action: "shell",
+      resources: wide64,
+      source: { type: "tool", messageID: "msg_1", id: "call_budget" },
+    });
+    expect(evBudget.effect).toBe("ask");
+    expect(hBudget.records.at(-1)?.reason).toBe("evidence-unclear");
+    expect(hBudget.judgeCalls).toHaveLength(0);
+    cBudget!();
+  });
 });
