@@ -207,9 +207,15 @@ in
         assert(config.secretExceptions.at(-1) === "/obfuscator\\.go$", "extra exception not appended");
         assert(config.artifactAllowlist.at(-1) === ".zig-cache", "extra artefact not appended");
         assert(config.secretPrintingCommands.at(-1).binary === "pass", "extra printing command not appended");
+        const defaults = loadConfig("${../policy/default.json}", "/home/example");
         const printing = (binary) => config.secretPrintingCommands.filter((rule) => rule.binary === binary);
-        assert(printing("terraform").length === 1, "the named terraform rule was not the only one removed");
-        assert(printing("terraform")[0].args[0] === "output", "the wrong terraform rule was removed");
+        const expectedTerraform = defaults.secretPrintingCommands.filter(
+          (rule) => rule.binary === "terraform" && JSON.stringify(rule.args) !== JSON.stringify(["show", "-json"]),
+        );
+        assert(
+          JSON.stringify(printing("terraform")) === JSON.stringify(expectedTerraform),
+          "only the named terraform rule should be removed",
+        );
         assert(printing("sops").length === 0, "an empty args list must remove every rule for the binary");
         assert(printing("gh").length === 1, "unrelated printing rules were dropped");
         assert(config.relaxationGroups.oci.binaries.includes("docker"), "default oci binaries lost");
