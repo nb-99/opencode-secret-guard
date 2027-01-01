@@ -1008,11 +1008,15 @@ function matchesPrintingCommand(words: string[], rule: SecretPrintingCommand): b
   });
 }
 
+/** Leading shell variable assignment: `NAME=v`, `NAME+=v`, or `name[i]=v`. */
+const SHELL_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/;
+
 /**
  * The first credential-printing invocation in the command, as `binary args…`,
- * or null. Words are unwrapped through `REFUSAL_WRAPPERS` (skipping their
- * flags, numbers and assignments), and a shell's `-c` operand or `eval`'s
- * words are scanned again as a command, four levels deep.
+ * or null. Words are unwrapped through leading variable assignments and
+ * `REFUSAL_WRAPPERS` (skipping their flags, numbers and assignments), and a
+ * shell's `-c` operand or `eval`'s words are scanned again as a command, four
+ * levels deep.
  */
 export function findSecretPrinting(command: string, rules: SecretPrintingCommand[], depth = 0): string | null {
   if (rules.length === 0 || depth > 4) return null;
@@ -1020,7 +1024,11 @@ export function findSecretPrinting(command: string, rules: SecretPrintingCommand
   // command, and stripping there would drop text a shell is about to run.
   for (const piece of refusalPieces(depth === 0 ? refusalScanText(command) : command)) {
     let words = shellWords(piece) ?? piece.split(/\s+/);
-    for (let guard = 0; guard < 8 && words.length > 0; guard++) {
+    while (words.length > 0) {
+      while (words.length > 0 && SHELL_ASSIGNMENT.test(words[0]!)) {
+        words = words.slice(1);
+      }
+      if (words.length === 0) break;
       const head = words[0]!.split("/").pop()!;
       if (REFUSAL_WRAPPERS.has(head)) {
         words = words.slice(1);
@@ -1033,7 +1041,7 @@ export function findSecretPrinting(command: string, rules: SecretPrintingCommand
             words = words.slice(2);
             continue;
           }
-          if (/^(-|\d|[A-Za-z_][A-Za-z0-9_]*=)/.test(word)) {
+          if (/^(-|\d)/.test(word) || SHELL_ASSIGNMENT.test(word) || (head === "env" && word.includes("="))) {
             words = words.slice(1);
             continue;
           }

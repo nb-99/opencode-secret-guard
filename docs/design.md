@@ -806,7 +806,8 @@ because the secret is the command's stdout. `secretPrintingCommands` lists them
 as a binary plus per-word patterns, each matched in full against some word of
 the invocation, and the default ships rules across the cloud CLIs, kubectl,
 argocd, the forge CLIs, git credential helpers, npm, the macOS keychain,
-1Password, Vault, Terraform outputs, sops, age, gpg, and talosctl.
+1Password, Vault, Terraform/OpenTofu/Terragrunt outputs and state, sops,
+ansible-vault, age, gpg, and talosctl.
 
 A rule names the invocations whose output *is* the credential, not every
 invocation of a sensitive resource: `kubectl get secrets -o name` and `-o wide`
@@ -819,8 +820,9 @@ appended, so the rest of the list, and upstream additions to it, keep applying.
 Removing a rule is a decision to let that output reach the agent's context.
 
 The scan is deliberately more eager than the group scan: it splits on
-parentheses and backticks too, unwraps `sudo`, `env`, `xargs`, `timeout` and
-friends (skipping their options), and recurses into `sh -c '…'` and `eval`.
+parentheses and backticks too, unwraps leading variable assignments and `sudo`,
+`env`, `xargs`, `timeout` and friends (skipping their options), and recurses
+into `sh -c '…'` and `eval`.
 Over-matching here only refuses more, whereas over-unwrapping in the group scan
 would grant more. Prose stays untouched: in `git commit -m "gh auth token is
 refused"` the binary is `git` and the quoted string is a single word, so no
