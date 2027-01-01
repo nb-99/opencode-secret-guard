@@ -144,7 +144,7 @@ in
             binary = "terraform";
             args = [
               "show"
-              "-json"
+              "--?json(=true)?"
             ];
           }
           { binary = "sops"; }
@@ -210,7 +210,8 @@ in
         const defaults = loadConfig("${../policy/default.json}", "/home/example");
         const printing = (binary) => config.secretPrintingCommands.filter((rule) => rule.binary === binary);
         const expectedTerraform = defaults.secretPrintingCommands.filter(
-          (rule) => rule.binary === "terraform" && JSON.stringify(rule.args) !== JSON.stringify(["show", "-json"]),
+          (rule) =>
+            rule.binary === "terraform" && JSON.stringify(rule.args) !== JSON.stringify(["show", "--?json(=true)?"]),
         );
         assert(
           JSON.stringify(printing("terraform")) === JSON.stringify(expectedTerraform),

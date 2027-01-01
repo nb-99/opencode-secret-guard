@@ -958,10 +958,107 @@ export function refusalScanText(command: string): string {
 }
 
 /**
+ * Scans past a balanced delimited construct (`$(...)`, `${...}`, or `[...]`)
+ * starting at `openIndex` (the index of the opening delimiter), respecting
+ * shell quotes and escapes. Returns the index of the matching closing
+ * delimiter, or -1 if unbalanced.
+ */
+function findMatchingDelimiter(input: string, openIndex: number, open: string, close: string): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = openIndex; i < input.length; i++) {
+    const c = input[i]!;
+    if (quote) {
+      if (c === "\\" && quote === '"') {
+        i++;
+      } else if (c === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (c === open) depth++;
+    else if (c === close) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Strips leading shell variable assignments from a single command piece before
+ * word splitting, handling plain (`NAME=v`), append (`NAME+=v`), and arbitrary
+ * subscripted (`a[1 + 1]=v`, `a[a[0]]=v`) prefixes as well as quoted or
+ * parameter-expanded values (`TMP=${HOME}/tmp`).
+ */
+function stripLeadingAssignments(piece: string): string {
+  let i = 0;
+  while (i < piece.length) {
+    while (i < piece.length && /\s/.test(piece[i]!)) i++;
+    const start = i;
+    if (i >= piece.length || !/[A-Za-z_]/.test(piece[i]!)) break;
+    i++;
+    while (i < piece.length && /[A-Za-z0-9_]/.test(piece[i]!)) i++;
+    if (piece[i] === "[") {
+      const close = findMatchingDelimiter(piece, i, "[", "]");
+      if (close === -1) return piece.slice(start);
+      i = close + 1;
+    }
+    if (piece[i] === "+") i++;
+    if (piece[i] !== "=") return piece.slice(start);
+    i++; // consume '='
+    // Consume the assignment value up to unquoted whitespace.
+    let quote: string | null = null;
+    while (i < piece.length) {
+      const c = piece[i]!;
+      if (quote) {
+        if (c === "\\" && quote === '"') {
+          i += 2;
+        } else {
+          if (c === quote) quote = null;
+          i++;
+        }
+        continue;
+      }
+      if (c === "\\") {
+        i += 2;
+      } else if (c === "'" || c === '"') {
+        quote = c;
+        i++;
+      } else if (c === "$" && piece[i + 1] === "{") {
+        const close = findMatchingDelimiter(piece, i + 1, "{", "}");
+        if (close === -1) {
+          i++;
+        } else {
+          i = close + 1;
+        }
+      } else if (/\s/.test(c)) {
+        break;
+      } else {
+        i++;
+      }
+    }
+  }
+  return piece.slice(i);
+}
+
+/**
  * Splits far more eagerly than `analyzeSegments`: parentheses and backticks
  * are boundaries too, so `echo $(gh auth token)` yields a `gh auth token`
- * piece. Quoting is still respected, which keeps `sh -c '…'` operands whole
- * for the recursion below. Unbalanced quoting yields the pieces seen so far.
+ * piece. Parameter expansions (`${...}`) and attached command substitutions
+ * (`TOKEN=$(printf x)x cmd`) preserve the surrounding word so assignment
+ * suffixes cannot disguise the command that follows, while still emitting the
+ * nested command substitution bodies as separate pieces. Quoting is still
+ * respected, which keeps `sh -c '…'` operands whole for the recursion below.
+ * Unbalanced quoting yields the pieces seen so far.
  */
 export function refusalPieces(command: string): string[] {
   const pieces: string[] = [];
@@ -989,6 +1086,40 @@ export function refusalPieces(command: string): string[] {
     } else if (c === "'" || c === '"') {
       quote = c;
       current += c;
+    } else if (c === "$" && command[i + 1] === "{") {
+      const close = findMatchingDelimiter(command, i + 1, "{", "}");
+      if (close === -1) {
+        current += c;
+      } else {
+        const body = command.slice(i + 2, close);
+        if (body.includes("$(") || body.includes("`")) {
+          pieces.push(...refusalPieces(body));
+        }
+        current += command.slice(i, close + 1);
+        i = close;
+      }
+    } else if (c === "$" && command[i + 1] === "(") {
+      const close = findMatchingDelimiter(command, i + 1, "(", ")");
+      if (close === -1) {
+        flush();
+      } else {
+        pieces.push(...refusalPieces(command.slice(i + 2, close)));
+        current += "X";
+        i = close;
+      }
+    } else if (c === "`") {
+      let end = i + 1;
+      while (end < command.length && command[end] !== "`") {
+        if (command[end] === "\\") end++;
+        end++;
+      }
+      if (end >= command.length) {
+        flush();
+      } else {
+        pieces.push(...refusalPieces(command.slice(i + 1, end)));
+        current += "X";
+        i = end;
+      }
     } else if (/[;&|\n()`{}]/.test(c)) {
       flush();
     } else {
@@ -1023,7 +1154,9 @@ export function findSecretPrinting(command: string, rules: SecretPrintingCommand
   // Only the outermost call sees a heredoc; a nested operand is already a
   // command, and stripping there would drop text a shell is about to run.
   for (const piece of refusalPieces(depth === 0 ? refusalScanText(command) : command)) {
-    let words = shellWords(piece) ?? piece.split(/\s+/);
+    const stripped = stripLeadingAssignments(piece);
+    if (!stripped) continue;
+    let words = shellWords(stripped) ?? stripped.split(/\s+/);
     while (words.length > 0) {
       while (words.length > 0 && SHELL_ASSIGNMENT.test(words[0]!)) {
         words = words.slice(1);
