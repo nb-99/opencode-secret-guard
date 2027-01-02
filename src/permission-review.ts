@@ -505,13 +505,11 @@ export async function setupPermissionReview(
   const reviews = new Set<ActiveReview>();
   const slots = createSlots(MAX_CONCURRENT_REVIEWS);
 
-  const unsafe = new Set<string>();
-  const poison = (key: string) => {
-    if (unsafe.size < MAX_UNSAFE_CALLS) unsafe.add(key);
-  };
+  // Both states block reuse. Only a collision makes the original reply ambiguous.
+  const unsafe = new Map<string, "retired" | "collision">();
   const isUnsafe = (key: string) => unsafe.size >= MAX_UNSAFE_CALLS || unsafe.has(key);
   const retire = (key: string) => {
-    if (pending.delete(key)) poison(key);
+    if (pending.delete(key) && !isUnsafe(key)) unsafe.set(key, "retired");
   };
 
   const asked = new Map<
@@ -789,20 +787,20 @@ export async function setupPermissionReview(
         const cause = gate.cause;
         const id = cause?.inRoot ? chain.rootID : sessionID;
         const key = pendingKey(id, cause?.messageID, cause?.callID);
-        // Cancelling an in-flight call retires its binding, but the live reply still identifies the pause.
-        const knownUser = cause?.origin === "live" || (key && id && !isUnsafe(key) && liveFor(id).calls.some((call) =>
+        const ambiguous = key && unsafe.get(key) === "collision";
+        const knownUser = cause?.kind === "declined" || cause?.origin === "live" || (key && id && !ambiguous && liveFor(id).calls.some((call) =>
           call.messageID === cause?.messageID && call.callID === cause?.callID));
         const source = cause?.kind === "interrupted" ? "interruption" : knownUser ? "user" : "unknown";
         info.priorRefusal = {
           source, attribution: source === "unknown" ? "unknown" : "correlated",
-          origin: cause?.origin ?? "unknown", kind: cause?.kind ?? "live",
+          origin: cause?.origin ?? "unknown", kind: cause?.kind ?? gate.skip?.detail.refusal ?? "unknown",
           trigger: gate.skip?.reason ?? "same-action",
-          sameAsPending: cause?.sameAsPending ?? null,
+          sameAsPending: gate.skip ? cause?.sameAsPending ?? null : true,
           sameSession: cause ? id === sessionID : null,
           sessionID: cause ? safeID(id) : null, messageID: safeID(cause?.messageID), callID: safeID(cause?.callID),
           ageMs: cause?.at !== undefined ? Math.max(0, started - cause.at) : null,
           ...(cause?.kind === "rejected" ? { policyDenialCorrelation:
-            !key ? "unbound" : isUnsafe(key) ? "ambiguous" : policyDenials.has(key) ? "mismatch" : "missing" } : {}),
+            !key ? "unbound" : ambiguous ? "ambiguous" : policyDenials.has(key) ? "mismatch" : "missing" } : {}),
         };
       };
 
@@ -1223,8 +1221,8 @@ export async function setupPermissionReview(
       const key = pendingKey(event.sessionID, event.messageID, event.id);
       if (!live || key === undefined) return;
       policyDenials.delete(key);
-      if (pending.has(key)) {
-        poison(key);
+      if (pending.has(key) || unsafe.has(key)) {
+        if (unsafe.size < MAX_UNSAFE_CALLS) unsafe.set(key, "collision");
         return;
       }
       if (isUnsafe(key)) return;

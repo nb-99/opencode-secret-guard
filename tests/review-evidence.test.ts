@@ -427,6 +427,15 @@ describe("refusalGate", () => {
     expect(JSON.stringify(result.prior)).not.toContain("callID");
   });
 
+  test("a saved shell refusal without input has no action comparison", () => {
+    const target = parseContext([v2.assistant("a", 2, [
+      { type: "tool", id: "t", name: "shell", state: { status: "error", error: DECLINED } },
+    ])]);
+    const result = gate({ target });
+    expect(result.skip?.reason).toBe("context-rejected-turn");
+    expect(result.cause?.sameAsPending).toBeNull();
+  });
+
   test("a refusal is after the latest user message by position in the same session", () => {
     const after = parseContext([v2.user("m1", "go", 1), v2.assistant("a", 2, [v2.failedShell("t", "git push", DECLINED)])]);
     expect(gate({ target: after })).toMatchObject({ skip: { reason: "context-rejected-turn", detail: { refusal: "declined" } } });

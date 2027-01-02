@@ -916,10 +916,11 @@ export function refusalGate(input: GateInput): Gate {
     directory: string | undefined,
     refusalInputDigest: string | undefined,
     refusalResources: ReadonlyArray<string> | undefined,
-  ): boolean => {
+  ): boolean | null => {
     if (action.kind === "shell") {
-      return tool?.toLowerCase() === "shell" && command !== undefined && directory !== undefined &&
-        input.credentials.redactValues(command) === action.requested_command &&
+      if (tool?.toLowerCase() !== "shell") return false;
+      if (command === undefined || directory === undefined) return null;
+      return input.credentials.redactValues(command) === action.requested_command &&
         input.credentials.redactValues(directory) === action.requested_cwd;
     }
     if (tool !== action.tool) return false;
@@ -983,13 +984,15 @@ export function refusalGate(input: GateInput): Gate {
     return {
       ...shown,
       // The display limit must not turn a long retry into a different action.
-      same_as_pending: isSameAsPending(tool, command, directory, refusalInputDigest, refusalResources),
+      same_as_pending: isSameAsPending(tool, command, directory, refusalInputDigest, refusalResources) ?? false,
     };
   };
   let retry: RefusalCause | undefined;
+  let tiedAcrossSessions = false;
   const describePrior = (entry: RefusalEntry | RefusedCall, inRoot: boolean) => {
     const description = describe(...fields(entry));
     if (description.same_as_pending && (retry?.at === undefined || (entry.at ?? -Infinity) >= retry.at)) {
+      tiedAcrossSessions = retry !== undefined && entry.at === retry.at && (tiedAcrossSessions || retry.inRoot !== inRoot);
       retry = cause(entry, inRoot, true);
     }
     return description;
@@ -1032,7 +1035,7 @@ export function refusalGate(input: GateInput): Gate {
   prior.sort((a, b) => a.order - b.order);
   // The history cap must not remove the requirement for consent after a refusal.
   const recent = prior.length - MAX_PRIOR_REFUSALS;
-  return { feedback, prior: prior.filter((item, index) => index >= recent || item.same_as_pending), lifted, cause: retry };
+  return { feedback, prior: prior.filter((item, index) => index >= recent || item.same_as_pending), lifted, cause: tiedAcrossSessions ? undefined : retry };
 }
 
 const MAX_REFUSAL_FIELD = 1_000;
