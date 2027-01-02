@@ -228,6 +228,7 @@ OpenCode loads one plugin instance per open project or workspace location, not o
 | `plugin.start` | Once per loaded project or workspace location after reviewer hooks register. Expect one line per open directory when OpenCode starts or loads another project. |
 | `review` | Once per reviewed `ask` permission prompt, with the decision, model assessment metadata, timing, and session/call identifiers. |
 | `reply` | Once when you answer a prompt that this plugin instance evaluated and left as `ask`. |
+| `refusal` | When a hook observes a denial or a rejection. A single call can produce observations at several stages. |
 | `unavailable` | When reviewer hooks cannot register or the OpenCode event stream ends. |
 
 ### Fields
@@ -239,40 +240,65 @@ OpenCode loads one plugin instance per open project or workspace location, not o
 | `time` | RFC 3339 timestamp in the host's local timezone. |
 | `pid` | OS process ID of the OpenCode server running the plugin. |
 | `mode` | Configured review mode (`observe` or `auto`). |
-| `event` | Event type (`plugin.start`, `review`, `reply`, or `unavailable`). |
+| `event` | Event type (`plugin.start`, `review`, `reply`, `refusal`, or `unavailable`). |
 | `backend` | Configured judge backend (`opencode` or `endpoint`). |
 | `model` | Configured judge model string. |
-| `locationID` | First 12 hex characters of the SHA-256 hash of the normalized directory path (`path.resolve(ctx.location.directory)`). Present on `plugin.start`, `review`, `reply`, and `unavailable` (when known) so records from one directory correlate without logging paths. |
+| `locationID` | First 12 hex characters of the SHA-256 hash of the normalized directory path (`path.resolve(ctx.location.directory)`). Groups records from one directory without logging paths. |
 | `projectID` | OpenCode's `ctx.location.project.id` when provided (for Git repositories, OpenCode uses the root commit hash; `global` for non-Git directories). |
 | `workspaceID` | OpenCode's `ctx.location.workspaceID` when running in a named workspace. |
 | `guardVersion` | Short Git revision of `opencode-secret-guard` injected by the Nix build (with `-dirty` for an uncommitted tree), or `null` when run outside Nix. |
 | `hostVersion` | OpenCode host version from `ctx.app.version`, or `null`. |
 | `promptVersion` | First 12 hex characters of the SHA-256 hash of the judge instructions and assessment JSON schema in `src/review-judge.ts`. Also recorded on every `review` event. |
 
-#### `review`, `reply`, and `unavailable` fields
+#### Review and reply fields
 
 | Field | Meaning |
 | --- | --- |
 | `action` | Permission action name (`shell`, `edit`, `write`, `external_directory`, `read`, and so on). |
+| `agent`, `agentID` | The log recognizes `build`, `plan`, `explore`, and `general`. Other names become `other`, with the first 12 hex characters of the name's SHA-256 hash for names up to 256 characters. Missing names become `unknown`. |
+| `sessionKind`, `sessionDepth` | Session kind is `root`, `subagent`, or `unknown` before ancestry resolves. Depth counts parent links from zero. |
 | `outcome` | Decision-table outcome (`approve-once`, `defer`, or `deny`). |
 | `applied` | Effect actually left on OpenCode (`allow` in `auto` mode on `approve-once`, otherwise `ask`). |
 | `reason` | Decision-table reason code (for example `low-risk`, `medium-risk`, `high-risk-authorized`, `risk-critical`, `user-restricted`, `human-only`, `evidence-missing`, `evidence-stale`). |
 | `unavailableReason` | Fixed code naming why the model was skipped or failed (see below). |
 | `risk`, `scope`, `authLevel` | Model assessment values (`risk`, `scope`, and `authorization.level`) when the judge returned a valid response. |
+| `authSource`, `authCoversTarget`, `authCoversEffects` | Authorization source (`user`, `summary`, `tool-result`, or `none`) and coverage. Verified authorization needs a user source and both coverage flags. |
 | `modelCalled`, `eligible` | Booleans showing whether the request passed pre-model checks and whether a model call ran. |
 | `evidence` | Sorted tags describing which context sections were included (for example `git-target`, `related-target`, `skills`, `attachments`, `original-user`). |
 | `contextCompacted`, `outsideProject` | Booleans emitted when context warnings apply. |
-| `related` | `true` when an external target matched a related target (worktree, reference, or user-named path). |
+| `cwdKind`, `targetKinds` | Shell working directory and distinct target categories: `project`, `scratch`, `worktree`, `reference`, `user-path`, `unresolved`, or `unknown`. `external-unchecked` means review stopped before resolving an external working directory. |
+| `externalTargetCount` | Distinct external directories left after scratch filtering, or `null` for incomplete resources. |
+| `cwdUsesParent` | `true` when an external working directory contains `..`. The reviewer treats it as unresolved even if the normalized path matches a worktree. |
+| `related`, `outsideUnresolved` | `related: true` means all external targets qualified. A recognized sibling worktree can have `outsideProject: true` and `outsideUnresolved: false`. Only unresolved external targets trigger the extra authorization check. |
+| `worktreeInventory`, `scratchResolution` | Inventory: `ok`, `failed`, `unavailable`, or `unchecked`. Scratch: `matched`, `available` (no match), `excluded` (inventory or overlap check), `unavailable`, or `disabled`. |
 | `changes`, `retried` | Snapshot fields that changed during inference and whether one safe retry ran. |
 | `cancelledBy` | Event that cancelled an in-flight review (for example `session.updated` or `events-ended`). |
 | `skipDetail` | Details when a prior refusal skipped inference (`refusal` kind and `position`). |
+| `priorRefusal` | The trigger (`session-rejected`, `context-rejected-turn`, or `same-action`), origin, kind, source, attribution, and originating IDs. `sameSession`, `sameAsPending`, and `ageMs` are `null` when unknown. For saved rejections, `policyDenialCorrelation` explains an absent match (`missing`, `unbound`, `ambiguous`, or `mismatch`). |
 | `inputTokens`, `outputTokens` | Token usage reported by the `endpoint` backend (omitted on `opencode`, where `generate.text` returns only text). |
 | `requestBytes`, `requestCount`, `requestMaxBytes` | Serialized judge request size in bytes, plus call count and largest size when more than one attempt ran. |
 | `queuedMs`, `elapsedMs` | Milliseconds spent waiting for a concurrency slot (`queuedMs`, when queued) and total review time (`elapsedMs`). |
 | `reviewID` | UUID unique to a single review evaluation. |
-| `sessionID`, `messageID`, `callID` | OpenCode session, assistant message, and tool call IDs. Present on `review` and `reply` so each user answer matches its review. |
+| `sessionID`, `messageID`, `callID` | OpenCode session, assistant message, and tool call IDs on `review`, `reply`, and `refusal` records. Missing or invalid IDs become `null`. |
 | `reply` | User's answer on a `reply` event (`once`, `always`, or `reject`). |
 | `notice` | Static host failure notice on an `unavailable` event. |
+
+Target fields describe the initial assessment. Reviews that stop early omit fields they never computed. A later change to the targets can invalidate the assessment.
+
+#### Tracing refusals
+
+`source` identifies who refused the call. On `reply` it is `user` for a matching session or `unknown` otherwise. On `refusal`, use `stage` and `reason` to distinguish observations of the same call:
+
+| Stage | Source and meaning |
+| --- | --- |
+| `tool-before` | `secret-guard-policy`: the tool policy check rejected a command (`command-policy`), file access (`file-policy`), or malformed tool arguments (`invalid-input`). Hook setup, input copying, and unexpected errors are excluded. |
+| `permission-evaluate` | `opencode-policy`: the permission hook received `deny`. |
+| `tool-after` | `opencode-policy` for a host block the reviewer saved for correlation (`tracked`) or could not fingerprint (`unfingerprinted`). `unknown` if the block had a custom reason (`reason-present`) or the call was `ambiguous`, `expired`, or already reviewed (`review-attempted`). |
+| `permission-reply` | A rejected prompt also produces a `reply` record. The same session check determines `user` or `unknown`. |
+
+Match the `sessionID`, `messageID`, and `callID` inside `priorRefusal` to the corresponding `refusal` records. Count distinct calls across stages. For a `same-action` retry, the reviewer reports the latest timestamped match.
+
+`attribution` is `direct` for observed refusals, `correlated` for a linked cause, or `unknown` when the source is unclear. `priorRefusal.source` can be `user`, `interruption`, or `unknown`. A saved `permission.rejected` error alone can represent either a policy denial or a user reply. Review must be active to observe refusals. Shell wrapper and kernel sandbox failures are outside these hooks.
 
 ### Mapping identifiers
 
@@ -285,7 +311,7 @@ OpenCode loads one plugin instance per open project or workspace location, not o
 
 - **Map `guardVersion` to source code:** run `git show <guardVersion>` inside the `opencode-secret-guard` repository.
 - **Map `promptVersion` to prompt text and schema:** check out the commit from `guardVersion` and inspect `JUDGE_INSTRUCTIONS` and `ASSESSMENT_SCHEMA` in `src/review-judge.ts`, or print the hash directly with `bun -e 'import { PROMPT_VERSION } from "./src/review-judge.ts"; console.log(PROMPT_VERSION)'`.
-- **Correlate events for one prompt or location:** match `locationID` across `plugin.start`, `review`, `reply`, and `unavailable`; match `sessionID`, `messageID`, and `callID` between a `review` record and its `reply` record.
+- **Correlate events for one prompt or location:** match `locationID` across events. Match `sessionID`, `messageID`, and `callID` across `review`, `reply`, and `refusal` records.
 
 Common `unavailableReason` codes in the log:
 

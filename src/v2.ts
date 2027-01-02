@@ -10,10 +10,10 @@ import * as path from "node:path";
 import { buildAgentGuidance } from "./agent-guidance.ts";
 import { windowsDrives } from "./bubblewrap.ts";
 import { CLEANUP_INPUT_SCHEMA, createCleanupTool } from "./cleanup.ts";
-import { checkToolCall, FILES_ONLY_WARNING, guardsTool, hostDirectory, isRecord } from "./guard.ts";
+import { checkToolCall, FILES_ONLY_WARNING, GuardRefusal, guardsTool, hostDirectory, isRecord } from "./guard.ts";
 import type { GuardConfig } from "./policy.ts";
 import { setupPermissionReview } from "./permission-review.ts";
-import type { ReviewCleanup, ReviewContext, ReviewDependencies, ToolCallBefore, ToolCallIdentity } from "./permission-review.ts";
+import type { GuardReporter, ReviewCleanup, ReviewContext, ReviewDependencies, ToolCallBefore, ToolCallIdentity } from "./permission-review.ts";
 import { classifyPaths } from "./predicate.ts";
 import { selectBackend } from "./sandbox.ts";
 import { validateShell } from "./shell.ts";
@@ -277,8 +277,16 @@ export async function setupV2(
     );
   }
 
+  let reportGuard: GuardReporter | undefined;
   await ctx.tool.hook("execute.before", (event) =>
-    pinToolCall(event, (tool, input) => checkToolCall(tool, input, guardConfig, base)),
+    pinToolCall(event, (tool, input) => {
+      try {
+        checkToolCall(tool, input, guardConfig, base);
+      } catch (error) {
+        if (error instanceof GuardRefusal) reportGuard?.(event, tool, error.reason);
+        throw error;
+      }
+    }),
   );
 
   await ctx.tool.hook("execute.after", (event) => {
@@ -311,7 +319,8 @@ export async function setupV2(
   const cleanup =
     review.mode === "off"
       ? undefined
-      : await setupPermissionReview(ctx, { ...review, mode: review.mode }, base, guardConfig, reviewDependencies);
+      : await setupPermissionReview(ctx, { ...review, mode: review.mode }, base, guardConfig, reviewDependencies,
+          (report) => { reportGuard = report; });
 
   const cleanupRegistered = guardConfig.cleanupRoot ? await registerCleanup(ctx, guardConfig) : false;
   await registerGuidance(ctx, guardConfig, backend, cleanupRegistered);

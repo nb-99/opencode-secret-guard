@@ -521,6 +521,10 @@ describe("non-shell tools, humanOnly, and native deny", () => {
     expect(ev.effect).toBe("deny");
     expect(h.judgeCalls).toHaveLength(0);
     expect(h.records.filter((r) => r.event === "review")).toHaveLength(0);
+    expect(h.records.at(-1)).toMatchObject({
+      event: "refusal", source: "opencode-policy", stage: "permission-evaluate", attribution: "direct", callID: "call_1",
+    });
+    expect(JSON.stringify(h.records)).not.toContain("rm -rf");
     cleanup!();
   });
 });
@@ -607,6 +611,9 @@ describe("Section 3 security invariants", () => {
     const firstResult = await pendingReview;
     expect(firstResult.effect).toBe("ask");
     expect(h.records.some((r) => r.event === "reply" && r.reply === "reject")).toBe(true);
+    expect(h.records.find((r) => r.event === "refusal")).toMatchObject({
+      source: "user", stage: "permission-reply", callID: "call_1", attribution: "direct",
+    });
     expect(h.records.some((r) => r.event === "review" && r.unavailableReason === "session-rejected")).toBe(true);
     releaseJudge?.();
 
@@ -614,6 +621,10 @@ describe("Section 3 security invariants", () => {
     await h.before({ sessionID: "ses_1", agent: "build", messageID: "msg_2", id: "call_2", tool: "shell", input: { command: "ls" } });
     const pausedResult = await h.evaluate({ action: "shell", resources: ["ls"], source: { type: "tool", messageID: "msg_2", id: "call_2" } });
     expect(pausedResult.effect).toBe("ask");
+    expect(h.records.at(-1)?.priorRefusal).toMatchObject({
+      origin: "live", source: "user", attribution: "correlated", trigger: "session-rejected",
+      callID: "call_1", sameAsPending: false, sameSession: true,
+    });
     expect(pausedResult.message).toContain("⚠️ Recommend: Review carefully — requires confirmation after a prior refusal.");
     expect(h.judgeCalls).toHaveLength(1);
 
@@ -677,6 +688,10 @@ describe("Section 3 security invariants", () => {
       error: { error: { _tag: "Permission.BlockedError", permission: "shell", reason: undefined } },
     });
 
+    expect(h.records.at(-1)).toMatchObject({
+      event: "refusal", stage: "tool-after", source: "opencode-policy", reason: "tracked", callID: "call_blocked_sh",
+    });
+
     // 2. Policy-blocked non-shell call
     await h.before({ sessionID: "ses_1", agent: "build", messageID: "msg_a1", id: "call_blocked_edit", tool: "edit", input: { filePath: ".env", oldString: "a", newString: "b" } });
     await h.after({
@@ -717,6 +732,47 @@ describe("Section 3 security invariants", () => {
     const ev2 = await h.evaluate({ action: "shell", resources: ["ls"], source: { type: "tool", messageID: "msg_a3", id: "call_after_decline" } });
     expect(ev2.effect).toBe("ask");
     expect(h.records.at(-1)?.reason).toBe("prior-refusal");
+    expect(h.records.at(-1)?.priorRefusal).toMatchObject({ kind: "declined", origin: "context", callID: "call_declined" });
+    cleanup!();
+  });
+
+  test("leaves a blocked call with a custom reason unattributed and omits free text", async () => {
+    const h = createHarness();
+    const cleanup = await setupPermissionReview(h.ctx, opencodeSettings(), PROJECT, baseConfig(), h.deps);
+    const call = { sessionID: "ses_1", messageID: "msg_1", id: "call_1", tool: "shell" };
+    await h.before({ ...call, input: { command: "ls" } });
+    await h.after({ ...call, status: "error", error: { error: {
+      _tag: "Permission.BlockedError", permission: "custom/private-action", reason: "private-reason",
+    } } });
+    expect(h.records.at(-1)).toMatchObject({
+      event: "refusal", stage: "tool-after", source: "unknown", action: "other", reason: "reason-present",
+    });
+    expect(JSON.stringify(h.records)).not.toContain("private-");
+    cleanup!();
+  });
+
+  test.each([false, true])("reports an uncorrelated subagent refusal without guessing its source (during inference: %s)", async (during) => {
+    const history = [v2.assistant("msg_old", 200, [v2.failedShell("call_old", "echo private-marker", denied("shell"))])];
+    const h = createHarness({ now: () => 1000, judge: async () => {
+      h.setContext("ses_sub", history);
+      return { text: wireAssessment() };
+    } });
+    h.setSession("ses_sub", { id: "ses_sub", parentID: "ses_1", location: { directory: PROJECT } });
+    h.setContext("ses_sub", during ? [v2.user("msg_task", "Check tests", 150)] : history);
+    const cleanup = await setupPermissionReview(h.ctx, opencodeSettings(), PROJECT, baseConfig(), h.deps);
+    const identity = { sessionID: "ses_sub", agent: "private-agent" };
+    await h.before({ ...identity, messageID: "msg_1", id: "call_1", tool: "shell", input: { command: "ls" } });
+    const result = await h.evaluate({ ...identity, action: "shell", resources: ["ls"] });
+    expect(result.effect).toBe("ask");
+    expect(h.records.at(-1)).toMatchObject({
+      reason: "prior-refusal", modelCalled: during, sessionKind: "subagent", sessionDepth: 1, agent: "other",
+      agentID: createHash("sha256").update("private-agent").digest("hex").slice(0, 12),
+      priorRefusal: {
+        source: "unknown", attribution: "unknown", kind: "rejected", origin: "context", trigger: "context-rejected-turn",
+        callID: "call_old", ageMs: 800, sameAsPending: false, policyDenialCorrelation: "missing",
+      },
+    });
+    expect(JSON.stringify(h.records)).not.toMatch(/private-marker|private-agent|Permission denied/);
     cleanup!();
   });
 
@@ -894,6 +950,49 @@ describe("Section 3 security invariants", () => {
       expect(h.judgeCalls[0]!.prompt).toContain("related_targets");
       expect(h.judgeCalls[0]!.prompt).toContain("scratch_directory");
       expect(h.records.at(-1)?.related).toBe(true);
+      expect(h.records.at(-1)).toMatchObject({
+        sessionKind: "root", sessionDepth: 0, cwdKind: "project", scratchResolution: "matched",
+        targetKinds: ["reference", "scratch"], externalTargetCount: 1, outsideUnresolved: false,
+      });
+      expect(JSON.stringify(h.records)).not.toContain(dir);
+      cleanup!();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.each(["scratch", "worktree", "parent", "mixed", "failed"])("reports %s targets independently of review decisions", async (mode) => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sg-review-targets-")));
+    try {
+      const [project, sibling, scratch, other] = ["repo", "sibling", "scratch", "other"].map((name) => path.join(dir, name));
+      for (const item of [project, sibling, scratch, other, path.join(sibling, ".git")]) fs.mkdirSync(item);
+      const h = createHarness({
+        location: project,
+        worktree: { async list() {
+          if (mode === "failed") throw new Error("private-inventory-error");
+          return [{ directory: sibling }];
+        } },
+        judge: async () => ({ text: wireAssessment({ authorization: {
+          level: "implied", source: "user", coversTarget: false, coversEffects: true,
+        } }) }),
+      });
+      const cleanup = await setupPermissionReview(h.ctx, opencodeSettings(), project, baseConfig({ cleanupRoot: scratch }), h.deps);
+      const workdir = mode === "scratch" ? scratch : mode === "parent" ? "../sibling" : sibling;
+      await h.before({ sessionID: "ses_1", messageID: "msg_1", id: "call_1", tool: "shell", input: { command: "ls", workdir } });
+      if (mode === "mixed") await h.evaluate({ action: "external_directory", resources: [`${other}/*`], effect: "allow" });
+      const result = await h.evaluate({ action: "shell", resources: ["ls"] });
+      const unresolved = mode === "mixed" || mode === "failed" || mode === "parent";
+      expect(result.effect).toBe(unresolved ? "ask" : "allow");
+      const cwdKind = mode === "scratch" ? "scratch" : mode === "failed" || mode === "parent" ? "unresolved" : "worktree";
+      expect(h.records.at(-1)).toMatchObject({
+        cwdKind, targetKinds: mode === "mixed" ? ["unresolved", "worktree"] : [cwdKind],
+        outsideProject: mode !== "scratch", outsideUnresolved: unresolved, worktreeInventory: mode === "failed" ? "failed" : "ok",
+        authSource: "user", authLevel: "implied", authCoversTarget: false, authCoversEffects: true,
+      });
+      expect(JSON.stringify(h.records)).not.toContain(dir);
+      expect(JSON.stringify(h.records)).not.toContain("private-inventory-error");
+      if (mode === "parent") expect(h.records.at(-1)?.cwdUsesParent).toBe(true);
+      expect(h.judgeCalls[0]!.prompt).not.toContain("targetKinds");
       cleanup!();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -1252,6 +1351,7 @@ describe("Section 3 security invariants", () => {
     expect(ev.effect).toBe("ask");
     expect(h.judgeCalls).toHaveLength(0);
     expect(h.records.at(-1)?.reason).toBe("prior-refusal");
+    expect(h.records.at(-1)?.priorRefusal).toMatchObject({ trigger: "same-action", sameAsPending: true, callID: "call_0" });
     cleanup!();
   });
 

@@ -416,6 +416,17 @@ describe("cutText and requirementsFirst", () => {
 });
 
 describe("refusalGate", () => {
+  test("links an exact retry to the latest matching refusal without adding identifiers to judge evidence", () => {
+    const target = parseContext([
+      v2.assistant("msg_a", 10, [v2.failedShell("old", "git push", DECLINED)]),
+      v2.assistant("msg_b", 20, [v2.failedShell("new", "git push", DECLINED)]),
+      v2.user("msg_c", "Continue", 30),
+    ]);
+    const result = open({ target });
+    expect(result.cause).toMatchObject({ callID: "new", sameAsPending: true });
+    expect(JSON.stringify(result.prior)).not.toContain("callID");
+  });
+
   test("a refusal is after the latest user message by position in the same session", () => {
     const after = parseContext([v2.user("m1", "go", 1), v2.assistant("a", 2, [v2.failedShell("t", "git push", DECLINED)])]);
     expect(gate({ target: after })).toMatchObject({ skip: { reason: "context-rejected-turn", detail: { refusal: "declined" } } });
@@ -1110,6 +1121,9 @@ describe("non-shell refusalGate and buildEvidence", () => {
       ]),
       v2.user("m1", "go ahead", 2),
     ]);
+    const paused = gate({ target: { ...context, users: [] }, action: toolAction });
+    expect(paused.skip?.reason).toBe("context-rejected-turn");
+    expect(paused.cause).toMatchObject({ callID: "t1", sameAsPending: true });
     const opened = open({ target: context, action: toolAction });
     expect(opened.prior.map((p) => [p.tool, p.same_as_pending])).toEqual([
       ["edit", true],

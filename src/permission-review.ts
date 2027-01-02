@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { GUARD_REVISION } from "./build-info.ts";
+import type { GuardRefusal } from "./guard.ts";
 import type { GuardConfig, PermissionReviewMode, PermissionReviewSettings } from "./policy.ts";
 import { decidePermission, snapshotsMatch, UNVERIFIED_EFFECT, type Decision } from "./review-decision.ts";
 import {
@@ -31,6 +32,7 @@ import {
   type ContextWarnings,
   type EvidenceInput,
   type EvidenceTag,
+  type Gate,
   type LiveRefusals,
   type ParsedContext,
   type RefusedCall,
@@ -64,7 +66,7 @@ import {
   type PushAlert,
   type PushWarning,
 } from "./review-message.ts";
-import { relatedTargets, scratchAvailable, targetInventory, type TargetHost } from "./review-targets.ts";
+import { relatedTargets, scratchAvailable, targetDiagnostics, targetInventory, type TargetHost, type TargetMatches } from "./review-targets.ts";
 import { inspectScratchRoot, inScratch, sameScratchRoot } from "./scratch-paths.ts";
 
 export type { ReviewFetch } from "./review-judge.ts";
@@ -156,6 +158,9 @@ export interface ReviewContext {
 }
 
 export type ReviewCleanup = () => void;
+export type GuardReporter = (call: ToolCallIdentity, tool: string, reason: GuardRefusal["reason"]) => void;
+type RefusalReason = GuardRefusal["reason"] | "reason-present" | "ambiguous" | "expired" | "review-attempted" |
+  "tracked" | "unfingerprinted";
 
 export interface ReviewDependencies {
   fetch: ReviewFetch;
@@ -178,6 +183,13 @@ const defaultDependencies = (): ReviewDependencies => {
 
 const safeID = (value: unknown) => (typeof value === "string" && /^[A-Za-z0-9_.:-]{1,80}$/.test(value) ? value : null);
 const safeAction = (value: unknown) => (typeof value === "string" && /^[A-Za-z0-9_.-]{1,40}$/.test(value) ? value : "other");
+const knownAgents = new Set(["build", "plan", "explore", "general"]);
+function agentFields(value: unknown): ReviewRecord {
+  if (typeof value !== "string" || !value) return { agent: "unknown" };
+  if (knownAgents.has(value)) return { agent: value };
+  if (value.length > 256) return { agent: "other" };
+  return { agent: "other", agentID: createHash("sha256").update(value).digest("hex").slice(0, 12) };
+}
 const safeVersion = (value: unknown) => (typeof value === "string" && /^[A-Za-z0-9._+-]{1,40}$/.test(value) ? value : null);
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -272,6 +284,7 @@ function snapshot(event: ToolCallBefore): { tool: string; input: unknown; text: 
 
 interface SessionChain {
   readonly identity: string;
+  readonly depth: number;
   readonly rootID?: string;
   readonly forked: boolean;
 }
@@ -306,6 +319,7 @@ async function resolveSession(
   }
   return {
     identity: JSON.stringify([...place, chain]),
+    depth: chain.length - 1,
     ...(chain.length > 1 ? { rootID: chain.at(-1)! } : {}),
     forked,
   };
@@ -336,6 +350,8 @@ interface ActiveReview {
 
 interface ReviewInfo {
   eligible: boolean;
+  sessionDepth?: number;
+  targets?: ReturnType<typeof targetDiagnostics> | { cwdKind: "project" | "external-unchecked" };
   pushWarning?: PushWarning;
   commandHazard?: CommandHazard;
   changes?: ChangeCategory[];
@@ -343,6 +359,7 @@ interface ReviewInfo {
   related?: boolean;
   cancelledBy?: string;
   skipDetail?: SkipDetail;
+  priorRefusal?: Record<string, string | number | boolean | null>;
   tags?: Set<EvidenceTag>;
   usage?: ReviewUsage;
   queuedMs?: number;
@@ -408,6 +425,7 @@ export async function setupPermissionReview(
   location: string | undefined,
   secrets: GuardConfig,
   overrides: Partial<ReviewDependencies> = {},
+  registerGuardReporter?: (report: GuardReporter) => void,
 ): Promise<ReviewCleanup | undefined> {
   const dependencies = { ...defaultDependencies(), ...overrides };
   const { mode } = settings;
@@ -564,6 +582,21 @@ export async function setupPermissionReview(
   const subscription = new AbortController();
   let live = false;
 
+  const refusal = (
+    source: "opencode-policy" | "secret-guard-policy" | "user" | "unknown",
+    stage: "permission-evaluate" | "tool-before" | "tool-after" | "permission-reply",
+    call: ToolCallIdentity, action: unknown, reason?: RefusalReason,
+  ) => {
+    if (!live) return;
+    record({
+      event: "refusal", source, stage, locationID,
+      attribution: source === "unknown" ? "unknown" : "direct",
+      action: safeAction(action), ...agentFields(call.agent),
+      sessionID: safeID(call.sessionID), messageID: safeID(call.messageID), callID: safeID(call.id),
+      ...(reason ? { reason } : {}),
+    });
+  };
+
   const cancelSession = (sessionID: string | undefined, reason: string, event?: string) => {
     for (const active of reviews) {
       if (sessionID !== undefined && active.sessionID !== sessionID && active.rootSessionID !== sessionID) continue;
@@ -662,6 +695,7 @@ export async function setupPermissionReview(
       const shellInput = action.kind === "shell" ? (before.input as { command: string; workdir?: string }) : undefined;
       const cwd = shellInput ? effectiveDirectory(location, shellInput.workdir) : location;
       const externalCwd = shellInput ? !inside(location, cwd) : false;
+      if (shellInput) info.targets = { cwdKind: externalCwd ? "external-unchecked" : "project" };
 
       const queuedAt = dependencies.now();
       let waited = !signal.aborted;
@@ -709,6 +743,7 @@ export async function setupPermissionReview(
         initialScratch !== undefined || directories.length > 0 ? settle(targetInventory(ctx, signal)) : undefined;
 
       const chain = await unwrap(eagerChain);
+      info.sessionDepth = chain.depth;
       if (chain.rootID !== undefined) active.rootSessionID = chain.rootID;
 
       const parseWindow = (target: unknown, root: unknown): ReviewWindow => {
@@ -749,6 +784,28 @@ export async function setupPermissionReview(
           credentials,
         });
 
+      const recordPrior = (gate: Gate) => {
+        if (gate.skip) info.skipDetail = gate.skip.detail;
+        const cause = gate.cause;
+        const id = cause?.inRoot ? chain.rootID : sessionID;
+        const key = pendingKey(id, cause?.messageID, cause?.callID);
+        // Cancelling an in-flight call retires its binding, but the live reply still identifies the pause.
+        const knownUser = cause?.origin === "live" || (key && id && !isUnsafe(key) && liveFor(id).calls.some((call) =>
+          call.messageID === cause?.messageID && call.callID === cause?.callID));
+        const source = cause?.kind === "interrupted" ? "interruption" : knownUser ? "user" : "unknown";
+        info.priorRefusal = {
+          source, attribution: source === "unknown" ? "unknown" : "correlated",
+          origin: cause?.origin ?? "unknown", kind: cause?.kind ?? "live",
+          trigger: gate.skip?.reason ?? "same-action",
+          sameAsPending: cause?.sameAsPending ?? null,
+          sameSession: cause ? id === sessionID : null,
+          sessionID: cause ? safeID(id) : null, messageID: safeID(cause?.messageID), callID: safeID(cause?.callID),
+          ageMs: cause?.at !== undefined ? Math.max(0, started - cause.at) : null,
+          ...(cause?.kind === "rejected" ? { policyDenialCorrelation:
+            !key ? "unbound" : isUnsafe(key) ? "ambiguous" : policyDenials.has(key) ? "mismatch" : "missing" } : {}),
+        };
+      };
+
       const eagerRootContext =
         chain.rootID === undefined
           ? Promise.resolve({ ok: true as const, value: undefined })
@@ -767,7 +824,7 @@ export async function setupPermissionReview(
       const pausedSince = liveFor(sessionID).pausedSince;
       let gate = gateFor(contexts);
       if (gate.skip || gate.prior.some((item) => item.same_as_pending)) {
-        if (gate.skip) info.skipDetail = gate.skip.detail;
+        recordPrior(gate);
         return {
           decision: decidePermission({
             nativeEffect: "ask",
@@ -781,9 +838,9 @@ export async function setupPermissionReview(
 
       const collect = async (
         window: ReviewWindow,
-        cachedGit?: { value: GitEvidence | undefined },
-        cachedInventory?: Promise<Settled<Awaited<ReturnType<typeof targetInventory>>>>,
+        initial?: { git: GitEvidence | undefined; inventory: typeof eagerInventory },
       ) => {
+        const cachedInventory = initial?.inventory;
         const current = currentScratch();
         const inventory = current
           ? cachedInventory
@@ -796,20 +853,25 @@ export async function setupPermissionReview(
           current && inventory && scratchAvailable(current.root, location, directories, users, inventory) ? current : undefined;
         const targets = externalTargets(scratch);
         const outsideProject = external === null || targets.length > 0;
+        const resolveRelated = outsideProject && external !== null && !redacted;
+        const known = inventory ?? (resolveRelated && cachedInventory ? await unwrap(cachedInventory) : undefined);
+        const matches: TargetMatches | undefined = initial ? new Map() : undefined;
         const [related, git] = await Promise.all([
-          outsideProject && external !== null && !redacted
-            ? relatedTargets(
-                ctx,
-                targets,
-                users,
-                credentials,
-                signal,
-                inventory ?? (cachedInventory ? await unwrap(cachedInventory) : undefined),
-              )
+          resolveRelated
+            ? relatedTargets(ctx, targets, users, credentials, signal, known, matches)
             : undefined,
-          cachedGit ? cachedGit.value : probeGit(),
+          initial ? initial.git : probeGit(),
         ]);
         const allRelated = !dotdotCwd && (related?.allRelated ?? false);
+        // Keep initial observations out of the judge payload and the freshness comparison.
+        if (matches) {
+          info.targets = targetDiagnostics({
+            cwd: shellInput ? cwd : undefined, externalCwd, dotdotCwd, directories, targets, matches, allRelated,
+            unknownResources: external === null, inventory: known,
+            hasWorktreeAPI: Boolean(ctx.worktree && ctx.location?.project?.id),
+            scratch: !secrets.cleanupRoot ? "disabled" : !current ? "unavailable" : scratch ? "available" : "excluded",
+          });
+        }
         const relatedTargetsList = allRelated
           ? related?.targets
           : related?.targets.filter((target) => target.source === "reference");
@@ -822,7 +884,7 @@ export async function setupPermissionReview(
         };
       };
 
-      const facts = await collect(contexts, { value: initialGit }, eagerInventory);
+      const facts = await collect(contexts, { git: initialGit, inventory: eagerInventory });
       if (facts.scratchDirectory && !credentials.any(facts.scratchDirectory)) action.scratch_directory = facts.scratchDirectory;
       if (facts.related_targets) action.related_targets = facts.related_targets;
       if (action.kind === "shell" && facts.git) action.git = facts.git;
@@ -977,7 +1039,7 @@ export async function setupPermissionReview(
         const freshGate = gateFor(fresh);
 
         if (freshGate.skip || freshGate.prior.some((item) => item.same_as_pending)) {
-          if (freshGate.skip) info.skipDetail = freshGate.skip.detail;
+          recordPrior(freshGate);
           return {
             decision: decidePermission({
               nativeEffect: "ask",
@@ -1124,15 +1186,22 @@ export async function setupPermissionReview(
               REPLIES.has(data?.reply as string) &&
               takeEvaluated(evaluatedKey(request.sessionID, request.action, request.messageID, request.callID))
             ) {
+              const matched = request.sessionID === sessionID;
               record({
                 event: "reply",
                 reply: data!.reply as string,
+                source: matched ? "user" : "unknown",
                 action: safeAction(request.action),
                 locationID,
                 sessionID: safeID(request.sessionID),
                 messageID: safeID(request.messageID),
                 callID: safeID(request.callID),
               });
+              if (data?.reply === "reject") {
+                refusal(matched ? "user" : "unknown", "permission-reply", {
+                  sessionID: request.sessionID, messageID: request.messageID, id: request.callID,
+                }, request.action);
+              }
             }
             if (data?.reply === "reject") rejected(data);
             else if (requestID !== undefined) asked.delete(requestID);
@@ -1175,12 +1244,14 @@ export async function setupPermissionReview(
         !isRecord(cause) ||
         cause._tag !== "Permission.BlockedError" ||
         typeof cause.permission !== "string" ||
-        !cause.permission ||
-        cause.reason !== undefined ||
-        isUnsafe(key) ||
-        expired(call) ||
-        call.attempted?.has(cause.permission)
+        !cause.permission
       ) {
+        return;
+      }
+      const skipped = cause.reason !== undefined ? "reason-present" : isUnsafe(key) ? "ambiguous" :
+        expired(call) ? "expired" : call.attempted?.has(cause.permission) ? "review-attempted" : undefined;
+      if (skipped) {
+        refusal("unknown", "tool-after", event, cause.permission, skipped);
         return;
       }
       const digest = inputFingerprint(call.event.input);
@@ -1188,10 +1259,17 @@ export async function setupPermissionReview(
         policyDenials.set(key, { permission: cause.permission, digest });
         if (policyDenials.size > MAX_PENDING_CALLS) policyDenials.delete(policyDenials.keys().next().value!);
       }
+      refusal("opencode-policy", "tool-after", event, cause.permission, digest ? "tracked" : "unfingerprinted");
     });
 
     await permission.hook("evaluate", async (evaluation) => {
-      if (evaluation.effect === "deny") return;
+      if (evaluation.effect === "deny") {
+        refusal("opencode-policy", "permission-evaluate", {
+          sessionID: evaluation.sessionID, agent: evaluation.agent,
+          messageID: evaluation.source?.messageID, id: evaluation.source?.id,
+        }, evaluation.action);
+        return;
+      }
       if (evaluation.action === "external_directory" && evaluation.source?.type === "tool") {
         const key = pendingKey(evaluation.sessionID, evaluation.source.messageID, evaluation.source.id);
         const call = key === undefined ? undefined : pending.get(key);
@@ -1231,6 +1309,7 @@ export async function setupPermissionReview(
           ? pendingKey(evaluation.sessionID, evaluation.source.messageID, evaluation.source.id)
           : undefined;
       const pendingCall = sourceKey && !isUnsafe(sourceKey) ? pending.get(sourceKey) : undefined;
+      const agent = agentFields(evaluation.agent ?? pendingCall?.event.agent);
       const nonShellExternal =
         evaluation.action === "external_directory" &&
         pendingCall !== undefined &&
@@ -1247,6 +1326,8 @@ export async function setupPermissionReview(
         record({
           event: "review",
           action,
+          ...agent,
+          sessionKind: "unknown",
           outcome: decision.outcome,
           applied: evaluation.effect,
           reason: decision.reason,
@@ -1279,6 +1360,7 @@ export async function setupPermissionReview(
       }
 
       const { decision, assessment, unavailableReason, targetChanged, contextWarnings } = result;
+      const auth = assessment?.authorization;
       say(`${mode}: ${decision.outcome} ${action} (${unavailableReason ?? decision.reason})`);
 
       if (evaluation.effect === "ask" && mode === "auto" && decision.outcome === "approve-once") {
@@ -1289,17 +1371,28 @@ export async function setupPermissionReview(
       record({
         event: "review",
         action,
+        ...agent,
+        sessionKind: info.sessionDepth === undefined ? "unknown" : info.sessionDepth ? "subagent" : "root",
+        ...(info.sessionDepth !== undefined ? { sessionDepth: info.sessionDepth } : {}),
+        ...info.targets,
         outcome: decision.outcome,
         applied: evaluation.effect,
         reason: decision.reason,
         ...(unavailableReason ? { unavailableReason } : {}),
-        ...(assessment ? { risk: assessment.risk, scope: assessment.scope, authLevel: assessment.authorization.level } : {}),
+        ...(assessment ? { risk: assessment.risk, scope: assessment.scope } : {}),
+        ...(auth ? {
+          authLevel: auth.level,
+          authSource: auth.level === "none" ? "none" : auth.source,
+          authCoversTarget: auth.level !== "none" && auth.coversTarget,
+          authCoversEffects: auth.level !== "none" && auth.coversEffects,
+        } : {}),
         modelCalled,
         eligible: info.eligible,
         ...(info.changes ? { changes: info.changes, retried: info.retried === true } : {}),
         ...(info.related ? { related: true } : {}),
         ...(info.cancelledBy ? { cancelledBy: info.cancelledBy } : {}),
         ...(info.skipDetail ? { skipDetail: info.skipDetail } : {}),
+        ...(info.priorRefusal ? { priorRefusal: info.priorRefusal } : {}),
         ...(contextWarnings
           ? { contextCompacted: contextWarnings.compacted, outsideProject: contextWarnings.outside_project }
           : {}),
@@ -1384,6 +1477,7 @@ export async function setupPermissionReview(
   }
 
   if (!live) return () => stop("unloaded");
+  registerGuardReporter?.((call, tool, reason) => refusal("secret-guard-policy", "tool-before", call, tool, reason));
   record({
     event: "plugin.start",
     backend: settings.backend ?? null,
