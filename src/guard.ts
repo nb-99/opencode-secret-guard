@@ -136,6 +136,12 @@ function candidateTargets(name: string, value: string, base: string | undefined)
   return [target, ...literal, ...substitutes];
 }
 
+export class GuardRefusal extends Error {
+  constructor(readonly reason: "command-policy" | "file-policy" | "invalid-input", message: string) {
+    super(message);
+  }
+}
+
 /**
  * Throws when the call must not run. Relative paths resolve against
  * `baseDirectory`, the working directory the host runs the tool in; without
@@ -158,13 +164,13 @@ export function checkToolCall(
   // clear error before anything runs, and covers files-only mode.
   if ((name === "bash" || name === "shell") && isRecord(args) && typeof args.command === "string") {
     const refusal = findSecretPrinting(args.command, config.secretPrintingCommands);
-    if (refusal) throw new Error(`secret-guard: ${refusalMessage(refusal)}`);
+    if (refusal) throw new GuardRefusal("command-policy", `secret-guard: ${refusalMessage(refusal)}`);
     return;
   }
 
   if (!FILE_TOOLS.has(name)) return;
   if (!isRecord(args)) {
-    throw new Error(`secret-guard: ${name} was called with arguments the guard cannot read.`);
+    throw new GuardRefusal("invalid-input", `secret-guard: ${name} was called with arguments the guard cannot read.`);
   }
 
   const operation: FileOperation = WRITE_TOOLS.has(name) ? "write" : "read";
@@ -174,7 +180,7 @@ export function checkToolCall(
     (value): value is string => typeof value === "string" && value !== "",
   );
   if (named.length === 0 && !OPTIONAL_PATH_TOOLS.has(name)) {
-    throw new Error(`secret-guard: ${name} named no path the guard can read.`);
+    throw new GuardRefusal("invalid-input", `secret-guard: ${name} named no path the guard can read.`);
   }
 
   const check = fileChecks(config);
@@ -190,7 +196,7 @@ export function checkToolCall(
       const why = operation === "write"
         ? "it matches a secret or ignored path, or is part of the guard OpenCode runs"
         : "it matches a secret or ignored path";
-      throw new Error(`secret-guard: ${operation} access to ${value} is blocked because ${why}.${hint}`);
+      throw new GuardRefusal("file-policy", `secret-guard: ${operation} access to ${value} is blocked because ${why}.${hint}`);
     }
   }
 }

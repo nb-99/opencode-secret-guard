@@ -110,6 +110,35 @@ export async function targetInventory(host: TargetHost, signal: AbortSignal) {
 
 type TargetInventory = Awaited<ReturnType<typeof targetInventory>>;
 
+/** Track individual matches even when a second target prevents an all-related result. */
+export type TargetMatches = Map<string, RelatedTarget["source"]>;
+
+export function targetDiagnostics(input: {
+  cwd: string | undefined; externalCwd: boolean; dotdotCwd: boolean; directories: string[]; targets: string[];
+  unknownResources: boolean; matches: TargetMatches; allRelated: boolean;
+  scratch: "disabled" | "unavailable" | "excluded" | "available";
+  inventory?: TargetInventory; hasWorktreeAPI: boolean;
+}) {
+  const { cwd, externalCwd, directories, targets, matches, unknownResources, inventory } = input;
+  const remaining = new Set(targets);
+  const kind = (dir: string) => {
+    if (input.dotdotCwd && dir === cwd) return "unresolved";
+    return remaining.has(dir) ? matches.get(dir) ?? "unresolved" : "scratch";
+  };
+  const kinds = new Set<string>(directories.map(kind));
+  if (unknownResources) kinds.add("unknown");
+  if (!kinds.size) kinds.add("project");
+  return {
+    ...(cwd !== undefined ? { cwdKind: externalCwd ? kind(cwd) : "project" } : {}),
+    ...(input.dotdotCwd ? { cwdUsesParent: true } : {}),
+    targetKinds: [...kinds].sort(),
+    externalTargetCount: unknownResources ? null : remaining.size,
+    outsideUnresolved: (unknownResources || remaining.size > 0) && !input.allRelated,
+    scratchResolution: kinds.has("scratch") ? "matched" : input.scratch,
+    worktreeInventory: !inventory ? "unchecked" : !input.hasWorktreeAPI ? "unavailable" : inventory.worktrees ? "ok" : "failed",
+  };
+}
+
 /** Only match a literal checkout root. A shared parent or basename is ambiguous. */
 function namedCheckout(dir: string, users: readonly string[]): boolean {
   const literal = new RegExp(`(?:^|[\\s\x60"'])${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!\\/\\.\\.)\\/?(?=[.:;,)!?]*(?:$|[\\s\x60"']))`);
@@ -139,14 +168,14 @@ export function scratchAvailable(
 
 export async function relatedTargets(
   host: TargetHost, targets: string[], users: readonly string[], credentials: CredentialCheck, signal: AbortSignal,
-  known?: TargetInventory,
+  known?: TargetInventory, matches?: TargetMatches,
 ): Promise<RelatedTargetsResult | undefined> {
   if (!targets.length) return;
   const { worktrees, references } = known ?? await targetInventory(host, signal);
   const roots = referenceRoots(references);
   const result: RelatedTarget[] = [];
   const matchedReferences: RelatedTarget[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, RelatedTarget["source"]>();
   const seenReferences = new Set<string>();
   let allRelated = true;
 
@@ -176,8 +205,9 @@ export async function relatedTargets(
         allRelated = false;
         continue;
       }
+      matches?.set(target, "reference");
       if (!seen.has(dir)) {
-        seen.add(dir);
+        seen.set(dir, "reference");
         result.push(item);
       }
       continue;
@@ -186,7 +216,11 @@ export async function relatedTargets(
       allRelated = false;
       continue;
     }
-    if (seen.has(dir)) continue;
+    const previous = seen.get(dir);
+    if (previous) {
+      matches?.set(target, previous);
+      continue;
+    }
     if (!worktrees) {
       allRelated = false;
       continue;
@@ -196,7 +230,8 @@ export async function relatedTargets(
       const root = directory(item.directory);
       return root && fs.existsSync(path.join(root, ".git"));
     })) {
-      seen.add(dir);
+      seen.set(dir, "worktree");
+      matches?.set(target, "worktree");
       result.push({ directory: dir, source: "worktree" });
       continue;
     }
@@ -204,7 +239,8 @@ export async function relatedTargets(
       allRelated = false;
       continue;
     }
-    seen.add(dir);
+    seen.set(dir, "user-path");
+    matches?.set(target, "user-path");
     result.push({ directory: dir, source: "user-path" });
   }
   if (allRelated) return result.length ? { targets: result, allRelated: true } : undefined;

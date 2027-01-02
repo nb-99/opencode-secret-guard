@@ -842,7 +842,18 @@ export interface PriorRefusal {
 /** Live feedback: the message of a call the user rejected with feedback, while this plugin ran. */
 interface Feedback { readonly text: string; readonly order: number; readonly at: number }
 
-export type Gate =
+/** Kept separate from prior: only prior is serialized into judge evidence. */
+export interface RefusalCause {
+  readonly origin: "live" | "context";
+  readonly inRoot: boolean;
+  readonly sameAsPending: boolean | null;
+  readonly kind: RefusalKind | "live";
+  readonly at?: number;
+  readonly messageID?: string | null;
+  readonly callID?: string;
+}
+
+export type Gate = { readonly cause?: RefusalCause } & (
   | { readonly skip: { readonly reason: string; readonly detail: SkipDetail } }
   | {
     readonly skip?: undefined;
@@ -850,7 +861,7 @@ export type Gate =
     readonly prior: Array<PriorRefusal & { order: number }>;
     /** The pause ended: the user wrote, or gave feedback, after the reject. */
     readonly lifted: boolean;
-  };
+  });
 
 const MAX_PRIOR_REFUSALS = 8;
 const callKey = (messageID: unknown, callID: unknown) => JSON.stringify([messageID ?? null, callID ?? null]);
@@ -894,20 +905,6 @@ export function refusalGate(input: GateInput): Gate {
   const after = (refusal: RefusalEntry) =>
     subagent ? refusal.at === undefined || !Number.isFinite(latestUser) || refusal.at > latestUser : refusal.index > latestUser;
 
-  if (live.everySession) return { skip: { reason: "session-rejected", detail: { refusal: "live", position: "after" } } };
-  let lifted = false;
-  if (live.pausedSince !== undefined) {
-    const since = live.pausedSince;
-    // Only a call refused in this pause counts; an older one already had its own.
-    const located = target.refusals.filter((refusal) => (liveCalls.get(callKey(refusal.messageID, refusal.callID))?.at ?? -Infinity) >= since);
-    lifted = authority.users.some((user) => user.at !== undefined && user.at > since) ||
-      feedback.some((entry) => entry.at >= since) ||
-      (!subagent && located.some((refusal) => target.users.some((user) => user.index > refusal.index)));
-    if (!lifted) return { skip: { reason: "session-rejected", detail: { refusal: "live", position: "after" } } };
-  }
-  const turn = target.refusals.find((refusal) => refusal.kind !== "shutdown" && after(refusal));
-  if (turn) return { skip: { reason: "context-rejected-turn", detail: { refusal: turn.kind, position: "after" } } };
-
   const pendingToolDigest = action.kind === "tool"
     ? createHash("sha256").update(canonicalJson(action.input_summary)).digest("hex")
     : undefined;
@@ -934,6 +931,42 @@ export function refusalGate(input: GateInput): Gate {
     return false;
   };
 
+  const fields = (entry: RefusalEntry | RefusedCall) => {
+    if (!("kind" in entry)) return [entry.tool, entry.command, entry.directory, entry.inputDigest, entry.resources] as const;
+    const shell = entry.tool?.toLowerCase() === "shell" && entry.input !== undefined;
+    const command = shell ? stringOr(entry.input!.command, undefined) : undefined;
+    const directory = shell ? effectiveDirectory(input.location, stringOr(entry.input!.workdir, undefined)) : undefined;
+    const digest = !shell && action.kind === "tool" && entry.tool === action.tool
+      ? toolInputDigest(entry.input, input.credentials)
+      : undefined;
+    return [entry.tool, command, directory, digest, undefined] as const;
+  };
+  const cause = (entry: RefusalEntry | RefusedCall, inRoot: boolean, retry = false): RefusalCause => ({
+    origin: "kind" in entry ? "context" : "live", inRoot,
+    sameAsPending: retry || (entry.tool ? isSameAsPending(...fields(entry)) : null),
+    kind: "kind" in entry ? entry.kind : "live", at: entry.at, messageID: entry.messageID, callID: entry.callID,
+  });
+
+  if (live.everySession) return { skip: { reason: "session-rejected", detail: { refusal: "live", position: "after" } } };
+  let lifted = false;
+  if (live.pausedSince !== undefined) {
+    const since = live.pausedSince;
+    // Only a call refused in this pause counts; an older one already had its own.
+    const located = target.refusals.filter((refusal) => (liveCalls.get(callKey(refusal.messageID, refusal.callID))?.at ?? -Infinity) >= since);
+    lifted = authority.users.some((user) => user.at !== undefined && user.at > since) ||
+      feedback.some((entry) => entry.at >= since) ||
+      (!subagent && located.some((refusal) => target.users.some((user) => user.index > refusal.index)));
+    if (!lifted) {
+      const paused = live.calls.filter((call) => call.at === since);
+      return {
+        skip: { reason: "session-rejected", detail: { refusal: "live", position: "after" } },
+        ...(paused.length === 1 ? { cause: cause(paused[0]!, false) } : {}),
+      };
+    }
+  }
+  const turn = target.refusals.find((refusal) => refusal.kind !== "shutdown" && after(refusal));
+  if (turn) return { skip: { reason: "context-rejected-turn", detail: { refusal: turn.kind, position: "after" } }, cause: cause(turn, false) };
+
   const describe = (
     tool: string | undefined,
     command: string | undefined,
@@ -953,20 +986,22 @@ export function refusalGate(input: GateInput): Gate {
       same_as_pending: isSameAsPending(tool, command, directory, refusalInputDigest, refusalResources),
     };
   };
+  let retry: RefusalCause | undefined;
+  const describePrior = (entry: RefusalEntry | RefusedCall, inRoot: boolean) => {
+    const description = describe(...fields(entry));
+    if (description.same_as_pending && (retry?.at === undefined || (entry.at ?? -Infinity) >= retry.at)) {
+      retry = cause(entry, inRoot, true);
+    }
+    return description;
+  };
   const fromHistory = (refusal: RefusalEntry, session: ParsedContext, inRoot: boolean) => {
-    const shell = refusal.tool?.toLowerCase() === "shell" && refusal.input !== undefined;
-    const command = shell ? stringOr(refusal.input!.command, undefined) : undefined;
-    const workdir = shell ? stringOr(refusal.input!.workdir, undefined) : undefined;
-    const digest = !shell && action.kind === "tool" && refusal.tool === action.tool
-      ? toolInputDigest(refusal.input, input.credentials)
-      : undefined;
     const isLive = !inRoot && refusal.kind === "rejected" && Boolean(refusal.message?.trim()) &&
       liveCalls.has(callKey(refusal.messageID, refusal.callID));
     const usersAfter = inRoot || !subagent
       ? session.users.filter((user) => user.index > refusal.index).length
       : rootUsers.filter((user) => user.at !== undefined && refusal.at !== undefined && user.at > refusal.at).length;
     return {
-      ...describe(refusal.tool, command, shell ? effectiveDirectory(input.location, workdir) : undefined, digest),
+      ...describePrior(refusal, inRoot),
       kind: refusal.kind,
       feedback: refusal.kind === "rejected" && refusal.message ? input.credentials.removeLines(refusal.message).text : null,
       live_feedback: isLive,
@@ -974,8 +1009,8 @@ export function refusalGate(input: GateInput): Gate {
       order: subagent ? refusal.at ?? refusal.index : refusal.index,
     };
   };
-  const fromLive = (call: RefusedCall) => ({
-    ...describe(call.tool, call.command, call.directory, call.inputDigest, call.resources),
+  const fromLive = (call: RefusedCall, inRoot: boolean) => ({
+    ...describePrior(call, inRoot),
     kind: "rejected" as const,
     feedback: null,
     live_feedback: false,
@@ -985,19 +1020,19 @@ export function refusalGate(input: GateInput): Gate {
   const located = new Set(target.refusals.map((refusal) => callKey(refusal.messageID, refusal.callID)));
   const prior = [
     ...target.refusals.filter((refusal) => REFUSES.has(refusal.kind)).map((refusal) => fromHistory(refusal, target, false)),
-    ...live.calls.filter((call) => !located.has(callKey(call.messageID, call.callID))).map(fromLive),
+    ...live.calls.filter((call) => !located.has(callKey(call.messageID, call.callID))).map((call) => fromLive(call, false)),
   ];
   if (root) {
     const rootLocated = new Set(root.refusals.map((refusal) => callKey(refusal.messageID, refusal.callID)));
     prior.push(
       ...root.refusals.filter((refusal) => REFUSES.has(refusal.kind)).map((refusal) => fromHistory(refusal, root, true)),
-      ...(input.rootLive?.calls ?? []).filter((call) => !rootLocated.has(callKey(call.messageID, call.callID))).map(fromLive),
+      ...(input.rootLive?.calls ?? []).filter((call) => !rootLocated.has(callKey(call.messageID, call.callID))).map((call) => fromLive(call, true)),
     );
   }
   prior.sort((a, b) => a.order - b.order);
   // The history cap must not remove the requirement for consent after a refusal.
   const recent = prior.length - MAX_PRIOR_REFUSALS;
-  return { feedback, prior: prior.filter((item, index) => index >= recent || item.same_as_pending), lifted };
+  return { feedback, prior: prior.filter((item, index) => index >= recent || item.same_as_pending), lifted, cause: retry };
 }
 
 const MAX_REFUSAL_FIELD = 1_000;
