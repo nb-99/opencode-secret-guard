@@ -296,9 +296,9 @@ Target fields describe the initial assessment. Reviews that stop early omit fiel
 | `tool-after` | `opencode-policy` for a host block the reviewer saved for correlation (`tracked`) or could not fingerprint (`unfingerprinted`). `unknown` if the block had a custom reason (`reason-present`) or the call was `ambiguous`, `expired`, or already reviewed (`review-attempted`). |
 | `permission-reply` | A rejected prompt also produces a `reply` record. The same session check determines `user` or `unknown`. |
 
-Match the `sessionID`, `messageID`, and `callID` inside `priorRefusal` to the corresponding `refusal` records. Count distinct calls across stages. For a `same-action` retry, the reviewer reports the latest timestamped match.
+Match the `sessionID`, `messageID`, and `callID` inside `priorRefusal` to the corresponding `refusal` records. Count distinct calls across stages. For a `same-action` retry, the reviewer reports the latest timestamped match. If the root and subagent tie, the originating call stays unknown.
 
-`attribution` is `direct` for observed refusals, `correlated` for a linked cause, or `unknown` when the source is unclear. `priorRefusal.source` can be `user`, `interruption`, or `unknown`. A saved `permission.rejected` error alone can represent either a policy denial or a user reply. Review must be active to observe refusals. Shell wrapper and kernel sandbox failures are outside these hooks.
+`attribution` is `direct` for observed refusals, `correlated` for a linked cause, or `unknown` when the source is unclear. `priorRefusal.source` can be `user`, `interruption`, or `unknown`. The host's `declined` marker identifies a user refusal. A saved `permission.rejected` error alone can represent either a policy denial or a user reply. Review must be active to observe refusals. Shell wrapper and kernel sandbox failures are outside these hooks.
 
 ### Mapping identifiers
 
