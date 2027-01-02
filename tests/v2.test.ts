@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { loadConfig } from "../src/policy.ts";
 import type { GuardConfig } from "../src/policy.ts";
 import { setupV2 } from "../src/v2.ts";
+import type { ReviewRecord } from "../src/review-log.ts";
 import { host, NO_SANDBOX, stubHostSandbox } from "./support.ts";
 
 const policyPath = process.env.OPENCODE_SECRET_GUARD_CONFIG;
@@ -285,6 +286,34 @@ describe("shell check", () => {
 });
 
 describe("tool calls", () => {
+  test("reports guard policy refusals before review and preserves the refusal if logging fails", async () => {
+    const fake = host(repo, undefined, {
+      session: {},
+      event: { async *subscribe({ signal }: { signal: AbortSignal }) {
+        await new Promise((resolve) => signal.addEventListener("abort", resolve));
+      } },
+    });
+    const records: ReviewRecord[] = [];
+    const cleanup = await setupV2(fake.ctx, { ...config, permissionReview: {
+      mode: "observe", backend: "opencode", opencode: { model: "provider/model", deadlineMs: 1000, maxRequestBytes: null },
+    } }, packageLib, {
+      log: () => {}, record(entry) {
+        records.push(entry);
+        if (entry.event === "refusal") throw new Error("disk full");
+      },
+    });
+    const identity = { sessionID: "ses_guard", messageID: "msg_guard", agent: "private-agent" };
+    await expect(fake.emit("tool.execute.before", { ...identity, id: "call_file", ...before("read", { path: ".env" }) })).rejects.toThrow(/blocked/);
+    const shell = await fake.emit("tool.execute.before", { ...identity, id: "call_cmd", ...before("shell", { command: "ls" }) });
+    expect(() => { shell.input = { command: "aws eks get-token" }; }).toThrow(/refusing/);
+    expect(records.filter((entry) => entry.event === "refusal")).toMatchObject([
+      { source: "secret-guard-policy", stage: "tool-before", callID: "call_file", reason: "file-policy", agent: "other" },
+      { source: "secret-guard-policy", stage: "tool-before", callID: "call_cmd", reason: "command-policy" },
+    ]);
+    expect(JSON.stringify(records)).not.toMatch(/private-agent|\.env|get-token|disk full/);
+    cleanup!();
+  });
+
   test.each<[string, unknown, RegExp | null]>([
     ["read", { path: ".env" }, /blocked/],
     ["write", { path: "id_rsa", content: "" }, /blocked/],
