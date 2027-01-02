@@ -642,6 +642,32 @@ describe("Section 3 security invariants", () => {
     cleanup!();
   });
 
+  test.each([false, true])("correlates saved user feedback after retirement unless the call key collides (collision: %s)", async (collision) => {
+    const h = createHarness({ now: () => 200 });
+    const cleanup = await setupPermissionReview(h.ctx, opencodeSettings("observe"), PROJECT, baseConfig(), h.deps);
+    const call = { sessionID: "ses_1", messageID: "msg_1", id: "call_1", tool: "shell", input: { command: "ls" } };
+    await h.before(call);
+    if (collision) await h.before({ ...call, input: { command: "pwd" } });
+    await h.evaluate({ action: "shell", resources: ["ls"] });
+    h.pushEvent({ type: "permission.asked", data: {
+      id: "req_1", sessionID: "ses_1", action: "shell", source: { messageID: "msg_1", id: "call_1" },
+    } });
+    h.pushEvent({ type: "permission.replied", data: { requestID: "req_1", sessionID: "ses_1", reply: "reject" } });
+    await flushMicrotasks();
+    h.setContext("ses_1", [
+      v2.assistant("msg_1", 200, [v2.failedShell("call_1", "ls", rejected("Wait for confirmation"))]),
+      v2.user("msg_u2", "Continue", 300),
+    ]);
+    await h.before({ ...call, id: "call_2", messageID: "msg_2" });
+    const result = await h.evaluate({ action: "shell", resources: ["ls"], source: { type: "tool", messageID: "msg_2", id: "call_2" } });
+    expect(result.effect).toBe("ask");
+    expect(h.records.at(-1)).toMatchObject({ reason: "prior-refusal", modelCalled: false, priorRefusal: {
+      origin: "context", source: collision ? "unknown" : "user", callID: "call_1", sameAsPending: true,
+      policyDenialCorrelation: collision ? "ambiguous" : "missing",
+    } });
+    cleanup!();
+  });
+
   test("invalidating event cancels in-flight review and stream end stops future reviews", async () => {
     let releaseJudge: (() => void) | undefined;
     const h = createHarness({
@@ -732,7 +758,7 @@ describe("Section 3 security invariants", () => {
     const ev2 = await h.evaluate({ action: "shell", resources: ["ls"], source: { type: "tool", messageID: "msg_a3", id: "call_after_decline" } });
     expect(ev2.effect).toBe("ask");
     expect(h.records.at(-1)?.reason).toBe("prior-refusal");
-    expect(h.records.at(-1)?.priorRefusal).toMatchObject({ kind: "declined", origin: "context", callID: "call_declined" });
+    expect(h.records.at(-1)?.priorRefusal).toMatchObject({ source: "user", kind: "declined", origin: "context", callID: "call_declined" });
     cleanup!();
   });
 
@@ -773,6 +799,23 @@ describe("Section 3 security invariants", () => {
       },
     });
     expect(JSON.stringify(h.records)).not.toMatch(/private-marker|private-agent|Permission denied/);
+    cleanup!();
+  });
+
+  test("tied root and subagent retries still defer without claiming a unique cause", async () => {
+    const h = createHarness({ messages: [
+      v2.assistant("msg_root", 100, [v2.failedShell("call_root", "ls", DECLINED)]),
+      v2.user("msg_u2", "Continue", 300),
+    ] });
+    h.setSession("ses_sub", { id: "ses_sub", parentID: "ses_1", location: { directory: PROJECT } });
+    h.setContext("ses_sub", [v2.assistant("msg_sub", 100, [v2.failedShell("call_sub", "ls", DECLINED)])]);
+    const cleanup = await setupPermissionReview(h.ctx, opencodeSettings(), PROJECT, baseConfig(), h.deps);
+    await h.before({ sessionID: "ses_sub", messageID: "msg_1", id: "call_1", tool: "shell", input: { command: "ls" } });
+    const result = await h.evaluate({ sessionID: "ses_sub", action: "shell", resources: ["ls"] });
+    expect(result.effect).toBe("ask");
+    expect(h.records.at(-1)).toMatchObject({ reason: "prior-refusal", modelCalled: false, priorRefusal: {
+      source: "unknown", kind: "unknown", trigger: "same-action", sameAsPending: true, sessionID: null, callID: null,
+    } });
     cleanup!();
   });
 
